@@ -151,6 +151,867 @@ belka_mktempdir() {
     return 1
 }
 
+# ---------------------------------------------------------------------------
+# Modo declarativo (belka.toml): configuracion, parser y helpers comunes.
+#
+# Esta capa es independiente del store imperativo (pkg/, manifest). Lo nuevo
+# cuelga de BELKA_PREFIX (store/, generations/, current) y de BELKA_STATE_DIR
+# (<nombre>/.origin). No cambia el comportamiento de install/remove/upgrade.
+# ---------------------------------------------------------------------------
+
+# Imprime la ruta del belka.toml. BELKA_TOML permite aislar pruebas.
+belka_dc_toml_path() {
+    if [ -n "${BELKA_TOML:-}" ]; then
+        printf '%s\n' "$BELKA_TOML"
+        return 0
+    fi
+    printf '%s/belka/belka.toml\n' "${XDG_CONFIG_HOME:-$HOME/.config}"
+}
+
+# Imprime la ruta del belka.lock (al lado del belka.toml).
+belka_dc_lock_path() {
+    if [ -n "${BELKA_LOCK:-}" ]; then
+        printf '%s\n' "$BELKA_LOCK"
+        return 0
+    fi
+    printf '%s/belka.lock\n' "$(dirname "$(belka_dc_toml_path)")"
+}
+
+# Elimina exactamente un salto de linea final (el que agrega el heredoc).
+# Las fuentes embebidas ya terminan en \n; el heredoc agrega otro.
+belka_dc_trim_final_newline() {
+    _belka_dc_tn_file=$1
+    _belka_dc_tn_size=$(wc -c < "$_belka_dc_tn_file" | tr -dc '0-9')
+    [ -n "$_belka_dc_tn_size" ] || return 1
+    [ "$_belka_dc_tn_size" -gt 0 ] || return 1
+    _belka_dc_tn_tmp=$_belka_dc_tn_file.trim.$$
+    if dd if="$_belka_dc_tn_file" of="$_belka_dc_tn_tmp" bs=1 \
+        count=$((_belka_dc_tn_size - 1)) 2>/dev/null; then
+        mv -f "$_belka_dc_tn_tmp" "$_belka_dc_tn_file"
+        return 0
+    fi
+    rm -f "$_belka_dc_tn_tmp"
+    return 1
+}
+
+# Escribe el parser embebido en el directorio temporal de la ejecucion.
+# Es una copia byte a byte de belka-toml.awk (la fuente de verdad del repo).
+belka_dc_ensure_parser() {
+    [ -n "${BELKA_TMPDIR:-}" ] || return 1
+    BELKA_DC_PARSER=$BELKA_TMPDIR/belka-toml.awk
+    [ -f "$BELKA_DC_PARSER" ] && return 0
+    cat > "$BELKA_DC_PARSER" <<'BELKA_DC_AWK_EOF'
+# belka-toml.awk - lector del subconjunto de TOML que usa belka.toml
+#
+# Uso:    awk -f belka-toml.awk belka.toml
+# Salida: una línea por valor, "clave<TAB>valor"
+#   escalares:  external.helix<TAB>github:helix-editor/helix
+#   listas:     repos[]<TAB>https://...      (una línea por elemento)
+#
+# Subconjunto soportado:
+#   - comentarios con # (también al final de una línea)
+#   - secciones [nombre] y [nombre.sub]
+#   - clave = "texto" | true | false | número
+#   - clave = [ "lista", "de", "textos" ]  (en una línea o en varias)
+# No soporta: tablas en una línea { }, comillas con escapes, textos
+# de varias líneas, claves entre comillas.
+#
+# Termina con código 1 y un mensaje en stderr si encuentra algo que no entiende.
+
+function strip(s,   i, c, q, out) {
+  q = 0; out = ""
+  for (i = 1; i <= length(s); i++) {
+    c = substr(s, i, 1)
+    if (c == "\"") q = !q
+    else if (c == "#" && !q) break
+    out = out c
+  }
+  return out
+}
+
+function trim(s) {
+  sub(/^[ \t\r]+/, "", s)
+  sub(/[ \t\r]+$/, "", s)
+  return s
+}
+
+function close_idx(s,   i, c, q) {
+  q = 0
+  for (i = 1; i <= length(s); i++) {
+    c = substr(s, i, 1)
+    if (c == "\"") q = !q
+    else if (c == "]" && !q) return i
+  }
+  return 0
+}
+
+function emit_array(path, body,   s) {
+  while (match(body, /"[^"]*"/)) {
+    s = substr(body, RSTART + 1, RLENGTH - 2)
+    printf "%s[]\t%s\n", path, s
+    body = substr(body, RSTART + RLENGTH)
+  }
+}
+
+function fail(msg) {
+  print "belka-toml: línea " NR ": " msg | "cat 1>&2"
+  exit 1
+}
+
+{
+  line = trim(strip($0))
+
+  if (inarr) {
+    buf = buf " " line
+    c = close_idx(buf)
+    if (c) {
+      emit_array(arrpath, substr(buf, 1, c - 1))
+      inarr = 0
+    }
+    next
+  }
+
+  if (line == "") next
+
+  if (line ~ /^\[[A-Za-z0-9_.-]+\]$/) {
+    section = substr(line, 2, length(line) - 2)
+    next
+  }
+
+  if (line ~ /^[A-Za-z0-9_-]+[ \t]*=/) {
+    key = line; sub(/[ \t]*=.*/, "", key)
+    val = line; sub(/^[^=]*=[ \t]*/, "", val)
+    path = (section == "") ? key : section "." key
+
+    if (val ~ /^\[/) {
+      buf = substr(val, 2)
+      c = close_idx(buf)
+      if (c) emit_array(path, substr(buf, 1, c - 1))
+      else { inarr = 1; arrpath = path }
+      next
+    }
+    if (val ~ /^"[^"]*"$/) {
+      print path "\t" substr(val, 2, length(val) - 2)
+      next
+    }
+    if (val ~ /^(true|false|-?[0-9]+)$/) {
+      print path "\t" val
+      next
+    }
+    fail("valor no soportado: " val)
+  }
+
+  fail("línea no reconocida: " line)
+}
+
+END {
+  if (inarr) {
+    print "belka-toml: lista sin cerrar: " arrpath | "cat 1>&2"
+    exit 1
+  }
+}
+
+BELKA_DC_AWK_EOF
+    belka_dc_trim_final_newline "$BELKA_DC_PARSER" || return 1
+}
+
+# Escribe la plantilla embebida en el directorio temporal de la ejecucion.
+# Es una copia byte a byte de belka.toml (la fuente de verdad del repo).
+belka_dc_ensure_template() {
+    [ -n "${BELKA_TMPDIR:-}" ] || return 1
+    BELKA_DC_TEMPLATE=$BELKA_TMPDIR/belka.toml
+    [ -f "$BELKA_DC_TEMPLATE" ] && return 0
+    cat > "$BELKA_DC_TEMPLATE" <<'BELKA_DC_TOML_EOF'
+# belka.toml - configuración declarativa de Belka
+#
+# Describís QUÉ querés instalado y Belka se encarga del CÓMO.
+# Todo lo que necesitás saber está en los comentarios de este archivo.
+#
+# Archivos:
+#   ~/.config/belka/belka.toml   este archivo
+#   ~/.config/belka/belka.lock   versiones y hashes; lo genera Belka, no lo edites
+#
+# Uso básico:
+#   1. Editá este archivo, o usá belka add / belka rm
+#   2. belka diff     ver qué cambiaría
+#   3. belka switch   aplicar y activar
+#
+# Comandos:
+#   belka add <nombre>   agregar un paquete
+#   belka rm <nombre>    quitar un paquete
+#   belka diff           ver qué cambiaría, sin tocar nada
+#   belka rebuild        descargar y preparar, sin activar
+#   belka switch         rebuild y activar
+#   belka update         actualizar paquetes sin versión fija
+#   belka rollback       volver a la generación anterior
+#   belka import         regenerar este archivo desde lo ya instalado
+#
+# Formato (TOML simplificado):
+#   # comentario     "texto"     [ "lista", "de", "textos" ]     [sección]
+#   repos y packages van antes de la primera sección.
+#   En las listas, escribí un elemento por línea.
+#   No se admiten tablas en una línea { a = 1 } ni textos de varias líneas.
+
+
+# Repos
+#   Qué es:   de dónde salen los paquetes de "packages"
+#   Formato:  lista de URLs; si dos repos tienen el mismo paquete, gana el primero
+repos = [
+  "https://github.com/ezequielgk/belka-recipes",
+  # "https://ejemplo.com/otro-repo.git",
+]
+
+
+# Packages
+#   Qué es:   paquetes que están en alguno de tus repos
+#   Formato:  "nombre" (última versión) o "nombre@versión" (versión fija)
+packages = [
+  # "jdownloader",
+  # "neovim",
+  # "obsidian@1.5",
+]
+
+
+# External
+#   Qué es:   paquetes que NO están en tus repos
+#   Formato:  nombre = "fuente"
+#             el nombre es el comando que queda en tu PATH
+#
+#   Fuentes válidas:
+#     "github:dueño/repo"              último release, elige el archivo de tu arquitectura
+#     "https://github.com/dueño/repo"  igual que la anterior
+#     "https://.../algo.AppImage"      descarga directa de un AppImage
+#     "https://.../algo.tar.gz"        tarball (.tar.xz, .tar.bz2 y .tgz también)
+#
+#   Notas:
+#     - El tipo (AppImage o tarball) se detecta por la extensión
+#     - No escribas hashes: Belka los guarda en belka.lock la primera vez
+#     - Si el archivo cambia en el servidor sin cambiar la versión,
+#       `belka switch` se detiene y te avisa
+[external]
+# helix = "github:helix-editor/helix"
+# miapp = "https://ejemplo.com/miapp-1.2.AppImage"
+
+# External con más control (todos los campos menos source son opcionales)
+#   Para configurar UN paquete en detalle, borrá su línea simple de arriba y
+#   descomentá una sección como esta:
+#
+# [external.helix]
+# source  = "github:helix-editor/helix"
+# version = "24.07"                  # fija la versión
+# asset   = "*linux-x86_64*.tar.xz"  # elige el archivo si Belka adivina mal
+# bin     = ["hx"]                   # ejecutables a exponer, si no se llaman
+#                                    # igual que el paquete
+
+
+# Local
+#   Qué es:   archivos que ya tenés en tu máquina (AppImages o tarballs
+#             bajados a mano o sin URL)
+#   Formato:  nombre = "ruta/al/archivo"
+#
+#   Notas:
+#     - Belka COPIA el archivo a su store, así que podés borrar el original
+#     - Se admite ~ para tu carpeta personal
+#     - Si reemplazás el archivo por otro, `belka diff` te avisa y lo
+#       aplicás con `belka update nombre`
+[local]
+# miapp       = "~/Descargas/miapp.AppImage"
+# herramienta = "/opt/descargas/herramienta-2.0.tar.gz"
+
+
+# Rebuild
+#   Qué es:   opciones de `belka rebuild` (descargar y preparar)
+#             `belka switch` también hace un rebuild, así que valen para los dos
+#   Nota:     los argumentos de la línea de comandos siempre ganan sobre este
+#             archivo. Ejemplo: belka rebuild --update --jobs 8
+[rebuild]
+# true: antes de construir, actualiza lo que no tiene versión fija (--update)
+update = false
+# Descargas en paralelo (--jobs N)
+jobs = 4
+# Comprueba los sha256 contra belka.lock (--no-verify para saltearlo)
+verify = true
+# true: no usa internet, solo lo ya descargado (--offline)
+offline = false
+
+
+# Switch
+#   Qué es:   opciones de `belka switch` (activar la configuración)
+#   Nota:     cada switch crea una generación; si algo sale mal,
+#             `belka rollback` vuelve a la anterior
+[switch]
+# true: desinstala lo que ya no esté declarado en este archivo (--prune)
+prune = false
+# Cuántas generaciones se guardan para hacer rollback (--keep N)
+keep_generations = 5
+# Si ya existe en tu PATH un comando con ese nombre que no es de Belka:
+#   "ask" pregunta, "skip" deja el que existe, "replace" lo reemplaza
+on_conflict = "ask"
+# true: muestra qué haría y no toca nada (--dry-run)
+dry_run = false
+
+BELKA_DC_TOML_EOF
+    belka_dc_trim_final_newline "$BELKA_DC_TEMPLATE" || return 1
+}
+
+# Escribe un archivo de estado de forma atomica: temporal en el mismo
+# directorio y mv. El contenido se lee de stdin.
+belka_dc_atomic_write() {
+    _belka_dc_aw_dest=$1
+    _belka_dc_aw_dir=$(dirname "$_belka_dc_aw_dest")
+    if [ ! -d "$_belka_dc_aw_dir" ]; then
+        mkdir -p "$_belka_dc_aw_dir" || return 1
+    fi
+    _belka_dc_aw_tmp=$(mktemp "$_belka_dc_aw_dir/.belka.XXXXXX" 2>/dev/null) ||
+        _belka_dc_aw_tmp=$_belka_dc_aw_dir/.belka.$$
+    if ! cat > "$_belka_dc_aw_tmp"; then
+        rm -f "$_belka_dc_aw_tmp"
+        return 1
+    fi
+    if ! mv -f "$_belka_dc_aw_tmp" "$_belka_dc_aw_dest"; then
+        rm -f "$_belka_dc_aw_tmp"
+        return 1
+    fi
+    return 0
+}
+
+# Reemplaza un symlink de forma atomica (mv -fT) con fallback ln -sfn.
+belka_dc_atomic_symlink() {
+    _belka_dc_as_target=$1
+    _belka_dc_as_link=$2
+    _belka_dc_as_dir=$(dirname "$_belka_dc_as_link")
+    if [ ! -d "$_belka_dc_as_dir" ]; then
+        mkdir -p "$_belka_dc_as_dir" || return 1
+    fi
+    _belka_dc_as_tmp=$(mktemp "$_belka_dc_as_dir/.belka-link.XXXXXX" 2>/dev/null) ||
+        _belka_dc_as_tmp=$_belka_dc_as_dir/.belka-link.$$
+    rm -f "$_belka_dc_as_tmp"
+    if ! ln -s "$_belka_dc_as_target" "$_belka_dc_as_tmp" 2>/dev/null; then
+        return 1
+    fi
+    if mv -fT "$_belka_dc_as_tmp" "$_belka_dc_as_link" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$_belka_dc_as_tmp"
+    ln -sfn "$_belka_dc_as_target" "$_belka_dc_as_link"
+}
+
+# Valida un nombre de paquete/comando (sin rutas ni caracteres peligrosos).
+belka_dc_valid_name() {
+    case $1 in
+        ''|-*|.*|*..*|*[!A-Za-z0-9._+-]*) return 1 ;;
+    esac
+    return 0
+}
+
+# Valida una version (texto simple, sin espacios ni separadores raros).
+belka_dc_valid_version() {
+    case $1 in
+        ''|*[!A-Za-z0-9._+-]*) return 1 ;;
+    esac
+    return 0
+}
+
+# Valida un entero positivo (jobs, keep_generations).
+belka_dc_valid_uint() {
+    case $1 in
+        ''|*[!0-9]*|0) return 1 ;;
+    esac
+    return 0
+}
+
+# Convierte true/false de TOML a 0/1.
+belka_dc_bool() {
+    case $1 in
+        true)  printf '1' ;;
+        false) printf '0' ;;
+        *)     return 1 ;;
+    esac
+}
+
+# Agrega argumentos a BELKA_DC_REST (separados por salto de linea).
+belka_dc_rest_append() {
+    for _belka_dc_ra_arg do
+        if [ -z "${BELKA_DC_REST:-}" ]; then
+            BELKA_DC_REST=$_belka_dc_ra_arg
+        else
+            BELKA_DC_REST="$BELKA_DC_REST
+$_belka_dc_ra_arg"
+        fi
+    done
+}
+
+# Parsea los flags declarativos con while/case/shift.
+# Deja los argumentos restantes en BELKA_DC_REST (separados por salto).
+belka_dc_parse_flags() {
+    BELKA_DC_REST=''
+    BELKA_DC_FLAG_UPDATE=''
+    BELKA_DC_FLAG_JOBS=''
+    BELKA_DC_FLAG_VERIFY=''
+    BELKA_DC_FLAG_OFFLINE=''
+    BELKA_DC_FLAG_PRUNE=''
+    BELKA_DC_FLAG_KEEP=''
+    BELKA_DC_FLAG_DRY_RUN=''
+
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --update)    BELKA_DC_FLAG_UPDATE=1; shift ;;
+            --jobs)
+                [ $# -ge 2 ] || belka_die "$BELKA_EX_USAGE" "--jobs requiere un valor"
+                BELKA_DC_FLAG_JOBS=$2
+                shift 2
+                ;;
+            --jobs=*)    BELKA_DC_FLAG_JOBS=${1#--jobs=}; shift ;;
+            --no-verify) BELKA_DC_FLAG_VERIFY=0; shift ;;
+            --offline)   BELKA_DC_FLAG_OFFLINE=1; shift ;;
+            --prune)     BELKA_DC_FLAG_PRUNE=1; shift ;;
+            --keep)
+                [ $# -ge 2 ] || belka_die "$BELKA_EX_USAGE" "--keep requiere un valor"
+                BELKA_DC_FLAG_KEEP=$2
+                shift 2
+                ;;
+            --keep=*)    BELKA_DC_FLAG_KEEP=${1#--keep=}; shift ;;
+            --dry-run)   BELKA_DC_FLAG_DRY_RUN=1; shift ;;
+            --)          shift; belka_dc_rest_append "$@"; break ;;
+            -*)          belka_die "$BELKA_EX_USAGE" "opcion desconocida: $1" ;;
+            *)           belka_dc_rest_append "$1"; shift ;;
+        esac
+    done
+
+    if [ -n "${BELKA_DC_FLAG_JOBS:-}" ] && ! belka_dc_valid_uint "$BELKA_DC_FLAG_JOBS"; then
+        belka_die "$BELKA_EX_USAGE" "--jobs debe ser un entero positivo"
+    fi
+    if [ -n "${BELKA_DC_FLAG_KEEP:-}" ] && ! belka_dc_valid_uint "$BELKA_DC_FLAG_KEEP"; then
+        belka_die "$BELKA_EX_USAGE" "--keep debe ser un entero positivo"
+    fi
+    return 0
+}
+
+# Escribe una clave escalar una sola vez (detecta duplicados de TOML).
+belka_dc_write_once() {
+    _belka_dc_wo_file=$1
+    _belka_dc_wo_val=$2
+    if [ -e "$_belka_dc_wo_file" ]; then
+        belka_log ERROR "clave duplicada en belka.toml: $_belka_dc_wo_file"
+        return 1
+    fi
+    printf '%s' "$_belka_dc_wo_val" > "$_belka_dc_wo_file"
+}
+
+# Carga y valida belka.toml. Deja los datos normalizados en BELKA_DC_DIR.
+#
+# Salida (archivos en BELKA_DC_DIR):
+#   repos, packages (nombre<TAB>version), external.final, local.final,
+#   overrides
+# Globales efectivas (flag > toml > default):
+#   BELKA_DC_UPDATE, BELKA_DC_JOBS, BELKA_DC_VERIFY, BELKA_DC_OFFLINE,
+#   BELKA_DC_PRUNE, BELKA_DC_KEEP, BELKA_DC_ON_CONFLICT, BELKA_DC_DRY_RUN
+belka_dc_load() {
+    BELKA_DC_TOML=$(belka_dc_toml_path)
+    BELKA_DC_LOCK=$(belka_dc_lock_path)
+
+    if [ ! -f "$BELKA_DC_TOML" ]; then
+        belka_log ERROR "no existe belka.toml: $BELKA_DC_TOML"
+        return 1
+    fi
+    if ! belka_dc_ensure_parser; then
+        belka_log ERROR "no se pudo preparar el parser de belka.toml"
+        return 1
+    fi
+
+    BELKA_DC_DIR=$BELKA_TMPDIR/dc
+    rm -rf "$BELKA_DC_DIR"
+    mkdir -p "$BELKA_DC_DIR/ext" "$BELKA_DC_DIR/local" || return 1
+    : > "$BELKA_DC_DIR/repos"
+    : > "$BELKA_DC_DIR/packages"
+    : > "$BELKA_DC_DIR/pkg-names"
+    : > "$BELKA_DC_DIR/overrides"
+
+    if ! awk -f "$BELKA_DC_PARSER" "$BELKA_DC_TOML" > "$BELKA_DC_DIR/raw"; then
+        belka_log ERROR "belka.toml no se pudo interpretar: $BELKA_DC_TOML"
+        return 1
+    fi
+
+    # Defaults de [rebuild] y [switch].
+    _belka_dc_toml_update=0
+    _belka_dc_toml_jobs=4
+    _belka_dc_toml_verify=1
+    _belka_dc_toml_offline=0
+    _belka_dc_toml_prune=0
+    _belka_dc_toml_keep=5
+    _belka_dc_toml_on_conflict=ask
+    _belka_dc_toml_dry_run=0
+    _belka_dc_seen_update=0
+    _belka_dc_seen_jobs=0
+    _belka_dc_seen_verify=0
+    _belka_dc_seen_offline=0
+    _belka_dc_seen_prune=0
+    _belka_dc_seen_keep=0
+    _belka_dc_seen_on_conflict=0
+    _belka_dc_seen_dry_run=0
+
+    while IFS=$BELKA_TAB read -r _belka_dc_key _belka_dc_val _belka_dc_extra; do
+        [ -z "$_belka_dc_extra" ] || {
+            belka_log ERROR "belka.toml: valor con tabulador no soportado"
+            return 1
+        }
+        case $_belka_dc_key in
+            'repos[]')
+                if [ -z "$_belka_dc_val" ]; then
+                    belka_log ERROR "belka.toml: repos[] tiene un elemento vacio"
+                    return 1
+                fi
+                case $_belka_dc_val in
+                    http://*|https://*|file://*|github:*|git@*) ;;
+                    *)
+                        belka_log ERROR "belka.toml: repo con formato invalido: $_belka_dc_val"
+                        return 1
+                        ;;
+                esac
+                if grep -qxF -- "$_belka_dc_val" "$BELKA_DC_DIR/repos"; then
+                    belka_log ERROR "belka.toml: repo duplicado: $_belka_dc_val"
+                    return 1
+                fi
+                printf '%s\n' "$_belka_dc_val" >> "$BELKA_DC_DIR/repos"
+                ;;
+            'packages[]')
+                if [ -z "$_belka_dc_val" ]; then
+                    belka_log ERROR "belka.toml: packages[] tiene un elemento vacio"
+                    return 1
+                fi
+                case $_belka_dc_val in
+                    *@*@*)
+                        belka_log ERROR "belka.toml: version invalida en package: $_belka_dc_val"
+                        return 1
+                        ;;
+                    *@*)
+                        _belka_dc_pkg=${_belka_dc_val%%@*}
+                        _belka_dc_ver=${_belka_dc_val#*@}
+                        ;;
+                    *)
+                        _belka_dc_pkg=$_belka_dc_val
+                        _belka_dc_ver=''
+                        ;;
+                esac
+                if ! belka_dc_valid_name "$_belka_dc_pkg"; then
+                    belka_log ERROR "belka.toml: nombre de package invalido: $_belka_dc_pkg"
+                    return 1
+                fi
+                if [ -n "$_belka_dc_ver" ] && ! belka_dc_valid_version "$_belka_dc_ver"; then
+                    belka_log ERROR "belka.toml: version invalida en package: $_belka_dc_val"
+                    return 1
+                fi
+                if grep -qxF -- "$_belka_dc_pkg" "$BELKA_DC_DIR/pkg-names"; then
+                    belka_log ERROR "belka.toml: package duplicado: $_belka_dc_pkg"
+                    return 1
+                fi
+                printf '%s\n' "$_belka_dc_pkg" >> "$BELKA_DC_DIR/pkg-names"
+                printf '%s\t%s\n' "$_belka_dc_pkg" "$_belka_dc_ver" >> "$BELKA_DC_DIR/packages"
+                ;;
+            rebuild.update|rebuild.jobs|rebuild.verify|rebuild.offline)
+                case $_belka_dc_key in
+                    rebuild.update)
+                        [ "$_belka_dc_seen_update" -eq 0 ] || {
+                            belka_log ERROR "clave duplicada en belka.toml: $_belka_dc_key"
+                            return 1
+                        }
+                        _belka_dc_toml_update=$(belka_dc_bool "$_belka_dc_val") || {
+                            belka_log ERROR "belka.toml: $_belka_dc_key debe ser true o false"
+                            return 1
+                        }
+                        _belka_dc_seen_update=1
+                        ;;
+                    rebuild.jobs)
+                        [ "$_belka_dc_seen_jobs" -eq 0 ] || {
+                            belka_log ERROR "clave duplicada en belka.toml: $_belka_dc_key"
+                            return 1
+                        }
+                        belka_dc_valid_uint "$_belka_dc_val" || {
+                            belka_log ERROR "belka.toml: rebuild.jobs debe ser un entero positivo"
+                            return 1
+                        }
+                        _belka_dc_toml_jobs=$_belka_dc_val
+                        _belka_dc_seen_jobs=1
+                        ;;
+                    rebuild.verify)
+                        [ "$_belka_dc_seen_verify" -eq 0 ] || {
+                            belka_log ERROR "clave duplicada en belka.toml: $_belka_dc_key"
+                            return 1
+                        }
+                        _belka_dc_toml_verify=$(belka_dc_bool "$_belka_dc_val") || {
+                            belka_log ERROR "belka.toml: $_belka_dc_key debe ser true o false"
+                            return 1
+                        }
+                        _belka_dc_seen_verify=1
+                        ;;
+                    rebuild.offline)
+                        [ "$_belka_dc_seen_offline" -eq 0 ] || {
+                            belka_log ERROR "clave duplicada en belka.toml: $_belka_dc_key"
+                            return 1
+                        }
+                        _belka_dc_toml_offline=$(belka_dc_bool "$_belka_dc_val") || {
+                            belka_log ERROR "belka.toml: $_belka_dc_key debe ser true o false"
+                            return 1
+                        }
+                        _belka_dc_seen_offline=1
+                        ;;
+                esac
+                ;;
+            switch.prune|switch.keep_generations|switch.on_conflict|switch.dry_run)
+                case $_belka_dc_key in
+                    switch.prune)
+                        [ "$_belka_dc_seen_prune" -eq 0 ] || {
+                            belka_log ERROR "clave duplicada en belka.toml: $_belka_dc_key"
+                            return 1
+                        }
+                        _belka_dc_toml_prune=$(belka_dc_bool "$_belka_dc_val") || {
+                            belka_log ERROR "belka.toml: $_belka_dc_key debe ser true o false"
+                            return 1
+                        }
+                        _belka_dc_seen_prune=1
+                        ;;
+                    switch.keep_generations)
+                        [ "$_belka_dc_seen_keep" -eq 0 ] || {
+                            belka_log ERROR "clave duplicada en belka.toml: $_belka_dc_key"
+                            return 1
+                        }
+                        belka_dc_valid_uint "$_belka_dc_val" || {
+                            belka_log ERROR "belka.toml: switch.keep_generations debe ser un entero positivo"
+                            return 1
+                        }
+                        _belka_dc_toml_keep=$_belka_dc_val
+                        _belka_dc_seen_keep=1
+                        ;;
+                    switch.on_conflict)
+                        [ "$_belka_dc_seen_on_conflict" -eq 0 ] || {
+                            belka_log ERROR "clave duplicada en belka.toml: $_belka_dc_key"
+                            return 1
+                        }
+                        case $_belka_dc_val in
+                            ask|skip|replace) ;;
+                            *)
+                                belka_log ERROR "belka.toml: switch.on_conflict debe ser ask, skip o replace"
+                                return 1
+                                ;;
+                        esac
+                        _belka_dc_toml_on_conflict=$_belka_dc_val
+                        _belka_dc_seen_on_conflict=1
+                        ;;
+                    switch.dry_run)
+                        [ "$_belka_dc_seen_dry_run" -eq 0 ] || {
+                            belka_log ERROR "clave duplicada en belka.toml: $_belka_dc_key"
+                            return 1
+                        }
+                        _belka_dc_toml_dry_run=$(belka_dc_bool "$_belka_dc_val") || {
+                            belka_log ERROR "belka.toml: $_belka_dc_key debe ser true o false"
+                            return 1
+                        }
+                        _belka_dc_seen_dry_run=1
+                        ;;
+                esac
+                ;;
+            external.*)
+                _belka_dc_rest=${_belka_dc_key#external.}
+                _belka_dc_suffix=${_belka_dc_rest##*.}
+                case $_belka_dc_suffix in
+                    source|version|asset|'bin[]')
+                        _belka_dc_ext=${_belka_dc_rest%.*}
+                        case $_belka_dc_suffix in
+                            source)  _belka_dc_efile=source.sub ;;
+                            version) _belka_dc_efile=version ;;
+                            asset)   _belka_dc_efile=asset ;;
+                            'bin[]') _belka_dc_efile=bin ;;
+                        esac
+                        ;;
+                    *)
+                        _belka_dc_ext=$_belka_dc_rest
+                        _belka_dc_efile=source.simple
+                        ;;
+                esac
+                if ! belka_dc_valid_name "$_belka_dc_ext"; then
+                    belka_log ERROR "belka.toml: nombre de external invalido: $_belka_dc_ext"
+                    return 1
+                fi
+                _belka_dc_edir=$BELKA_DC_DIR/ext/$_belka_dc_ext
+                mkdir -p "$_belka_dc_edir" || return 1
+                if [ "$_belka_dc_efile" = "bin" ]; then
+                    if ! belka_dc_valid_name "$_belka_dc_val"; then
+                        belka_log ERROR "belka.toml: bin invalido en external.$_belka_dc_ext: $_belka_dc_val"
+                        return 1
+                    fi
+                    printf '%s\n' "$_belka_dc_val" >> "$_belka_dc_edir/bin"
+                else
+                    if [ -z "$_belka_dc_val" ]; then
+                        belka_log ERROR "belka.toml: external.$_belka_dc_ext: valor vacio"
+                        return 1
+                    fi
+                    if ! belka_dc_write_once "$_belka_dc_edir/$_belka_dc_efile" "$_belka_dc_val"; then
+                        return 1
+                    fi
+                fi
+                ;;
+            local.*)
+                _belka_dc_name=${_belka_dc_key#local.}
+                if ! belka_dc_valid_name "$_belka_dc_name"; then
+                    belka_log ERROR "belka.toml: nombre de local invalido: $_belka_dc_name"
+                    return 1
+                fi
+                if [ -z "$_belka_dc_val" ]; then
+                    belka_log ERROR "belka.toml: local.$_belka_dc_name: ruta vacia"
+                    return 1
+                fi
+                _belka_dc_tilde='~'
+                case $_belka_dc_val in
+                    "$_belka_dc_tilde")
+                        _belka_dc_path=$HOME
+                        ;;
+                    "$_belka_dc_tilde"/*)
+                        _belka_dc_path=$HOME/${_belka_dc_val#"$_belka_dc_tilde"/}
+                        ;;
+                    *)
+                        _belka_dc_path=$_belka_dc_val
+                        ;;
+                esac
+                case $_belka_dc_path in
+                    /*) ;;
+                    *)
+                        belka_log ERROR "belka.toml: local.$_belka_dc_name debe ser una ruta absoluta o empezar con ~"
+                        return 1
+                        ;;
+                esac
+                if ! belka_dc_write_once "$BELKA_DC_DIR/local/$_belka_dc_name" "$_belka_dc_path"; then
+                    return 1
+                fi
+                ;;
+            *)
+                belka_log ERROR "belka.toml: clave no soportada: $_belka_dc_key"
+                return 1
+                ;;
+        esac
+    done < "$BELKA_DC_DIR/raw"
+
+    # Finaliza [external]: resuelve simple vs subtabla y valida campos.
+    : > "$BELKA_DC_DIR/external.final"
+    if [ -d "$BELKA_DC_DIR/ext" ]; then
+        for _belka_dc_name in $(find "$BELKA_DC_DIR/ext" -mindepth 1 -maxdepth 1 -print | sed 's|.*/||' | LC_ALL=C sort); do
+            [ -d "$BELKA_DC_DIR/ext/$_belka_dc_name" ] || continue
+            _belka_dc_edir=$BELKA_DC_DIR/ext/$_belka_dc_name
+            _belka_dc_src=''
+            if [ -f "$_belka_dc_edir/source.sub" ]; then
+                _belka_dc_src=$(cat "$_belka_dc_edir/source.sub")
+                if [ -f "$_belka_dc_edir/source.simple" ]; then
+                    belka_log WARN "belka.toml: external.$_belka_dc_name definido como simple y como subtabla; gana la subtabla"
+                fi
+            elif [ -f "$_belka_dc_edir/source.simple" ]; then
+                _belka_dc_src=$(cat "$_belka_dc_edir/source.simple")
+            fi
+            if [ -z "$_belka_dc_src" ]; then
+                belka_log ERROR "belka.toml: external.$_belka_dc_name no tiene source"
+                return 1
+            fi
+            _belka_dc_ext_ver='-'
+            _belka_dc_ext_asset='-'
+            if [ -f "$_belka_dc_edir/version" ]; then
+                _belka_dc_ext_ver=$(cat "$_belka_dc_edir/version")
+                if [ -z "$_belka_dc_ext_ver" ]; then
+                    belka_log ERROR "belka.toml: external.$_belka_dc_name: version vacia"
+                    return 1
+                fi
+            fi
+            if [ -f "$_belka_dc_edir/asset" ]; then
+                _belka_dc_ext_asset=$(cat "$_belka_dc_edir/asset")
+                if [ -z "$_belka_dc_ext_asset" ]; then
+                    belka_log ERROR "belka.toml: external.$_belka_dc_name: asset vacio"
+                    return 1
+                fi
+            fi
+            _belka_dc_bins='-'
+            if [ -f "$_belka_dc_edir/bin" ]; then
+                _belka_dc_bins=$(awk 'BEGIN { ORS="" } { if (NR > 1) printf ","; printf "%s", $0 } END { print "" }' "$_belka_dc_edir/bin")
+                if [ -z "$_belka_dc_bins" ]; then
+                    _belka_dc_bins='-'
+                fi
+            fi
+            printf '%s\t%s\t%s\t%s\t%s\n' "$_belka_dc_name" "$_belka_dc_src" \
+                "$_belka_dc_ext_ver" "$_belka_dc_ext_asset" "$_belka_dc_bins" \
+                >> "$BELKA_DC_DIR/external.final"
+            if [ -f "$BELKA_DC_DIR/local/$_belka_dc_name" ]; then
+                belka_log ERROR "belka.toml: $_belka_dc_name esta en [external] y en [local]"
+                return 1
+            fi
+            if grep -qxF -- "$_belka_dc_name" "$BELKA_DC_DIR/pkg-names"; then
+                grep -qxF -- "$_belka_dc_name" "$BELKA_DC_DIR/overrides" ||
+                    printf '%s\n' "$_belka_dc_name" >> "$BELKA_DC_DIR/overrides"
+            fi
+        done
+    fi
+
+    # Finaliza [local].
+    : > "$BELKA_DC_DIR/local.final"
+    if [ -d "$BELKA_DC_DIR/local" ]; then
+        for _belka_dc_name in $(find "$BELKA_DC_DIR/local" -mindepth 1 -maxdepth 1 -print | sed 's|.*/||' | LC_ALL=C sort); do
+            [ -f "$BELKA_DC_DIR/local/$_belka_dc_name" ] || continue
+            _belka_dc_path=$(cat "$BELKA_DC_DIR/local/$_belka_dc_name")
+            printf '%s\t%s\n' "$_belka_dc_name" "$_belka_dc_path" \
+                >> "$BELKA_DC_DIR/local.final"
+            if grep -qxF -- "$_belka_dc_name" "$BELKA_DC_DIR/pkg-names"; then
+                grep -qxF -- "$_belka_dc_name" "$BELKA_DC_DIR/overrides" ||
+                    printf '%s\n' "$_belka_dc_name" >> "$BELKA_DC_DIR/overrides"
+            fi
+        done
+    fi
+
+    # Precedencia: flag de linea de comandos > belka.toml > default.
+    BELKA_DC_UPDATE=${BELKA_DC_FLAG_UPDATE:-$_belka_dc_toml_update}
+    BELKA_DC_JOBS=${BELKA_DC_FLAG_JOBS:-$_belka_dc_toml_jobs}
+    BELKA_DC_VERIFY=${BELKA_DC_FLAG_VERIFY:-$_belka_dc_toml_verify}
+    BELKA_DC_OFFLINE=${BELKA_DC_FLAG_OFFLINE:-$_belka_dc_toml_offline}
+    BELKA_DC_PRUNE=${BELKA_DC_FLAG_PRUNE:-$_belka_dc_toml_prune}
+    BELKA_DC_KEEP=${BELKA_DC_FLAG_KEEP:-$_belka_dc_toml_keep}
+    BELKA_DC_ON_CONFLICT=$_belka_dc_toml_on_conflict
+    BELKA_DC_DRY_RUN=${BELKA_DC_FLAG_DRY_RUN:-$_belka_dc_toml_dry_run}
+    return 0
+}
+
+# Comando interno: imprime la configuracion normalizada (para tests y debug).
+belka_dc_cmd_dump() {
+    belka_dc_parse_flags "$@"
+    if [ -n "${BELKA_DC_REST:-}" ]; then
+        belka_die "$BELKA_EX_USAGE" "argumento inesperado: $(printf '%s' "$BELKA_DC_REST" | head -n 1)"
+    fi
+    belka_dc_load || return 1
+
+    printf 'toml\t%s\n' "$BELKA_DC_TOML"
+    printf 'lock\t%s\n' "$BELKA_DC_LOCK"
+    while IFS= read -r _belka_dc_l; do
+        [ -n "$_belka_dc_l" ] && printf 'repos[]\t%s\n' "$_belka_dc_l"
+    done < "$BELKA_DC_DIR/repos"
+    while IFS=$BELKA_TAB read -r _belka_dc_n _belka_dc_v; do
+        [ -n "$_belka_dc_n" ] || continue
+        [ -n "$_belka_dc_v" ] || _belka_dc_v='-'
+        printf 'package\t%s\t%s\n' "$_belka_dc_n" "$_belka_dc_v"
+    done < "$BELKA_DC_DIR/packages"
+    while IFS=$BELKA_TAB read -r _belka_dc_n _belka_dc_s _belka_dc_v _belka_dc_a _belka_dc_b; do
+        [ -n "$_belka_dc_n" ] && printf 'external\t%s\t%s\t%s\t%s\t%s\n' \
+            "$_belka_dc_n" "$_belka_dc_s" "$_belka_dc_v" "$_belka_dc_a" "$_belka_dc_b"
+    done < "$BELKA_DC_DIR/external.final"
+    while IFS=$BELKA_TAB read -r _belka_dc_n _belka_dc_p; do
+        [ -n "$_belka_dc_n" ] && printf 'local\t%s\t%s\n' "$_belka_dc_n" "$_belka_dc_p"
+    done < "$BELKA_DC_DIR/local.final"
+    while IFS= read -r _belka_dc_o; do
+        [ -n "$_belka_dc_o" ] && printf 'override\t%s\n' "$_belka_dc_o"
+    done < "$BELKA_DC_DIR/overrides"
+    printf 'rebuild.update\t%s\n' "$BELKA_DC_UPDATE"
+    printf 'rebuild.jobs\t%s\n' "$BELKA_DC_JOBS"
+    printf 'rebuild.verify\t%s\n' "$BELKA_DC_VERIFY"
+    printf 'rebuild.offline\t%s\n' "$BELKA_DC_OFFLINE"
+    printf 'switch.prune\t%s\n' "$BELKA_DC_PRUNE"
+    printf 'switch.keep_generations\t%s\n' "$BELKA_DC_KEEP"
+    printf 'switch.on_conflict\t%s\n' "$BELKA_DC_ON_CONFLICT"
+    printf 'switch.dry_run\t%s\n' "$BELKA_DC_DRY_RUN"
+    return 0
+}
+
 # Carga la configuracion global del usuario desde XDG_CONFIG_HOME.
 #
 # Argumentos:
@@ -2804,6 +3665,17 @@ belka_main() {
         info|show)           belka_cmd_info "$@" ;;
         verify|check)        belka_cmd_verify "$@" ;;
         rollback)            belka_cmd_rollback "$@" ;;
+        __dc-dump)           belka_dc_cmd_dump "$@" ;;
+        __dc-parser)
+            belka_dc_ensure_parser || exit $BELKA_EX_DEP
+            cat "$BELKA_DC_PARSER"
+            exit $?
+            ;;
+        __dc-template)
+            belka_dc_ensure_template || exit $BELKA_EX_DEP
+            cat "$BELKA_DC_TEMPLATE"
+            exit $?
+            ;;
 
         help)                belka_usage; exit 0 ;;
         *)
