@@ -6,7 +6,8 @@ PROG_NAME=belka
 BELKA_PREFIX=${BELKA_PREFIX:-}
 BELKA_STATE_DIR=${BELKA_STATE_DIR:-}
 BELKA_CACHE_DIR=${BELKA_CACHE_DIR:-}
-BELKA_INDEX_URL=${BELKA_INDEX_URL:-https://raw.githubusercontent.com/ezequielgk/Belka/main/packages.tsv}
+BELKA_INDEX_URL_DEFAULT='https://raw.githubusercontent.com/ezequielgk/Belka/main/packages.tsv'
+BELKA_INDEX_URL=${BELKA_INDEX_URL:-}
 BELKA_INDEX_TTL=${BELKA_INDEX_TTL:-24}
 
 BELKA_SYSTEM=${BELKA_SYSTEM:-0}
@@ -86,30 +87,32 @@ belka_progress() {
     _belka_curr=$1
     _belka_tot=$2
     _belka_msg=$3
-    
+
+    [ "$BELKA_JSON" -eq 1 ] && return 0
+    [ "$BELKA_LOG_LEVEL" -ge 2 ] || return 0
     [ "$_belka_tot" -eq 0 ] && return 0
-    
+
     _belka_pct=$(( (_belka_curr * 100) / _belka_tot ))
     _belka_filled=$(( (_belka_curr * 40) / _belka_tot ))
     _belka_empty=$(( 40 - _belka_filled ))
-    
+
     _belka_bar=""
     _belka_i=0
     while [ "$_belka_i" -lt "$_belka_filled" ]; do
         _belka_bar="${_belka_bar}#"
         _belka_i=$((_belka_i + 1))
     done
-    
+
     _belka_i=0
     while [ "$_belka_i" -lt "$_belka_empty" ]; do
         _belka_bar="${_belka_bar}-"
         _belka_i=$((_belka_i + 1))
     done
-    
-    printf '\r%-25.25s [%s] %3d%%' "$_belka_msg" "$_belka_bar" "$_belka_pct"
-    
+
+    printf '\r%-25.25s [%s] %3d%%' "$_belka_msg" "$_belka_bar" "$_belka_pct" >&2
+
     if [ "$_belka_curr" -ge "$_belka_tot" ]; then
-        printf '\n'
+        printf '\n' >&2
     fi
 }
 
@@ -257,6 +260,15 @@ belka_sha256() {
 #   0 si descarga exitosa, exit 2 si fallan curl y wget
 belka_download() {
     case $1 in
+        http://*)
+            if [ "${BELKA_REQUIRE_HTTPS:-0}" -eq 1 ]; then
+                belka_log ERROR "descarga por HTTP plano rechazada por seguridad (BELKA_REQUIRE_HTTPS=1): $1"
+                belka_log ERROR "usa https:// o desactiva BELKA_REQUIRE_HTTPS para permitir HTTP"
+                return $BELKA_EX_DOWNLOAD
+            fi
+            ;;
+    esac
+    case $1 in
         http://*|https://*)
             if command -v wget >/dev/null 2>&1; then
                 wget -q --show-progress --timeout=10 --read-timeout=300 -O "$2" "$1"
@@ -312,6 +324,7 @@ belka_jesc() {
     {
         gsub(/\\/, "\\\\")
         gsub(/"/, "\\\"")
+        gsub(/\r/, "\\r")
         gsub(/\t/, "\\t")
         if (NR > 1) printf "\\n"
         printf "%s", $0
@@ -406,15 +419,22 @@ belka_index_load() {
             read -r _belka_new_url < /dev/tty || return $BELKA_EX_USAGE
             BELKA_INDEX_URL="$_belka_new_url"
             
+            case $_belka_new_url in
+                http://*|https://*|file://*) : ;;
+                *)
+                    [ -f "$_belka_new_url" ] ||
+                        belka_log WARN "valor de indice no parece URL ni archivo; se guarda igual: $_belka_new_url"
+                    ;;
+            esac
             _belka_cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/belka"
             mkdir -p "$_belka_cfg_dir"
             if [ -f "$_belka_cfg_dir/config" ]; then
                 _belka_tmp_cfg="$_belka_cfg_dir/config.$$"
                 grep -v "^BELKA_INDEX_URL=" "$_belka_cfg_dir/config" > "$_belka_tmp_cfg" 2>/dev/null || :
-                printf "BELKA_INDEX_URL=%s\n" "$_belka_new_url" >> "$_belka_tmp_cfg"
+                printf '\nBELKA_INDEX_URL=%s\n' "$_belka_new_url" >> "$_belka_tmp_cfg"
                 mv "$_belka_tmp_cfg" "$_belka_cfg_dir/config"
             else
-                printf "BELKA_INDEX_URL=%s\n" "$_belka_new_url" > "$_belka_cfg_dir/config"
+                printf 'BELKA_INDEX_URL=%s\n' "$_belka_new_url" > "$_belka_cfg_dir/config"
             fi
             belka_log INFO "Configuracion guardada en $_belka_cfg_dir/config"
             ;;
@@ -501,8 +521,13 @@ $_belka_l_lines
 EOF
             printf "Selecciona una opción [1]: " >&2
             read -r _belka_ans </dev/tty || _belka_ans=1
-            [ -z "$_belka_ans" ] && _belka_ans=1
-            _belka_l_line=$(printf '%s\n' "$_belka_l_lines" | sed -n "${_belka_ans}p")
+            case $_belka_ans in
+                ''|*[!0-9]*) _belka_ans=1 ;;
+            esac
+            if [ "$_belka_ans" -lt 1 ] || [ "$_belka_ans" -gt "$_belka_l_count" ]; then
+                _belka_ans=1
+            fi
+            _belka_l_line=$(printf '%s\n' "$_belka_l_lines" | awk -v n="$_belka_ans" 'NR==n {print; exit}')
             [ -z "$_belka_l_line" ] && _belka_l_line=$(printf '%s\n' "$_belka_l_lines" | head -n 1)
         else
             belka_log WARN "Multiples formatos de $1 encontrados; auto-seleccionando el primero (modo no interactivo)"
@@ -513,10 +538,23 @@ EOF
     IFS=$BELKA_TAB read -r _belka_l_name BELKA_L_VERSION BELKA_L_URL BELKA_L_SHA BELKA_L_DESC BELKA_L_EXEC BELKA_L_CAT BELKA_L_TERM BELKA_L_TYPE BELKA_L_SIG BELKA_L_ZSYNC << EOF
 $_belka_l_line
 EOF
-    [ -z "$BELKA_L_CAT" ] || [ "$BELKA_L_CAT" = "-" ] && BELKA_L_CAT="Utility"
-    [ -z "$BELKA_L_TERM" ] || [ "$BELKA_L_TERM" = "-" ] && BELKA_L_TERM="N"
-    [ -z "$BELKA_L_TYPE" ] && BELKA_L_TYPE="tar"
-    [ "$BELKA_L_ZSYNC" = "-" ] && BELKA_L_ZSYNC=""
+    if [ -z "$BELKA_L_CAT" ] || [ "$BELKA_L_CAT" = "-" ]; then
+        BELKA_L_CAT="Utility"
+    fi
+    if [ -z "$BELKA_L_TERM" ] || [ "$BELKA_L_TERM" = "-" ]; then
+        BELKA_L_TERM="N"
+    fi
+    if [ -z "$BELKA_L_TYPE" ]; then
+        BELKA_L_TYPE="tar"
+    fi
+    # Convencion: las columnas vacias del indice TSV se escriben como "-" porque
+    # el read con IFS=tab colapsa campos vacios intermedios (H-24).
+    if [ "$BELKA_L_SHA" = "-" ]; then
+        BELKA_L_SHA=""
+    fi
+    if [ "$BELKA_L_ZSYNC" = "-" ]; then
+        BELKA_L_ZSYNC=""
+    fi
     return 0
 }
 
@@ -531,6 +569,7 @@ EOF
 belka_manifest_read() {
     BELKA_M_NAME='' BELKA_M_VERSION='' BELKA_M_URL='' BELKA_M_SHA='' BELKA_M_PREFIX=''
     BELKA_M_TARBALL='' BELKA_M_DATE='' BELKA_M_TYPE='' BELKA_M_ZSYNC=''
+    BELKA_M_CAT='' BELKA_M_TERM=''
     [ -f "$1" ] || return 1
     while IFS='=' read -r _belka_r_key _belka_r_val; do
         case $_belka_r_key in
@@ -542,9 +581,14 @@ belka_manifest_read() {
             tarball)      BELKA_M_TARBALL=$_belka_r_val ;;
             type)         BELKA_M_TYPE=$_belka_r_val ;;
             zsync)        BELKA_M_ZSYNC=$_belka_r_val ;;
+            cat)          BELKA_M_CAT=$_belka_r_val ;;
+            term)         BELKA_M_TERM=$_belka_r_val ;;
             installed_at) BELKA_M_DATE=$_belka_r_val ;;
         esac
     done < "$1"
+    [ -n "$BELKA_M_CAT" ] || BELKA_M_CAT='Utility'
+    [ -n "$BELKA_M_TERM" ] || BELKA_M_TERM='N'
+    return 0
 }
 
 # Escribe las propiedades del paquete en un archivo manifest seguro.
@@ -565,6 +609,8 @@ belka_write_manifest() {
         printf 'tarball=%s\n' "$7"
         printf 'type=%s\n' "$8"
         printf 'zsync=%s\n' "$9"
+        printf 'cat=%s\n' "${10:-Utility}"
+        printf 'term=%s\n' "${11:-N}"
         printf 'installed_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     } > "$1"
 }
@@ -597,13 +643,13 @@ belka_extract() {
                 n = split($0, parts, " -> ")
                 tgt = parts[n]
                 gsub(/^[ \t]+|[ \t]+$/, "", tgt)
-                if (tgt ~ /^\//) bad = 1
+                if (tgt ~ /^\// || tgt ~ /(^|\/)\.\.(\/|$)/) bad = 1
             }
             /^h/ && / link to / {
                 n = split($0, parts, " link to ")
                 tgt = parts[n]
                 gsub(/^[ \t]+|[ \t]+$/, "", tgt)
-                if (tgt ~ /^\//) bad = 1
+                if (tgt ~ /^\// || tgt ~ /(^|\/)\.\.(\/|$)/) bad = 1
             }
             END { exit(bad ? 1 : 0) }
         ' || {
@@ -707,7 +753,16 @@ belka_normalize_staging() {
 #   0, imprime lista en stdout
 belka_build_filelist() {
     ( cd "$1" && find . \( -type f -o -type l \) -print ) |
-        sed 's|^\./||' | LC_ALL=C sort > "$2"
+        sed 's|^\./||' | LC_ALL=C sort > "$2.tmp" || {
+        rm -f "$2.tmp"
+        return 1
+    }
+    if [ ! -s "$2.tmp" ]; then
+        rm -f "$2.tmp"
+        return 1
+    fi
+    mv "$2.tmp" "$2"
+    return 0
 }
 
 # Verifica si los archivos a instalar ya existen y previene colisiones.
@@ -756,31 +811,50 @@ belka_rmdir_chain() {
 #
 # Argumentos:
 #   $1 - Directorio fuente (staging)
-#   $2 - Directorio destino (prefix)
-#   $3 - Nombre del paquete
-#   $4 - Archivo temporal de lista
+#   $2 - IGNORADO (la funcion genera su propia lista; se mantiene la posicion
+#        por compatibilidad con el call site actual)
+#   $3 - Ruta final del manifiesto "files" del paquete (destino del mv)
 # Globales:
-#   Ninguna
+#   BELKA_PREFIX, BELKA_TMPDIR
 # Retorna:
-#   0 si tiene exito copiado completo
+#   0 si tiene exito copiado completo, 1 en fallo
 belka_install_files() {
     _belka_if_installed=$BELKA_TMPDIR/installed.$$
-    
+    _belka_if_backup=$BELKA_TMPDIR/backup.$$
+    mkdir -p "$_belka_if_backup"
+
     ( cd "$1" && find . -type f -o -type l 2>/dev/null ) | sed 's|^\./||' | while IFS= read -r _belka_if_f; do
-        [ -n "$_belka_if_f" ] && rm -f "$BELKA_PREFIX/$_belka_if_f"
+        [ -n "$_belka_if_f" ] || continue
+        if [ -e "$BELKA_PREFIX/$_belka_if_f" ] || [ -L "$BELKA_PREFIX/$_belka_if_f" ]; then
+            mkdir -p "$_belka_if_backup/$(dirname "$_belka_if_f")"
+            cp -a "$BELKA_PREFIX/$_belka_if_f" "$_belka_if_backup/$_belka_if_f" 2>/dev/null
+        fi
+        rm -f "$BELKA_PREFIX/$_belka_if_f"
     done
 
     if ! ( cd "$1" && tar cf - . ) | ( cd "$BELKA_PREFIX" && tar xf - 2>/dev/null ); then
         belka_log ERROR "fallo en la copia masiva; revirtiendo cambios parciales"
-        ( cd "$1" && find . -type f 2>/dev/null ) | sed 's|^\./||' | while IFS= read -r _belka_if_g; do
+        ( cd "$1" && find . -type f -o -type l 2>/dev/null ) | sed 's|^\./||' | while IFS= read -r _belka_if_g; do
             [ -n "$_belka_if_g" ] || continue
             rm -f "$BELKA_PREFIX/$_belka_if_g"
             belka_rmdir_chain "$_belka_if_g"
         done
+        ( cd "$_belka_if_backup" && find . -type f -o -type l 2>/dev/null ) | sed 's|^\./||' | while IFS= read -r _belka_if_b; do
+            [ -n "$_belka_if_b" ] || continue
+            mkdir -p "$BELKA_PREFIX/$(dirname "$_belka_if_b")"
+            mv "$_belka_if_backup/$_belka_if_b" "$BELKA_PREFIX/$_belka_if_b"
+        done
+        rm -rf "$_belka_if_backup"
         return 1
     fi
+    rm -rf "$_belka_if_backup"
 
     ( cd "$1" && find . ! -type d 2>/dev/null ) | sed 's|^\./||' > "$_belka_if_installed"
+    if [ ! -s "$_belka_if_installed" ]; then
+        belka_log ERROR "no se listaron archivos instalados; abortando"
+        rm -f "$_belka_if_installed"
+        return 1
+    fi
     mv "$_belka_if_installed" "$3"
     return 0
 }
@@ -851,27 +925,18 @@ belka_remove_pkg() {
     rm -rf "$_belka_rm_d"
 }
 
-# Orquesta de principio a fin el flujo completo de instalacion de un tarball.
+# Sanea un valor para incrustarlo de forma segura en un archivo .desktop:
+# quita saltos de linea, comillas dobles y backslashes; recorta a 80 caracteres.
 #
 # Argumentos:
-#   Ninguno
+#   $1 - Cadena a sanear
 # Globales:
-#   BELKA_P_NAME, BELKA_P_VERSION, BELKA_P_URL, BELKA_P_SHA, BELKA_P_LOCAL, BELKA_P_SIG, BELKA_P_EXEC
+#   Ninguna
 # Retorna:
-#   0 en exito total de instalacion, exit >0 en cualquier falla critica
-# Extrae metadatos graficos (.desktop e icono) de un paquete.
-#
-# Argumentos:
-#   $1 - Tipo (tar o appimage)
-#   $2 - Nombre del paquete
-#   $3 - Archivo fuente (tarball o appimage)
-#   $4 - Directorio staging
-#   $5 - Si el sha256 fue verificado (1 o 0)
-# Globales:
-#   BELKA_TMPDIR, BELKA_MD_DESKTOP, BELKA_MD_ICON
-# Retorna:
-#   0
-
+#   0 e imprime la cadena saneada en stdout
+belka_desktop_sanitize() {
+    printf '%s' "$1" | tr -d '\n\r"\\' | cut -c1-80
+}
 belka_icon_kind() {
     _kind_head=$(head -c 4 "$1" 2>/dev/null)
     if printf '%s\n' "$_kind_head" | grep -q "PNG"; then
@@ -917,6 +982,19 @@ belka_pick_icon() {
         }
         ' | sort -k1,1nr -k2,2n | awk 'NR==1 { $1=""; $2=""; sub(/^  */,""); print }'
 }
+
+# Extrae metadatos graficos (.desktop e icono) de un paquete.
+#
+# Argumentos:
+#   $1 - Tipo (tar o appimage)
+#   $2 - Nombre del paquete
+#   $3 - Archivo fuente (tarball o appimage)
+#   $4 - Directorio staging
+#   $5 - Si el sha256 fue verificado (1 o 0)
+# Globales:
+#   BELKA_TMPDIR, BELKA_MD_DESKTOP, BELKA_MD_ICON
+# Retorna:
+#   0
 
 belka_extract_metadata() {
     _belka_em_type=$1
@@ -1011,6 +1089,25 @@ belka_extract_metadata() {
     return 0
 }
 
+# Orquesta de principio a fin el flujo completo de instalacion de un tarball.
+#
+# Argumentos:
+#   $1  - Nombre del paquete
+#   $2  - Version
+#   $3  - URL de origen
+#   $4  - sha256 esperado (opcional)
+#   $5  - URL de firma GPG (opcional)
+#   $6  - Tarball local (opcional; si esta vacio se descarga $3)
+#   $7  - Nombre de ejecutable forzado (opcional)
+#   $8  - Categoria para el .desktop (default Utility)
+#   $9  - Terminal Y/N (default N)
+#   $10 - Tipo tar|appimage (default tar)
+#   $11 - Fuente zsync (opcional)
+# Globales:
+#   BELKA_PREFIX, BELKA_STATE_DIR, BELKA_CACHE_DIR, BELKA_TMPDIR, BELKA_FORCE,
+#   BELKA_DRY_RUN, BELKA_SYSTEM, BELKA_OPT_TERM, BELKA_P_APP_NAME
+# Retorna:
+#   0 en exito, codigo de salida BELKA_EX_* en cualquier fallo critico
 belka_perform_install() {
     _belka_p_name=$1
     _belka_p_version=$2
@@ -1039,7 +1136,7 @@ belka_perform_install() {
         if [ ! -f "$_belka_p_cache" ]; then
             _belka_p_size=""
             if command -v curl >/dev/null 2>&1; then
-                _belka_p_bytes=$(curl -sI "$_belka_p_url" 2>/dev/null | awk '{ line = tolower($0) } line ~ /^content-length:/ {print $2; exit}' | tr -d '\r')
+                _belka_p_bytes=$(curl -sI --connect-timeout 5 --max-time 15 "$_belka_p_url" 2>/dev/null | awk '{ line = tolower($0) } line ~ /^content-length:/ {print $2; exit}' | tr -d '\r')
                 if [ -n "$_belka_p_bytes" ] && [ "$_belka_p_bytes" -gt 0 ] 2>/dev/null; then
                     if [ "$_belka_p_bytes" -gt 1048576 ]; then
                         _belka_p_size=" ($((_belka_p_bytes / 1048576)) MB)"
@@ -1073,6 +1170,10 @@ belka_perform_install() {
         belka_log DEBUG "checksum ok: $_belka_p_got"
         _belka_p_sha_verified=1
     else
+        if [ "${BELKA_REQUIRE_SHA:-0}" -eq 1 ]; then
+            belka_log ERROR "$_belka_p_name: el indice no declara sha256; instalacion rechazada (BELKA_REQUIRE_SHA=1)"
+            return $BELKA_EX_VERIFY
+        fi
         belka_log WARN "$_belka_p_name: sin checksum en el indice; no se verifica integridad"
     fi
 
@@ -1106,7 +1207,10 @@ belka_perform_install() {
     [ "$_belka_p_type" = "tar" ] && belka_normalize_staging "$_belka_p_staging"
 
     _belka_p_list=$BELKA_TMPDIR/files.$$
-    belka_build_filelist "$_belka_p_staging" "$_belka_p_list"
+    if ! belka_build_filelist "$_belka_p_staging" "$_belka_p_list"; then
+        belka_log ERROR "no se pudo generar la lista de archivos de $_belka_p_name"
+        return $BELKA_EX_INSTALL
+    fi
     
     _belka_p_opt_staging="$BELKA_TMPDIR/sandbox.$$"
     _belka_tgt_dir="pkg/tar/$_belka_p_name"
@@ -1122,7 +1226,10 @@ belka_perform_install() {
     rm -rf "$_belka_p_staging"
     mv "$_belka_p_opt_staging" "$_belka_p_staging"
     
-    belka_build_filelist "$_belka_p_staging" "$_belka_p_list"
+    if ! belka_build_filelist "$_belka_p_staging" "$_belka_p_list"; then
+        belka_log ERROR "no se pudo generar la lista de archivos de $_belka_p_name"
+        return $BELKA_EX_INSTALL
+    fi
 
     if [ "$BELKA_DRY_RUN" -eq 1 ]; then
         _belka_p_count=$(wc -l < "$_belka_p_list" | tr -dc '0-9')
@@ -1181,7 +1288,8 @@ belka_perform_install() {
     fi
     
     belka_write_manifest "$_belka_p_state/manifest" "$_belka_p_name" "$_belka_p_version" \
-        "$_belka_p_url" "$_belka_p_sha" "$BELKA_PREFIX" "$(basename "$_belka_p_src")" "$_belka_p_type" "$_belka_p_zsync"
+        "$_belka_p_url" "$_belka_p_sha" "$BELKA_PREFIX" "$(basename "$_belka_p_src")" "$_belka_p_type" "$_belka_p_zsync" \
+        "$_belka_p_cat" "$_belka_p_term"
     
     belka_log STEP "Configurando ejecutable y enlaces..."
     belka_extract_metadata "$_belka_p_type" "$_belka_p_name" "$_belka_p_src" "$_belka_p_staging" "$_belka_p_sha_verified"
@@ -1204,13 +1312,15 @@ belka_perform_install() {
                 *) _belka_icon_kind="png" ;;
             esac
         fi
-        
+
         if [ "$_belka_icon_kind" = "svg" ]; then
             mkdir -p "$_belka_icons_svg_dir" 2>/dev/null
-            cp -L "$_belka_real_icon" "$_belka_icons_svg_dir/$_belka_p_name.svg" 2>/dev/null
-            printf '%s
-' "$_belka_icons_svg_dir/$_belka_p_name.svg" >> "$_belka_p_state/files"
-            _belka_has_md=1
+            if cp -L "$_belka_real_icon" "$_belka_icons_svg_dir/$_belka_p_name.svg" 2>/dev/null; then
+                printf '%s\n' "$_belka_icons_svg_dir/$_belka_p_name.svg" >> "$_belka_p_state/files"
+                _belka_has_md=1
+            else
+                belka_log WARN "no se pudo copiar el icono svg de $_belka_p_name; se omite del manifest"
+            fi
         else
             _belka_sz=$(belka_png_size "$_belka_real_icon")
             case "$_belka_sz" in
@@ -1220,10 +1330,12 @@ belka_perform_install() {
             _belka_png_tgt="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/${_belka_sz}x${_belka_sz}/apps"
             [ "$BELKA_SYSTEM" -eq 1 ] && _belka_png_tgt="/usr/share/icons/hicolor/${_belka_sz}x${_belka_sz}/apps"
             mkdir -p "$_belka_png_tgt" 2>/dev/null
-            cp -L "$_belka_real_icon" "$_belka_png_tgt/$_belka_p_name.png" 2>/dev/null
-            printf '%s
-' "$_belka_png_tgt/$_belka_p_name.png" >> "$_belka_p_state/files"
-            _belka_has_md=1
+            if cp -L "$_belka_real_icon" "$_belka_png_tgt/$_belka_p_name.png" 2>/dev/null; then
+                printf '%s\n' "$_belka_png_tgt/$_belka_p_name.png" >> "$_belka_p_state/files"
+                _belka_has_md=1
+            else
+                belka_log WARN "no se pudo copiar el icono png de $_belka_p_name; se omite del manifest"
+            fi
         fi
     fi
 
@@ -1316,31 +1428,47 @@ $_belka_cand"
 
             _belka_term_val="false"
             [ "$BELKA_OPT_TERM" = "1" ] && _belka_term_val="true"
-            
-            _belka_d_name="${BELKA_P_APP_NAME:-$_belka_p_name}"
-            _belka_d_name="$(awk 'BEGIN{print toupper(substr(ARGV[1],1,1)) substr(ARGV[1],2)}' "$_belka_d_name")"
-            
+
+            _belka_d_name=$(belka_desktop_sanitize "${BELKA_P_APP_NAME:-$_belka_p_name}")
             if [ -n "$BELKA_MD_DESKTOP" ]; then
                 _belka_orig_name=$(sed -n 's/^Name=//p' "$BELKA_MD_DESKTOP" | head -n 1)
-                [ -n "$_belka_orig_name" ] && _belka_d_name="$_belka_orig_name"
-                
-                awk -v exec="$BELKA_PREFIX/bin/${_belka_bin_name%.AppImage}" -v term="$_belka_term_val" -v name="$_belka_d_name" -v icon="$_belka_p_name" '
-                    BEGIN { exec_done=0; term_done=0; name_done=0; icon_done=0 }
-                    /^Exec=/ { print "Exec=" exec; exec_done=1; next }
-                    /^Terminal=/ { print "Terminal=" term; term_done=1; next }
-                    /^Name=/ { print "Name=" name; name_done=1; next }
-                    /^Icon=/ { print "Icon=" icon; icon_done=1; next }
-                    { print }
-                    END {
-                        if (!exec_done) print "Exec=" exec
-                        if (!term_done) print "Terminal=" term
-                        if (!name_done) print "Name=" name
-                        if (!icon_done) print "Icon=" icon
-                    }
-                ' "$BELKA_MD_DESKTOP" > "$_belka_desk_file"
-                _belka_has_md=1
-            else
-                cat <<EOF2 > "$_belka_desk_file"
+                if [ -n "$_belka_orig_name" ]; then
+                    _belka_d_name=$(belka_desktop_sanitize "$_belka_orig_name")
+                fi
+            fi
+            _belka_p_cat=$(belka_desktop_sanitize "${_belka_p_cat:-Utility}")
+
+            _belka_desktop_ok=1
+            case $_belka_bin_name in
+                ''|*[!A-Za-z0-9._+-]*)
+                    belka_log WARN "nombre de ejecutable inseguro para .desktop: $_belka_bin_name; se omite el acceso directo"
+                    _belka_desktop_ok=0
+                    ;;
+            esac
+
+            if [ "$_belka_desktop_ok" -eq 1 ]; then
+                if [ -n "$BELKA_MD_DESKTOP" ]; then
+                    if awk -v exec="$BELKA_PREFIX/bin/${_belka_bin_name%.AppImage}" \
+                           -v term="$_belka_term_val" -v name="$_belka_d_name" -v icon="$_belka_p_name" '
+                        BEGIN { exec_done=0; term_done=0; name_done=0; icon_done=0 }
+                        /^Exec=/     { print "Exec=" exec;     exec_done=1; next }
+                        /^Terminal=/ { print "Terminal=" term; term_done=1; next }
+                        /^Name=/     { print "Name=" name;     name_done=1; next }
+                        /^Icon=/     { print "Icon=" icon;     icon_done=1; next }
+                        { print }
+                        END {
+                            if (!exec_done) print "Exec=" exec
+                            if (!term_done) print "Terminal=" term
+                            if (!name_done) print "Name=" name
+                            if (!icon_done) print "Icon=" icon
+                        }
+                    ' "$BELKA_MD_DESKTOP" > "$_belka_desk_file"; then
+                        _belka_has_md=1
+                    else
+                        belka_log WARN "no se pudo escribir el .desktop de $_belka_p_name"
+                    fi
+                else
+                    if cat <<EOF2 > "$_belka_desk_file"
 [Desktop Entry]
 Type=Application
 Name=$_belka_d_name
@@ -1348,23 +1476,29 @@ Exec="$BELKA_PREFIX/bin/${_belka_bin_name%.AppImage}"
 Terminal=$_belka_term_val
 Categories=${_belka_p_cat};
 EOF2
-                if [ -n "$BELKA_MD_ICON" ]; then
-                    echo "Icon=$_belka_p_name" >> "$_belka_desk_file"
+                    then
+                        if [ -n "$BELKA_MD_ICON" ]; then
+                            echo "Icon=$_belka_p_name" >> "$_belka_desk_file"
+                        fi
+                        _belka_has_md=1
+                    else
+                        belka_log WARN "no se pudo escribir el .desktop de $_belka_p_name"
+                    fi
                 fi
-            fi
 
-            printf '%s\n' "$_belka_desk_file" >> "$_belka_p_state/files"
-            if [ "$_belka_has_md" -eq 1 ]; then
-                belka_log INFO "metadata grafica integrada (icono y/o .desktop)"
-            else
-                belka_log INFO "acceso directo creado: $_belka_desk_file"
-            fi
-            
-            command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$_belka_desk_dir"
-            _belka_icon_cache_dir="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
-            [ "$BELKA_SYSTEM" -eq 1 ] && _belka_icon_cache_dir="/usr/share/icons/hicolor"
-            if [ "$_belka_has_md" -eq 1 ]; then
-                command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q "$_belka_icon_cache_dir" >/dev/null 2>&1 || :
+                printf '%s\n' "$_belka_desk_file" >> "$_belka_p_state/files"
+                if [ "$_belka_has_md" -eq 1 ]; then
+                    belka_log INFO "metadata grafica integrada (icono y/o .desktop)"
+                else
+                    belka_log INFO "acceso directo creado: $_belka_desk_file"
+                fi
+
+                command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$_belka_desk_dir"
+                _belka_icon_cache_dir="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
+                [ "$BELKA_SYSTEM" -eq 1 ] && _belka_icon_cache_dir="/usr/share/icons/hicolor"
+                if [ "$_belka_has_md" -eq 1 ]; then
+                    command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q "$_belka_icon_cache_dir" >/dev/null 2>&1 || :
+                fi
             fi
         fi
         
@@ -1415,6 +1549,22 @@ belka_resolve_pkg() {
              s/\.gz$//; s/\.bz2$//; s/\.xz$//; s/\.zst$//')
         [ -n "$BELKA_R_NAME" ] || BELKA_R_NAME=$_belka_res_base
         BELKA_R_VERSION=local
+        # H-25: 'update <pkg> <tarball>' debe actualizar el paquete <pkg>, no crear
+        # uno nuevo con el id derivado del tarball. BELKA_UPD_PKG lo setea el re-exec.
+        if [ -n "${BELKA_UPD_PKG:-}" ]; then
+            case $BELKA_R_NAME in
+                "$BELKA_UPD_PKG"-*)
+                    BELKA_R_VERSION=${BELKA_R_NAME#"$BELKA_UPD_PKG"-}
+                    ;;
+            esac
+            case $BELKA_R_VERSION in
+                ''|*/*|*..*|.) BELKA_R_VERSION=local ;;
+            esac
+            if [ "$BELKA_R_VERSION" = "local" ]; then
+                belka_log WARN "no se pudo inferir la version del tarball para $BELKA_UPD_PKG; se registra como 'local'"
+            fi
+            BELKA_R_NAME=$BELKA_UPD_PKG
+        fi
         BELKA_R_URL=$1
         BELKA_R_SHA=$(belka_sha256 "$1" 2>/dev/null || printf '')
         BELKA_R_SIG=''
@@ -1425,6 +1575,10 @@ belka_resolve_pkg() {
         case "$1" in
             *.AppImage|*.appimage) BELKA_R_TYPE='appimage' ;;
         esac
+        # H-27: conservar categoria/terminal del paquete anterior; debe ir DESPUES
+        # de los defaults de arriba, que de otro modo los pisan.
+        [ -n "${BELKA_UPD_CAT:-}" ] && BELKA_R_CAT=$BELKA_UPD_CAT
+        [ -n "${BELKA_UPD_TERM:-}" ] && BELKA_R_TERM=$BELKA_UPD_TERM
         case "$BELKA_R_NAME" in
             */*|*..*|.*) belka_log ERROR "nombre de paquete invalido: $BELKA_R_NAME"; return $BELKA_EX_USAGE ;;
         esac
@@ -1509,7 +1663,14 @@ belka_cmd_install() {
             q) BELKA_LOG_LEVEL=1 ;;
             v) BELKA_LOG_LEVEL=3 ;;
             j) BELKA_JSON=1 ;;
-            e) BELKA_OPT_EXEC="$OPTARG" ;;
+            e)
+                case $OPTARG in
+                    ''|*/*|*..*|.)
+                        belka_die $BELKA_EX_USAGE "nombre de ejecutable invalido: $OPTARG"
+                        ;;
+                esac
+                BELKA_OPT_EXEC="$OPTARG"
+                ;;
             T) BELKA_OPT_TYPE="$OPTARG" ;;
             t) BELKA_OPT_TERM=1 ;;
             z) BELKA_OPT_ZSYNC="$OPTARG" ;;
@@ -1626,7 +1787,7 @@ belka_resolve_zsync_url() {
             _belka_rz_api="https://api.github.com/repos/$_belka_rz_own/$_belka_rz_rep/releases/latest"
             [ "$_belka_rz_rel" != "latest" ] && _belka_rz_api="https://api.github.com/repos/$_belka_rz_own/$_belka_rz_rep/releases/tags/$_belka_rz_rel"
             
-            _belka_rz_json=$(curl -sSfL "$_belka_rz_api" 2>/dev/null) || return 1
+            _belka_rz_json=$(curl -sSfL --connect-timeout 10 --max-time 60 "$_belka_rz_api" 2>/dev/null) || return 1
             _belka_rz_tag=$(printf '%s\n' "$_belka_rz_json" | awk -F'"' '/"tag_name":/ {print $4; exit}')
             
             _belka_rz_regex=$(printf '%s\n' "$_belka_rz_glb" | sed 's/\./\\./g; s/\*/.*/g' | awk '{print tolower($0)}')
@@ -1646,68 +1807,6 @@ belka_resolve_zsync_url() {
             return 1
             ;;
     esac
-}
-
-belka_appimage_delta_update() {
-    _belka_ad_name=$1
-    belka_manifest_read "$BELKA_STATE_DIR/$_belka_ad_name/manifest"
-    [ "$BELKA_M_TYPE" != "appimage" ] && return 1
-    [ "$BELKA_NO_ZSYNC" = "1" ] && return 1
-    command -v zsync >/dev/null 2>&1 || return 1
-    
-    _belka_ad_seed="$BELKA_PREFIX/pkg/appimage/$_belka_ad_name/$BELKA_M_TARBALL"
-    [ ! -f "$_belka_ad_seed" ] && _belka_ad_seed=$(find "$BELKA_PREFIX/pkg/appimage/$_belka_ad_name" -name "*.AppImage" 2>/dev/null | head -n 1)
-    [ ! -f "$_belka_ad_seed" ] && return 1
-    
-    _belka_ad_src=${BELKA_OPT_ZSYNC:-}
-    [ -z "$_belka_ad_src" ] && _belka_ad_src=$BELKA_M_ZSYNC
-    if [ -z "$_belka_ad_src" ]; then
-        if belka_index_load >/dev/null 2>&1; then
-            belka_index_lookup "$_belka_ad_name" "$BELKA_M_TYPE" 1 && [ -n "$BELKA_L_ZSYNC" ] && [ "$BELKA_L_ZSYNC" != "-" ] && _belka_ad_src=$BELKA_L_ZSYNC
-        fi
-    fi
-    [ -z "$_belka_ad_src" ] && _belka_ad_src=$(belka_read_upd_info "$_belka_ad_seed")
-    [ -z "$_belka_ad_src" ] && return 1
-    
-    _belka_ad_res=$(belka_resolve_zsync_url "$_belka_ad_src") || return 1
-    _belka_ad_url=$(printf '%s\n' "$_belka_ad_res" | cut -f1)
-    _belka_ad_ver=$(printf '%s\n' "$_belka_ad_res" | cut -f2)
-    
-    [ -z "$_belka_ad_ver" ] && _belka_ad_ver=$BELKA_L_VERSION
-    [ -z "$_belka_ad_ver" ] && _belka_ad_ver=$BELKA_M_VERSION
-    
-    _belka_ad_sha=$BELKA_L_SHA
-    
-    _belka_ad_norm_v1=$(printf '%s' "$_belka_ad_ver" | sed 's/^v//')
-    _belka_ad_norm_v2=$(printf '%s' "$BELKA_M_VERSION" | sed 's/^v//')
-    if [ "$_belka_ad_norm_v1" = "$_belka_ad_norm_v2" ]; then
-        belka_log INFO "$_belka_ad_name ya esta al dia"
-        return 0
-    fi
-    
-    belka_log STEP "Actualizando $_belka_ad_name via delta (zsync)..."
-    _belka_ad_tmp="$BELKA_TMPDIR/$_belka_ad_name.AppImage"
-    if ! ( cd "$BELKA_TMPDIR" && zsync -i "$_belka_ad_seed" -o "$_belka_ad_name.AppImage" "$_belka_ad_url" >/dev/null 2>&1 ); then
-        return 1
-    fi
-    
-    if [ -n "$_belka_ad_sha" ]; then
-        _belka_ad_got=$(belka_sha256 "$_belka_ad_tmp" 2>/dev/null || printf '')
-        if [ "$_belka_ad_got" != "$_belka_ad_sha" ]; then
-            belka_log WARN "zsync checksum invalido, se intentara descarga completa"
-            rm -f "$_belka_ad_tmp"
-            return 1
-        fi
-    else
-        belka_log WARN "sin checksum de referencia; se confia en https"
-    fi
-    
-    _belka_ad_force=$BELKA_FORCE
-    BELKA_FORCE=1
-    belka_perform_install "$_belka_ad_name" "$_belka_ad_ver" "${_belka_ad_url%.zsync}" "$_belka_ad_sha" '' "$_belka_ad_tmp" '' "$BELKA_L_CAT" "$BELKA_L_TERM" "appimage" "$_belka_ad_src"
-    _belka_ad_rc=$?
-    BELKA_FORCE=$_belka_ad_force
-    return "$_belka_ad_rc"
 }
 
 belka_update_one() {
@@ -1884,18 +1983,30 @@ belka_cmd_update() {
         belka_log STEP "Actualizando $1 desde tarball local..."
         [ -n "$_belka_prev_name" ] && belka_log DEBUG "nombre de escritorio preservado: $_belka_prev_name"
         export BELKA_R_NAME="$1"
+        # H-25: el re-exec de install resuelve el tarball como el paquete $1 (no como id del tarball).
+        export BELKA_UPD_PKG="$1"
+        # H-27: conservar categoria/terminal del manifiesto anterior a traves del re-exec.
+        if [ -f "$BELKA_STATE_DIR/$1/manifest" ]; then
+            # H-25: el update in situ necesita manifest.bak para que rollback funcione.
+            cp -p "$BELKA_STATE_DIR/$1/manifest" "$BELKA_STATE_DIR/$1/manifest.bak"
+            belka_manifest_read "$BELKA_STATE_DIR/$1/manifest" || BELKA_M_CAT='' BELKA_M_TERM=''
+            [ -n "${BELKA_M_CAT:-}" ] && export BELKA_UPD_CAT="$BELKA_M_CAT"
+            [ -n "${BELKA_M_TERM:-}" ] && export BELKA_UPD_TERM="$BELKA_M_TERM"
+        fi
         export BELKA_P_APP_NAME="${_belka_prev_name:-$1}"
-        export BELKA_IS_LOCAL_UPDATE=1
         export BELKA_SYSTEM BELKA_LOG_LEVEL BELKA_DRY_RUN BELKA_JSON
         
-        _belka_upd_args="-f"
-        [ "$BELKA_SYSTEM" -eq 1 ] && _belka_upd_args="$_belka_upd_args -s"
-        [ "$BELKA_DRY_RUN" -eq 1 ] && _belka_upd_args="$_belka_upd_args -n"
-        [ "$BELKA_LOG_LEVEL" -eq 1 ] && _belka_upd_args="$_belka_upd_args -q"
-        [ "$BELKA_LOG_LEVEL" -eq 3 ] && _belka_upd_args="$_belka_upd_args -v"
-        [ "$BELKA_JSON" -eq 1 ] && _belka_upd_args="$_belka_upd_args -j"
-
-        "$_belka_self" install "$_belka_upd_args" "$2"
+        _belka_upd_tar=$2
+        set -- install -f
+        [ "$BELKA_SYSTEM" -eq 1 ] && set -- "$@" -s
+        [ "$BELKA_DRY_RUN" -eq 1 ] && set -- "$@" -n
+        [ "$BELKA_JSON" -eq 1 ] && set -- "$@" -j
+        case $BELKA_LOG_LEVEL in
+            1) set -- "$@" -q ;;
+            3) set -- "$@" -v ;;
+        esac
+        set -- "$@" "$_belka_upd_tar"
+        "$_belka_self" "$@"
         return $?
     fi
 
@@ -2056,12 +2167,25 @@ belka_cmd_upgrade() {
 
     if [ "$BELKA_JSON" -eq 1 ]; then
         _belka_up_fcount=0
-        [ -n "$_belka_up_failed" ] && _belka_up_fcount=$(printf '%s\n' "$_belka_up_failed" | wc -w)
+        _belka_up_failed_json=""
+        if [ -n "$_belka_up_failed" ]; then
+            _belka_up_fcount=$(printf '%s\n' "$_belka_up_failed" | wc -w)
+            for _belka_up_f in $_belka_up_failed; do
+                _belka_up_failed_json="$_belka_up_failed_json\"$(belka_jesc "$_belka_up_f")\","
+            done
+            _belka_up_failed_json=${_belka_up_failed_json%,}
+        fi
+        if [ -z "$_belka_up_failed" ]; then
+            _belka_up_status="success"
+        else
+            _belka_up_status="error"
+        fi
         printf '{"status":"%s","updated":%d,"failed":%d,"failed_packages":[%s]}\n' \
-            "$([ -z "$_belka_up_failed" ] && echo "success" || echo "error")" \
-            "$_belka_up_ok" "$_belka_up_fcount" \
-            "$(for f in $_belka_up_failed; do printf '"%s",' "$f"; done | sed 's/,$//')"
-        [ -n "$_belka_up_failed" ] && return $BELKA_EX_INSTALL || return 0
+            "$_belka_up_status" "$_belka_up_ok" "$_belka_up_fcount" "$_belka_up_failed_json"
+        if [ -n "$_belka_up_failed" ]; then
+            return $BELKA_EX_INSTALL
+        fi
+        return 0
     fi
 
     if [ -n "$_belka_up_failed" ]; then
@@ -2125,7 +2249,15 @@ belka_cmd_rollback() {
        [ "$(belka_sha256 "$_belka_rb_cache" 2>/dev/null)" = "$_belka_rb_sha" ]; then
         _belka_rb_src=$_belka_rb_cache
     else
-        _belka_rb_src=$BELKA_TMPDIR/rollback.$$
+        # H-29: belka_extract elige el descompresor por extension del nombre;
+        # un temporal sin extension ("rollback.$$") siempre fallaba. Se usa el
+        # basename del tarball (o de la URL) para conservar la extension.
+        case $(basename "${_belka_rb_tarball:-}") in
+            *.tar.gz|*.tgz|*.tar.xz|*.txz|*.tar.bz2|*.tbz2|*.tar.zst|*.tzst|*.zip|*.gz|*.bz2|*.xz|*.zst)
+                _belka_rb_src=$BELKA_TMPDIR/rollback.$$_$(basename "$_belka_rb_tarball") ;;
+            *)
+                _belka_rb_src=$BELKA_TMPDIR/rollback.$$_$(basename "${_belka_rb_url%%\?*}") ;;
+        esac
         if ! belka_download "$_belka_rb_url" "$_belka_rb_src"; then
             belka_die $BELKA_EX_DOWNLOAD "no se pudo recuperar la version anterior de $_belka_rb_url"
         fi
@@ -2161,24 +2293,6 @@ belka_cmd_rollback() {
         mv "$BELKA_TMPDIR/files.prev.$$" "$_belka_rb_state/files.bak"
     belka_log INFO "rollback completado: $_belka_rb_name -> $_belka_rb_version"
     exit $BELKA_EX_OK
-}
-
-
-
-# Lista unicamente los ID de los paquetes que se encuentran instalados.
-#
-# Argumentos:
-#   Ninguno
-# Globales:
-#   BELKA_STATE_DIR
-# Retorna:
-#   0 e imprime nombres en stdout
-belka_installed_names() {
-    for _belka_li_d in "$BELKA_STATE_DIR"/*/; do
-        [ -f "$_belka_li_d/manifest" ] || continue
-        belka_manifest_read "$_belka_li_d/manifest"
-        [ -n "$BELKA_M_NAME" ] && printf '%s\n' "$BELKA_M_NAME"
-    done
 }
 
 # Comando principal 'list': imprime la tabla o JSON de todos los instalados.
@@ -2241,6 +2355,18 @@ belka_cmd_list() {
     _belka_desk_base="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
     [ "$BELKA_SYSTEM" -eq 1 ] && _belka_desk_base="/usr/share/applications"
 
+    _belka_ls_map=$BELKA_TMPDIR/binmap.$$
+    : > "$_belka_ls_map"
+    if [ -d "$BELKA_PREFIX/bin" ]; then
+        for _belka_ls_bin in "$BELKA_PREFIX/bin"/*; do
+            [ -h "$_belka_ls_bin" ] || continue
+            _belka_ls_tgt=$(readlink "$_belka_ls_bin")
+            case $_belka_ls_tgt in
+                */pkg/*) printf '%s\t%s\n' "$_belka_ls_tgt" "$(basename "$_belka_ls_bin")" >> "$_belka_ls_map" ;;
+            esac
+        done
+    fi
+
     _belka_ls_any=0
     for _belka_ls_d in "$BELKA_STATE_DIR"/*/; do
         [ -d "$_belka_ls_d" ] || continue
@@ -2256,15 +2382,11 @@ belka_cmd_list() {
         [ -z "$_belka_ls_type" ] && _belka_ls_type="tar"
 
         _belka_ls_name=""
-        
-        if [ -d "$BELKA_PREFIX/bin" ]; then
-            for _belka_ls_bin in "$BELKA_PREFIX/bin"/*; do
-                [ -h "$_belka_ls_bin" ] || continue
-                if readlink "$_belka_ls_bin" | grep -Fq "/$_belka_ls_id/"; then
-                    _belka_ls_name=$(basename "$_belka_ls_bin")
-                    break
-                fi
-            done
+        if [ -s "$_belka_ls_map" ]; then
+            _belka_ls_name=$(awk -F'\t' -v id="$_belka_ls_id" '
+                {
+                    if (index($1, "/" id "/") > 0) { print $2; exit }
+                }' "$_belka_ls_map")
         fi
         
         if [ -z "$_belka_ls_name" ]; then
@@ -2276,10 +2398,18 @@ belka_cmd_list() {
         
         [ -z "$_belka_ls_name" ] && _belka_ls_name="$_belka_ls_id"
 
-        _belka_ls_date=$(date -r "$_belka_ls_d" -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null)
+        _belka_ls_date=""
+        case $(uname -s 2>/dev/null) in
+            Darwin|*BSD*)
+                _belka_ls_date=$(LC_ALL=C stat -f '%Sm' -t '%Y-%m-%dT%H:%M:%SZ' "$_belka_ls_d" 2>/dev/null)
+                ;;
+            *)
+                _belka_ls_date=$(LC_ALL=C stat -c '%y' "$_belka_ls_d" 2>/dev/null |
+                    awk '{print $1 "T" substr($2, 1, 8) "Z"}')
+                ;;
+        esac
         if [ -z "$_belka_ls_date" ]; then
-            _belka_ls_date=$(stat -c "%y" "$_belka_ls_d" 2>/dev/null | awk '{print $1"T"$2"Z"}' | awk -F. '{print $1"Z"}')
-            [ -z "$_belka_ls_date" ] && _belka_ls_date="desconocida"
+            _belka_ls_date="desconocida"
         fi
 
         printf "%-20.20s %-25.25s %-15.15s %-10.10s %s\n" "$_belka_ls_id" "$_belka_ls_name" "$_belka_ls_ver" "$_belka_ls_type" "$_belka_ls_date"
@@ -2324,14 +2454,17 @@ belka_cmd_search() {
 
     if [ "$BELKA_JSON" -eq 1 ]; then
         printf '{"results":['
-        _belka_s_first=1
         awk -F "$BELKA_TAB" -v p="$_belka_s_pat" '
-            BEGIN { pl = tolower(p) }
+            BEGIN { pl = tolower(p); f = 0 }
             $1 ~ /^#/ || NF < 4 { next }
             {
                 line = tolower($0)
                 if (index(line, pl) > 0) {
-                    d = $5; gsub(/"/, "\\\"", d)
+                    d = $5
+                    gsub(/\\/, "\\\\", d)
+                    gsub(/"/, "\\\"", d)
+                    gsub(/\r/, "\\r", d)
+                    gsub(/\t/, "\\t", d)
                     t = ($9 == "" ? "tar" : $9)
                     printf "%s{\"name\":\"%s\",\"version\":\"%s\",\"type\":\"%s\",\"description\":\"%s\"}",
                         (f++ ? "," : ""), $1, $2, t, d
@@ -2522,15 +2655,17 @@ belka_normargs() {
     BELKA_NORMED=''
     for _belka_na_arg do
         case $_belka_na_arg in
+            *'
+'*) belka_die $BELKA_EX_USAGE "argumento con salto de linea no soportado" ;;
             --dry-run)  _belka_na_arg=-n ;;
             --force)    _belka_na_arg=-f ;;
-            --all)      _belka_na_arg=-a ;;
             --quiet)    _belka_na_arg=-q ;;
             --verbose)  _belka_na_arg=-v ;;
             --json)     _belka_na_arg=-j ;;
             --system)   _belka_na_arg=-s ;;
             --yes)      _belka_na_arg=-y ;;
             --exec)     _belka_na_arg=-e ;;
+            --exec=*)   _belka_na_arg="-e${_belka_na_arg#*=}" ;;
             --type)     _belka_na_arg=-T ;;
             --type=*)   _belka_na_arg="-T${_belka_na_arg#*=}" ;;
             --terminal) _belka_na_arg=-t ;;
@@ -2545,6 +2680,7 @@ belka_normargs() {
 $_belka_na_arg"
         fi
     done
+    return 0
 }
 
 # Imprime de forma tabular y limpia la informacion y menu de ayuda de uso global.
@@ -2596,6 +2732,8 @@ OPCIONES GLOBALES:
 ENTORNO Y RUTAS:
   BELKA_INDEX_URL           Fuente del índice remoto (~/.config/belka/config)
   BELKA_CACHE_DIR           Ruta del caché (por defecto: ~/.cache/belka/)
+  BELKA_REQUIRE_SHA=1       Exige sha256 en el índice (rechaza paquetes sin checksum)
+  BELKA_REQUIRE_HTTPS=1     Rechaza descargas por HTTP plano
 EOF
 }
 
@@ -2619,6 +2757,8 @@ belka_main() {
     [ -n "$_belka_env_cache" ] && BELKA_CACHE_DIR=$_belka_env_cache
     [ -n "$_belka_env_index" ] && BELKA_INDEX_URL=$_belka_env_index
     [ -n "$_belka_env_ttl" ] && BELKA_INDEX_TTL=$_belka_env_ttl
+    # H-28: el default solo aplica si ni el entorno ni el config definieron una URL.
+    [ -n "$BELKA_INDEX_URL" ] || BELKA_INDEX_URL=$BELKA_INDEX_URL_DEFAULT
 
     while [ $# -gt 0 ]; do
         case $1 in
@@ -2631,6 +2771,7 @@ belka_main() {
             -n|--dry-run) BELKA_DRY_RUN=1; shift ;;
             -f|--force)   BELKA_FORCE=1; shift ;;
             --offline)    BELKA_OFFLINE=1; shift ;;
+            --no-zsync)   BELKA_NO_ZSYNC=1; shift ;;
             --index)
                 [ $# -ge 2 ] || belka_die $BELKA_EX_USAGE "--index requiere un valor"
                 BELKA_INDEX_URL=$2
