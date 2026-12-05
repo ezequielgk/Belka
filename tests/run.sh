@@ -129,6 +129,22 @@ t_index() {
     done
 }
 
+# Crea un tar.gz con bin/<cmd> dentro de un directorio de nivel superior.
+t_tar_pkg() {
+    _t_tp_dir=$1
+    _t_tp_top=$2
+    _t_tp_cmd=$3
+    _t_tp_out=$4
+    mkdir -p "$_t_tp_dir/$_t_tp_top/bin" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$_t_tp_dir/$_t_tp_top/bin/$_t_tp_cmd" || return 1
+    chmod +x "$_t_tp_dir/$_t_tp_top/bin/$_t_tp_cmd" || return 1
+    tar -czf "$_t_tp_out" -C "$_t_tp_dir" "$_t_tp_top" || return 1
+}
+
+t_sha() {
+    sha256sum "$1" | awk '{print $1}'
+}
+
 t_line() {
     grep -qxF -- "$2" "$1"
 }
@@ -914,6 +930,251 @@ test_gen_origin() {
 }
 
 # --------------------------------------------------------------------------
+# 5) Rebuild y store
+# --------------------------------------------------------------------------
+
+test_rebuild_tar() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    t_tar_pkg "$T/build" foo-1.0 foo "$T/dist/foo-1.0.tar.gz" || return 1
+    _sha=$(t_sha "$T/dist/foo-1.0.tar.gz")
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo-1.0.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_sha")"
+    t_url 'https://dl.test/foo-1.0.tar.gz' "$T/dist/foo-1.0.tar.gz"
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "foo",\n]\n'
+    } | t_toml || return 1
+
+    t_belka __dc-rebuild > "$T/out" || return 1
+    [ "$(cat "$T/out")" = 1 ] || return 1
+    [ -x "$T/prefix/store/foo/1.0/tree/bin/foo" ] || return 1
+    [ -L "$T/prefix/generations/1/bin/foo" ] || return 1
+    [ "$(readlink "$T/prefix/generations/1/bin/foo")" = \
+        '../../../store/foo/1.0/tree/bin/foo' ] || return 1
+    t_line "$T/xdg/belka/belka.lock" \
+        "$(printf 'foo\t1.0\t%s\thttps://dl.test/foo-1.0.tar.gz' "$_sha")" || return 1
+    t_line "$T/state/foo/.origin" "$(printf 'exec\tfoo')" || return 1
+    t_line "$T/state/foo/.origin" "$(printf 'type\ttar')" || return 1
+    if [ -e "$T/prefix/current" ]; then
+        printf 'rebuild no deberia activar la generacion\n' >&2
+        return 1
+    fi
+}
+
+test_rebuild_appimage_local() {
+    T=$(t_sandbox)
+    printf '#!/bin/sh\nexit 0\n' > "$T/app.AppImage"
+    _sha=$(t_sha "$T/app.AppImage")
+    _ver=local-$(printf '%s' "$_sha" | cut -c1-12)
+    {
+        printf 'packages = [\n  "app",\n  "mine",\n]\n'
+        printf '[local]\napp = "%s/app.AppImage"\nmine = "%s/app.AppImage"\n' \
+            "$T" "$T"
+    } | t_toml || return 1
+
+    t_belka __dc-rebuild > "$T/out" || return 1
+    [ -x "$T/prefix/store/app/$_ver/tree/app.AppImage" ] || return 1
+    [ -L "$T/prefix/generations/1/bin/app" ] || return 1
+    [ "$(readlink "$T/prefix/generations/1/bin/app")" = \
+        "../../../store/app/$_ver/tree/app.AppImage" ] || return 1
+    [ -L "$T/prefix/generations/1/bin/mine" ] || return 1
+    t_line "$T/xdg/belka/belka.lock" \
+        "$(printf 'app\t%s\t%s\tfile://%s/app.AppImage' "$_ver" "$_sha" "$T")"
+}
+
+test_rebuild_dry_run() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    t_tar_pkg "$T/build" foo-1.0 foo "$T/dist/foo.tar.gz" || return 1
+    _sha=$(t_sha "$T/dist/foo.tar.gz")
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_sha")"
+    t_url 'https://dl.test/foo.tar.gz' "$T/dist/foo.tar.gz"
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "foo",\n]\n'
+    } | t_toml || return 1
+
+    t_belka __dc-rebuild --dry-run > "$T/out" 2> "$T/err" || return 1
+    if [ -e "$T/xdg/belka/belka.lock" ]; then
+        printf 'dry-run no deberia escribir el lock\n' >&2
+        return 1
+    fi
+    if [ -e "$T/prefix/store" ] || [ -e "$T/prefix/generations" ]; then
+        printf 'dry-run no deberia crear store ni generaciones\n' >&2
+        return 1
+    fi
+    grep -q 'dry-run' "$T/err"
+}
+
+test_rebuild_update() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    t_tar_pkg "$T/build" foo-1.0 foo "$T/dist/foo1.tar.gz" || return 1
+    t_tar_pkg "$T/build" foo-2.0 foo "$T/dist/foo2.tar.gz" || return 1
+    _s1=$(t_sha "$T/dist/foo1.tar.gz")
+    _s2=$(t_sha "$T/dist/foo2.tar.gz")
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo1.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_s1")"
+    t_url 'https://dl.test/foo1.tar.gz' "$T/dist/foo1.tar.gz"
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "foo",\n]\n'
+    } | t_toml || return 1
+    t_belka __dc-rebuild > /dev/null || return 1
+    grep -q "^foo$(printf '\t')1.0" "$T/xdg/belka/belka.lock" || return 1
+
+    # Aparece la 2.0; sin --update se conserva la version del lock.
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t2.0\thttps://dl.test/foo2.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_s2")" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo1.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_s1")"
+    t_url 'https://dl.test/foo2.tar.gz' "$T/dist/foo2.tar.gz"
+    t_belka __dc-rebuild > /dev/null || return 1
+    grep -q "^foo$(printf '\t')1.0" "$T/xdg/belka/belka.lock" || return 1
+
+    # Con --update se re-resuelve y se instala la 2.0.
+    t_belka __dc-rebuild --update > /dev/null || return 1
+    grep -q "^foo$(printf '\t')2.0" "$T/xdg/belka/belka.lock" || return 1
+    [ -x "$T/prefix/store/foo/2.0/tree/bin/foo" ]
+}
+
+test_rebuild_prune_undeclared() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    t_tar_pkg "$T/build" foo-1.0 foo "$T/dist/foo.tar.gz" || return 1
+    t_tar_pkg "$T/build" bar-1.0 bar "$T/dist/bar.tar.gz" || return 1
+    _sf=$(t_sha "$T/dist/foo.tar.gz")
+    _sb=$(t_sha "$T/dist/bar.tar.gz")
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_sf")" \
+        "$(printf 'bar\t1.0\thttps://dl.test/bar.tar.gz\t%s\tBar\tbar\tUtility\tN\ttar' "$_sb")"
+    t_url 'https://dl.test/foo.tar.gz' "$T/dist/foo.tar.gz"
+    t_url 'https://dl.test/bar.tar.gz' "$T/dist/bar.tar.gz"
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "foo",\n  "bar",\n]\n'
+    } | t_toml || return 1
+    t_belka __dc-rebuild > /dev/null || return 1
+    grep -q "^bar$(printf '\t')" "$T/xdg/belka/belka.lock" || return 1
+
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "foo",\n]\n'
+    } | t_toml || return 1
+    t_belka __dc-rebuild > /dev/null || return 1
+    if grep -q "^bar$(printf '\t')" "$T/xdg/belka/belka.lock"; then
+        printf 'el rebuild deberia podar bar del lock\n' >&2
+        return 1
+    fi
+    [ "$(cut -f1 "$T/prefix/generations/2/meta/packages.tsv")" = foo ]
+}
+
+test_rebuild_hash_mismatch() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    t_tar_pkg "$T/build" foo-1.0 foo "$T/dist/foo.tar.gz" || return 1
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$SHA_A")"
+    t_url 'https://dl.test/foo.tar.gz' "$T/dist/foo.tar.gz"
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "foo",\n]\n'
+    } | t_toml || return 1
+
+    if t_belka __dc-rebuild > /dev/null 2> "$T/err"; then
+        printf 'un sha256 que no coincide deberia fallar\n' >&2
+        return 1
+    fi
+    grep -q 'sha256 no coincide' "$T/err" || return 1
+    if [ -e "$T/prefix/store/foo/1.0/tree" ]; then
+        printf 'no se deberia crear el tree si falla el sha256\n' >&2
+        return 1
+    fi
+    if [ -e "$T/xdg/belka/belka.lock" ]; then
+        printf 'no se deberia fijar el lock si falla la descarga\n' >&2
+        return 1
+    fi
+}
+
+test_rebuild_external() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    t_tar_pkg "$T/build" tool-2.0 tool "$T/dist/tool.tar.gz" || return 1
+    t_tar_pkg "$T/build" hello-3.1 hx "$T/dist/hello-x86.tar.gz" || return 1
+    t_tar_pkg "$T/build" hello-3.1-arm hx "$T/dist/hello-arm.tar.gz" || return 1
+    cat > "$T/repo/release.json" <<'EOF'
+{
+  "tag_name": "v3.1",
+  "assets": [
+    { "name": "hello-3.1-linux-aarch64.tar.gz", "browser_download_url": "https://dl.test/hello-arm.tar.gz" },
+    { "name": "hello-3.1-linux-x86_64.tar.gz", "browser_download_url": "https://dl.test/hello-x86.tar.gz" }
+  ]
+}
+EOF
+    t_url 'https://api.github.com/repos/acme/hello/releases/latest' "$T/repo/release.json"
+    t_url 'https://dl.test/hello-arm.tar.gz' "$T/dist/hello-arm.tar.gz"
+    t_url 'https://dl.test/hello-x86.tar.gz' "$T/dist/hello-x86.tar.gz"
+    t_url 'https://dl.test/tool.tar.gz' "$T/dist/tool.tar.gz"
+    {
+        printf '[external.direct]\nsource = "https://dl.test/tool.tar.gz"\nbin = ["tool"]\n'
+        printf '[external.hello]\nsource = "github:acme/hello"\nbin = ["hx"]\n'
+    } | t_toml || return 1
+
+    t_belka __dc-rebuild > /dev/null || return 1
+    _st=$(t_sha "$T/dist/tool.tar.gz")
+    _sh=$(t_sha "$T/dist/hello-x86.tar.gz")
+    t_line "$T/xdg/belka/belka.lock" \
+        "$(printf 'direct\tdirect\t%s\thttps://dl.test/tool.tar.gz' "$_st")" || return 1
+    t_line "$T/xdg/belka/belka.lock" \
+        "$(printf 'hello\tv3.1\t%s\thttps://dl.test/hello-x86.tar.gz' "$_sh")" || return 1
+    [ -x "$T/prefix/store/direct/direct/tree/bin/tool" ] || return 1
+    [ -x "$T/prefix/store/hello/v3.1/tree/bin/hx" ] || return 1
+    [ -L "$T/prefix/generations/1/bin/tool" ] || return 1
+    [ -L "$T/prefix/generations/1/bin/hx" ]
+}
+
+test_rebuild_external_update() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    t_tar_pkg "$T/build" hello-1.0 hx "$T/dist/h1.tar.gz" || return 1
+    t_tar_pkg "$T/build" hello-2.0 hx "$T/dist/h2.tar.gz" || return 1
+    cat > "$T/repo/r1.json" <<'EOF'
+{
+  "tag_name": "v1.0",
+  "assets": [
+    { "name": "hello-linux-x86_64.tar.gz", "browser_download_url": "https://dl.test/h1.tar.gz" }
+  ]
+}
+EOF
+    cat > "$T/repo/r2.json" <<'EOF'
+{
+  "tag_name": "v2.0",
+  "assets": [
+    { "name": "hello-linux-x86_64.tar.gz", "browser_download_url": "https://dl.test/h2.tar.gz" }
+  ]
+}
+EOF
+    t_url 'https://api.github.com/repos/acme/hello/releases/latest' "$T/repo/r1.json"
+    t_url 'https://dl.test/h2.tar.gz' "$T/dist/h2.tar.gz"
+    t_url 'https://dl.test/h1.tar.gz' "$T/dist/h1.tar.gz"
+    printf '[external.hello]\nsource = "github:acme/hello"\nbin = ["hx"]\n' | t_toml || return 1
+    t_belka __dc-rebuild > /dev/null || return 1
+    grep -q "^hello$(printf '\t')v1.0" "$T/xdg/belka/belka.lock" || return 1
+
+    # Nuevo release, pero sin --update no se toca lo que ya esta en el lock.
+    : > "$T/fakehttp/map"
+    t_url 'https://api.github.com/repos/acme/hello/releases/latest' "$T/repo/r2.json"
+    t_url 'https://dl.test/h2.tar.gz' "$T/dist/h2.tar.gz"
+    t_belka __dc-rebuild > /dev/null || return 1
+    grep -q "^hello$(printf '\t')v1.0" "$T/xdg/belka/belka.lock" || return 1
+
+    t_belka __dc-rebuild --update > /dev/null || return 1
+    grep -q "^hello$(printf '\t')v2.0" "$T/xdg/belka/belka.lock" || return 1
+    [ -x "$T/prefix/store/hello/v2.0/tree/bin/hx" ]
+}
+
+# --------------------------------------------------------------------------
 
 t_run test_parser_template
 t_run test_embedded_parser
@@ -950,6 +1211,14 @@ t_run test_gen_prune
 t_run test_gen_previous
 t_run test_gen_errors
 t_run test_gen_origin
+t_run test_rebuild_tar
+t_run test_rebuild_appimage_local
+t_run test_rebuild_dry_run
+t_run test_rebuild_update
+t_run test_rebuild_prune_undeclared
+t_run test_rebuild_hash_mismatch
+t_run test_rebuild_external
+t_run test_rebuild_external_update
 
 printf '\n%d tests, %d fallidos (%s)\n' "$TESTS_RUN" "$TESTS_FAIL" "$BELKA_SH"
 [ "$TESTS_FAIL" -eq 0 ]
