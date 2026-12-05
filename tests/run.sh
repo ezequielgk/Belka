@@ -17,6 +17,7 @@ AWK_SRC=$ROOT/belka-toml.awk
 BELKA_SH=${BELKA_SH:-sh}
 SHA_A=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 SHA_B=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+SHA_C=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 
 [ -f "$BELKA_BIN" ] || { printf 'no se encuentra %s\n' "$BELKA_BIN" >&2; exit 2; }
 [ -f "$TOML_SRC" ] || { printf 'no se encuentra %s\n' "$TOML_SRC" >&2; exit 2; }
@@ -40,10 +41,32 @@ t_sandbox() {
     [ -d "$_t_dir" ] || mkdir -p "$_t_dir"
     SBOXES="$SBOXES $_t_dir"
     mkdir -p "$_t_dir/home" "$_t_dir/xdg/belka" "$_t_dir/xdgdata" \
-        "$_t_dir/cache" "$_t_dir/tmp" "$_t_dir/fakebin"
+        "$_t_dir/cache" "$_t_dir/tmp" "$_t_dir/fakebin" "$_t_dir/fakehttp"
+    : > "$_t_dir/fakehttp/map"
     cat > "$_t_dir/fakebin/curl" <<'EOF'
 #!/bin/sh
 [ -n "${FAKE_CURL_LOG:-}" ] && printf '%s\n' "$*" >> "$FAKE_CURL_LOG"
+exit 1
+EOF
+    cat > "$_t_dir/fakebin/wget" <<'EOF'
+#!/bin/sh
+out=''
+url=''
+while [ $# -gt 0 ]; do
+    case $1 in
+        -O) out=$2; shift 2 ;;
+        -*) shift ;;
+        *) url=$1; shift ;;
+    esac
+done
+[ -n "${FAKEHTTP_DIR:-}" ] || exit 1
+[ -n "$out" ] && [ -n "$url" ] || exit 1
+while IFS="$(printf '\t')" read -r _fu _fp; do
+    if [ "$_fu" = "$url" ]; then
+        cp "$_fp" "$out"
+        exit 0
+    fi
+done < "$FAKEHTTP_DIR/map"
 exit 1
 EOF
     cat > "$_t_dir/fakebin/uname" <<'EOF'
@@ -54,7 +77,8 @@ else
     exec /usr/bin/uname "$@"
 fi
 EOF
-    chmod +x "$_t_dir/fakebin/curl" "$_t_dir/fakebin/uname"
+    chmod +x "$_t_dir/fakebin/curl" "$_t_dir/fakebin/wget" \
+        "$_t_dir/fakebin/uname"
     printf '%s\n' "$_t_dir"
 }
 
@@ -63,7 +87,8 @@ t_belka() {
         XDG_CONFIG_HOME="$T/xdg" XDG_DATA_HOME="$T/xdgdata" \
         XDG_CACHE_HOME="$T/cache" TMPDIR="$T/tmp" \
         BELKA_PREFIX="$T/prefix" BELKA_STATE_DIR="$T/state" \
-        BELKA_CACHE_DIR="$T/cache" \
+        BELKA_CACHE_DIR="$T/cache" FAKEHTTP_DIR="$T/fakehttp" \
+        BELKA_INDEX_URL="${T_INDEX_URL:-}" \
         "$BELKA_SH" "$BELKA_BIN" "$@"
 }
 
@@ -88,6 +113,20 @@ t_make_gen() {
 t_toml() {
     mkdir -p "$T/xdg/belka"
     cat > "$T/xdg/belka/belka.toml"
+}
+
+t_url() {
+    printf '%s\t%s\n' "$1" "$2" >> "$T/fakehttp/map"
+}
+
+# Escribe un indice TSV minimo: nombre, version, url, sha.
+t_index() {
+    _t_i_file=$1
+    shift
+    : > "$_t_i_file"
+    for _t_i_line in "$@"; do
+        printf '%s\n' "$_t_i_line" >> "$_t_i_file"
+    done
 }
 
 t_line() {
@@ -427,6 +466,274 @@ test_local_relative_message() {
     grep -q '~' "$T/err"
 }
 # --------------------------------------------------------------------------
+# 4) Repos y resolucion
+# --------------------------------------------------------------------------
+
+test_resolve_file_repo() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo"
+    t_index "$T/repo/packages.tsv" \
+        "# indice" \
+        "$(printf 'foo\t1.0\thttps://x/foo-1.tgz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$SHA_A")" \
+        "$(printf 'foo\t2.0\thttps://x/foo-2.tgz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$SHA_B")" \
+        "$(printf 'bar\t3.0\thttps://x/bar.tgz\t%s\tBar\tbar\tUtility\tN\ttar' "$SHA_C")"
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "foo",\n  "bar@3.0",\n]\n'
+    } | t_toml || return 1
+
+    t_belka __dc-resolve > "$T/out" || return 1
+    t_line "$T/out" "$(printf 'foo\t2.0\t%s\thttps://x/foo-2.tgz\trepo\tfile://%s/repo/packages.tsv\tfoo\tUtility\tN\ttar\t-\t-' "$SHA_B" "$T")" ||
+        return 1
+    t_line "$T/out" "$(printf 'bar\t3.0\t%s\thttps://x/bar.tgz\trepo\tfile://%s/repo/packages.tsv\tbar\tUtility\tN\ttar\t-\t-' "$SHA_C" "$T")" ||
+        return 1
+    [ "$(wc -l < "$T/out")" -eq 2 ] || return 1
+
+    t_belka __dc-resolve --lock > "$T/lock" || return 1
+    t_line "$T/lock" "$(printf 'foo\t2.0\t%s\thttps://x/foo-2.tgz' "$SHA_B")" ||
+        return 1
+    t_line "$T/lock" "$(printf 'bar\t3.0\t%s\thttps://x/bar.tgz' "$SHA_C")"
+}
+
+test_resolve_pin() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo"
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'tool\tv2.0\thttps://x/tool-v2.tgz\t%s\tTool\ttool\tUtility\tN\ttar' "$SHA_A")" \
+        "$(printf 'tool\t1.0\thttps://x/tool-1.tgz\t%s\tTool\ttool\tUtility\tN\ttar' "$SHA_B")"
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "tool@2.0",\n]\n'
+    } | t_toml || return 1
+    t_belka __dc-resolve > "$T/out" || return 1
+    t_line "$T/out" "$(printf 'tool\tv2.0\t%s\thttps://x/tool-v2.tgz\trepo\tfile://%s/repo/packages.tsv\ttool\tUtility\tN\ttar\t-\t-' "$SHA_A" "$T")"
+}
+
+test_resolve_errors() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo"
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://x/foo.tgz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$SHA_A")"
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "nope",\n]\n'
+    } | t_toml || return 1
+    if t_belka __dc-resolve > /dev/null 2> "$T/err"; then
+        printf 'un paquete inexistente deberia fallar\n' >&2
+        return 1
+    fi
+    grep -q 'nope' "$T/err" || return 1
+
+    T=$(t_sandbox)
+    mkdir -p "$T/repo"
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://x/foo.tgz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$SHA_A")"
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "foo@9.9",\n]\n'
+    } | t_toml || return 1
+    if t_belka __dc-resolve > /dev/null 2> "$T/err"; then
+        printf 'una version fija inexistente deberia fallar\n' >&2
+        return 1
+    fi
+    grep -q 'foo@9.9' "$T/err" || return 1
+
+    T=$(t_sandbox)
+    printf 'repos = [\n  "https://example.com/repo.git",\n]\npackages = [\n  "foo",\n]\n' |
+        t_toml || return 1
+    if t_belka __dc-resolve > /dev/null 2> "$T/err"; then
+        printf 'un repo no-GitHub sin .tsv deberia fallar\n' >&2
+        return 1
+    fi
+    grep -q '\.tsv' "$T/err" || return 1
+
+    T=$(t_sandbox)
+    mkdir -p "$T/repo"
+    printf 'foo\t1.0\thttps://x/foo.tgz\n' > "$T/repo/packages.tsv"
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "foo",\n]\n'
+    } | t_toml || return 1
+    if t_belka __dc-resolve > /dev/null 2> "$T/err"; then
+        printf 'un indice con pocos campos deberia fallar\n' >&2
+        return 1
+    fi
+    grep -q 'indice invalido' "$T/err" || return 1
+
+    T=$(t_sandbox)
+    mkdir -p "$T/repo"
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://x/foo.tgz\t\tFoo\tfoo\tUtility\tN\ttar')"
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "foo",\n]\n'
+    } | t_toml || return 1
+    if t_belka __dc-resolve > /dev/null 2> "$T/err"; then
+        printf 'un paquete sin sha256 deberia fallar\n' >&2
+        return 1
+    fi
+    grep -q 'sha256' "$T/err"
+}
+
+test_resolve_repo_order() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo1" "$T/repo2"
+    t_index "$T/repo1/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://x/uno.tgz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$SHA_A")"
+    t_index "$T/repo2/packages.tsv" \
+        "$(printf 'foo\t2.0\thttps://x/dos.tgz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$SHA_B")"
+    {
+        printf 'repos = [\n  "file://%s/repo1/packages.tsv",\n  "file://%s/repo2/packages.tsv",\n]\n' "$T" "$T"
+        printf 'packages = [\n  "foo",\n]\n'
+    } | t_toml || return 1
+    t_belka __dc-resolve > "$T/out" || return 1
+    t_line "$T/out" "$(printf 'foo\t1.0\t%s\thttps://x/uno.tgz\trepo\tfile://%s/repo1/packages.tsv\tfoo\tUtility\tN\ttar\t-\t-' "$SHA_A" "$T")"
+}
+
+test_resolve_local() {
+    T=$(t_sandbox)
+    printf '#!/bin/sh\nexit 0\n' > "$T/app.AppImage"
+    printf 'contenido\n' > "$T/tool.tar.gz"
+    {
+        printf 'packages = [\n  "app",\n  "tool",\n]\n'
+        printf '[local]\napp = "%s/app.AppImage"\ntool = "%s/tool.tar.gz"\n' "$T" "$T"
+    } | t_toml || return 1
+
+    t_belka __dc-resolve > "$T/out" || return 1
+    _sha_app=$(sha256sum "$T/app.AppImage" | awk '{print $1}')
+    _sha_tool=$(sha256sum "$T/tool.tar.gz" | awk '{print $1}')
+    _ver_app=local-$(printf '%s' "$_sha_app" | cut -c1-12)
+    t_line "$T/out" "$(printf 'app\t%s\t%s\tfile://%s/app.AppImage\tlocal\t%s/app.AppImage\tapp\tUtility\tN\tappimage\t-\t%s/app.AppImage' "$_ver_app" "$_sha_app" "$T" "$T" "$T")" ||
+        return 1
+    t_line "$T/out" "$(printf 'tool\tlocal-%s\t%s\tfile://%s/tool.tar.gz\tlocal\t%s/tool.tar.gz\ttool\tUtility\tN\ttar\t-\t%s/tool.tar.gz' "$(printf '%s' "$_sha_tool" | cut -c1-12)" "$_sha_tool" "$T" "$T" "$T")" ||
+        return 1
+
+    t_belka __dc-resolve --lock > "$T/lock" || return 1
+    grep -q "^app$(printf '\t')" "$T/lock" || return 1
+
+    T=$(t_sandbox)
+    printf '[local]\nfalta = "%s/no-existe.AppImage"\n' "$T" | t_toml || return 1
+    if t_belka __dc-resolve > /dev/null 2> "$T/err"; then
+        printf 'un local inexistente deberia fallar\n' >&2
+        return 1
+    fi
+    grep -q 'no existe' "$T/err"
+}
+
+test_resolve_local_override() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo"
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://x/foo.tgz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$SHA_A")"
+    printf '#!/bin/sh\nexit 0\n' > "$T/foo.AppImage"
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "foo",\n]\n'
+        printf '[local]\nfoo = "%s/foo.AppImage"\n' "$T"
+    } | t_toml || return 1
+    t_belka __dc-resolve > "$T/out" || return 1
+    [ "$(wc -l < "$T/out")" -eq 1 ] || return 1
+    [ "$(cut -f1 "$T/out")" = foo ] || return 1
+    [ "$(cut -f5 "$T/out")" = local ]
+}
+
+test_resolve_github_route() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo"
+    t_index "$T/repo/dev.tsv" \
+        "$(printf 'foo\t1.0\thttps://x/foo.tgz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$SHA_A")"
+    t_index "$T/repo/main.tsv" \
+        "$(printf 'foo\t9.9\thttps://x/foo-nuevo.tgz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$SHA_B")"
+    t_url 'https://raw.githubusercontent.com/acme/recipes/dev/idx.tsv' \
+        "$T/repo/dev.tsv"
+    t_url 'https://raw.githubusercontent.com/acme/recipes/main/packages.tsv' \
+        "$T/repo/main.tsv"
+    T_INDEX_URL='https://raw.githubusercontent.com/base/own/dev/idx.tsv'
+    export T_INDEX_URL
+    {
+        printf 'repos = [\n  "https://github.com/acme/recipes",\n]\n'
+        printf 'packages = [\n  "foo",\n]\n'
+    } | t_toml || return 1
+
+    t_belka __dc-resolve > "$T/out" || return 1
+    t_line "$T/out" "$(printf 'foo\t1.0\t%s\thttps://x/foo.tgz\trepo\thttps://github.com/acme/recipes\tfoo\tUtility\tN\ttar\t-\t-' "$SHA_A")" ||
+        return 1
+    _route=$(find "$T/cache/dc/repos" -name '*.url' -print | head -n 1)
+    [ -n "$_route" ] || return 1
+    grep -q 'dev/idx.tsv' "$_route" || return 1
+
+    # Con el indice cacheado y fresco, ya no hace falta la red.
+    : > "$T/fakehttp/map"
+    t_belka __dc-resolve > "$T/out2" || return 1
+    cmp "$T/out" "$T/out2" >/dev/null 2>&1 || return 1
+    unset T_INDEX_URL
+}
+
+test_resolve_github_master_fallback() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo"
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://x/foo.tgz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$SHA_A")"
+    t_url 'https://raw.githubusercontent.com/acme/recipes/master/packages.tsv' \
+        "$T/repo/packages.tsv"
+    T_INDEX_URL='https://raw.githubusercontent.com/base/own/dev/idx.tsv'
+    export T_INDEX_URL
+    {
+        printf 'repos = [\n  "github:acme/recipes",\n]\n'
+        printf 'packages = [\n  "foo",\n]\n'
+    } | t_toml || return 1
+    t_belka __dc-resolve > "$T/out" || return 1
+    _route=$(find "$T/cache/dc/repos" -name '*.url' -print | head -n 1)
+    grep -q 'master/packages.tsv' "$_route"
+    unset T_INDEX_URL
+}
+
+test_resolve_update_and_offline() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo"
+    t_index "$T/repo/v1.tsv" \
+        "$(printf 'foo\t1.0\thttps://x/foo1.tgz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$SHA_A")"
+    t_index "$T/repo/v2.tsv" \
+        "$(printf 'foo\t2.0\thttps://x/foo2.tgz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$SHA_B")"
+    t_url 'https://raw.githubusercontent.com/acme/recipes/main/packages.tsv' \
+        "$T/repo/v1.tsv"
+    {
+        printf 'repos = [\n  "https://github.com/acme/recipes",\n]\n'
+        printf 'packages = [\n  "foo",\n]\n'
+    } | t_toml || return 1
+
+    t_belka __dc-resolve > "$T/out" || return 1
+    [ "$(cut -f2 "$T/out")" = 1.0 ] || return 1
+
+    # Sin --update se usa el cache fresco aunque cambie la red.
+    : > "$T/fakehttp/map"
+    t_url 'https://raw.githubusercontent.com/acme/recipes/main/packages.tsv' \
+        "$T/repo/v2.tsv"
+    t_belka __dc-resolve > "$T/out2" || return 1
+    [ "$(cut -f2 "$T/out2")" = 1.0 ] || return 1
+
+    # Con --update se refresca y se ve la version nueva.
+    t_belka __dc-resolve --update > "$T/out3" || return 1
+    [ "$(cut -f2 "$T/out3")" = 2.0 ] || return 1
+
+    # Offline usa el cache aunque la red no este disponible.
+    : > "$T/fakehttp/map"
+    t_belka __dc-resolve --offline > "$T/out4" || return 1
+    [ "$(cut -f2 "$T/out4")" = 2.0 ] || return 1
+
+    T=$(t_sandbox)
+    {
+        printf 'repos = [\n  "https://github.com/acme/recipes",\n]\n'
+        printf 'packages = [\n  "foo",\n]\n'
+    } | t_toml || return 1
+    if t_belka __dc-resolve --offline > /dev/null 2> "$T/err"; then
+        printf 'offline sin cache deberia fallar\n' >&2
+        return 1
+    fi
+    grep -q 'offline' "$T/err"
+}
+
+# --------------------------------------------------------------------------
 # 3) Store y generaciones
 # --------------------------------------------------------------------------
 
@@ -626,6 +933,15 @@ t_run test_lock_repin_version
 t_run test_lock_repin_url
 t_run test_lock_hash_mismatch
 t_run test_local_relative_message
+t_run test_resolve_file_repo
+t_run test_resolve_pin
+t_run test_resolve_errors
+t_run test_resolve_repo_order
+t_run test_resolve_local
+t_run test_resolve_local_override
+t_run test_resolve_github_route
+t_run test_resolve_github_master_fallback
+t_run test_resolve_update_and_offline
 t_run test_gen_commit_layout
 t_run test_gen_activate_wrappers
 t_run test_gen_foreign_command

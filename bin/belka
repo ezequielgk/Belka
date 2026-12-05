@@ -1166,6 +1166,527 @@ belka_dc_cmd_lock_reconcile() {
 }
 
 # ---------------------------------------------------------------------------
+# Repos e indices.
+#
+# Cada repo es un TSV con el mismo formato que packages.tsv. Los repos de
+# GitHub aceptan un slug (github:dueno/repo o https://github.com/dueno/repo) y
+# se prueban varias rutas; el resto debe apuntar a un .tsv directo.
+# ---------------------------------------------------------------------------
+
+# Compara dos versiones ignorando una "v" inicial.
+belka_dc_version_eq() {
+    _belka_dc_ve_a=$1
+    _belka_dc_ve_b=$2
+    [ "$_belka_dc_ve_a" = "$_belka_dc_ve_b" ] && return 0
+    case $_belka_dc_ve_a in v*) _belka_dc_ve_a=${_belka_dc_ve_a#v} ;; esac
+    case $_belka_dc_ve_b in v*) _belka_dc_ve_b=${_belka_dc_ve_b#v} ;; esac
+    [ "$_belka_dc_ve_a" = "$_belka_dc_ve_b" ]
+}
+
+# Identificador estable y sin caracteres raros para cachear un repo.
+belka_dc_repo_id() {
+    _belka_dc_ri_id=$(printf '%s' "$1" | sha256sum 2>/dev/null | awk '{print $1}')
+    if [ -z "$_belka_dc_ri_id" ]; then
+        _belka_dc_ri_id=$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_')
+    fi
+    printf '%s\n' "$_belka_dc_ri_id"
+}
+
+# Imprime las rutas candidatas del indice de un repo, en orden y sin repetir.
+belka_dc_repo_candidates() {
+    _belka_dc_rc_repo=$1
+    _belka_dc_rc_slug=''
+    case $_belka_dc_rc_repo in
+        github:*)
+            _belka_dc_rc_slug=${_belka_dc_rc_repo#github:}
+            ;;
+        https://github.com/*|http://github.com/*)
+            _belka_dc_rc_slug=${_belka_dc_rc_repo#*://github.com/}
+            ;;
+        git@github.com:*)
+            _belka_dc_rc_slug=${_belka_dc_rc_repo#git@github.com:}
+            ;;
+    esac
+
+    if [ -z "$_belka_dc_rc_slug" ]; then
+        case $_belka_dc_rc_repo in
+            *.tsv)
+                printf '%s\n' "$_belka_dc_rc_repo"
+                return 0
+                ;;
+            *)
+                belka_log ERROR "repo no-GitHub debe apuntar a un .tsv directo: $_belka_dc_rc_repo"
+                return 1
+                ;;
+        esac
+    fi
+
+    _belka_dc_rc_slug=${_belka_dc_rc_slug%/}
+    _belka_dc_rc_slug=${_belka_dc_rc_slug%.git}
+    case $_belka_dc_rc_slug in
+        */*/*|/*|*/|'')
+            belka_log ERROR "repo GitHub invalido (se espera dueno/repo): $_belka_dc_rc_repo"
+            return 1
+            ;;
+    esac
+    _belka_dc_rc_slug=$(printf '%s' "$_belka_dc_rc_slug" | tr '[:upper:]' '[:lower:]')
+
+    {
+        # Primero la misma rama y ruta que BELKA_INDEX_URL, si es de GitHub.
+        _belka_dc_rc_route=$(printf '%s\n' "${BELKA_INDEX_URL:-}" | awk -F/ '
+            $1 == "https:" && $3 == "raw.githubusercontent.com" && NF >= 7 {
+                path = $7
+                for (i = 8; i <= NF; i++) path = path "/" $i
+                printf "%s\t%s\n", $6, path
+                exit
+            }')
+        if [ -n "$_belka_dc_rc_route" ]; then
+            _belka_dc_rc_branch=${_belka_dc_rc_route%%"$BELKA_TAB"*}
+            _belka_dc_rc_path=${_belka_dc_rc_route#*"$BELKA_TAB"}
+            if [ -n "$_belka_dc_rc_branch" ] && [ -n "$_belka_dc_rc_path" ]; then
+                printf 'https://raw.githubusercontent.com/%s/%s/%s\n' \
+                    "$_belka_dc_rc_slug" "$_belka_dc_rc_branch" "$_belka_dc_rc_path"
+            fi
+        fi
+        printf 'https://raw.githubusercontent.com/%s/main/packages.tsv\n' "$_belka_dc_rc_slug"
+        printf 'https://raw.githubusercontent.com/%s/master/packages.tsv\n' "$_belka_dc_rc_slug"
+        printf 'https://raw.githubusercontent.com/%s/main/index/packages.tsv\n' "$_belka_dc_rc_slug"
+        printf 'https://raw.githubusercontent.com/%s/master/index/packages.tsv\n' "$_belka_dc_rc_slug"
+    } | awk 'NF && !seen[$0]++'
+}
+
+# Lee la ruta cacheada para un repo (si existe).
+# Globales: BELKA_DC_RC_CACHED_REPO, BELKA_DC_RC_CACHED_URL
+belka_dc_repo_read_route() {
+    _belka_dc_rrr_file=$BELKA_CACHE_DIR/dc/repos/$(belka_dc_repo_id "$1").url
+    BELKA_DC_RC_CACHED_REPO=''
+    BELKA_DC_RC_CACHED_URL=''
+    [ -f "$_belka_dc_rrr_file" ] || return 1
+    IFS=$BELKA_TAB read -r BELKA_DC_RC_CACHED_REPO BELKA_DC_RC_CACHED_URL \
+        < "$_belka_dc_rrr_file" || return 1
+    [ "$BELKA_DC_RC_CACHED_REPO" = "$1" ] || {
+        BELKA_DC_RC_CACHED_REPO=''
+        BELKA_DC_RC_CACHED_URL=''
+        return 1
+    }
+    [ -n "$BELKA_DC_RC_CACHED_URL" ]
+}
+
+# Guarda de forma atomica la ruta que funciono para un repo.
+belka_dc_repo_save_route() {
+    _belka_dc_rsr_file=$BELKA_CACHE_DIR/dc/repos/$(belka_dc_repo_id "$1").url
+    printf '%s\t%s\n' "$1" "$2" | belka_dc_atomic_write "$_belka_dc_rsr_file"
+}
+
+# Comprueba que un TSV descargado tenga filas con al menos 4 campos.
+belka_dc_index_valid() {
+    [ -s "$1" ] || return 1
+    awk -F'\t' '
+        /^[ \t]*#/ || /^[ \t]*$/ { next }
+        NF < 4 { bad = 1 }
+        END { exit bad ? 1 : 0 }
+    ' "$1"
+}
+
+# Descarga (o usa) el indice de un repo.
+belka_dc_repo_fetch() {
+    _belka_dc_rf_repo=$1
+    _belka_dc_rf_id=$(belka_dc_repo_id "$_belka_dc_rf_repo")
+    _belka_dc_rf_dir=$BELKA_CACHE_DIR/dc/repos
+    _belka_dc_rf_index=$_belka_dc_rf_dir/$_belka_dc_rf_id.tsv
+    mkdir -p "$_belka_dc_rf_dir" || return 1
+
+    _belka_dc_rf_cached=''
+    if belka_dc_repo_read_route "$_belka_dc_rf_repo"; then
+        _belka_dc_rf_cached=$BELKA_DC_RC_CACHED_URL
+    fi
+
+    # Los archivos locales no necesitan red ni cache.
+    case $_belka_dc_rf_repo in
+        file://*.tsv|/*.tsv)
+            _belka_dc_rf_local=${_belka_dc_rf_repo#file://}
+            [ -f "$_belka_dc_rf_local" ] || {
+                belka_log ERROR "indice no encontrado: $_belka_dc_rf_repo"
+                return $BELKA_EX_USAGE
+            }
+            belka_dc_index_valid "$_belka_dc_rf_local" || {
+                belka_log ERROR "indice invalido (se esperaban filas TSV con al menos 4 campos): $_belka_dc_rf_repo"
+                return $BELKA_EX_USAGE
+            }
+            BELKA_DC_REPO_INDEX=$_belka_dc_rf_local
+            belka_dc_repo_save_route "$_belka_dc_rf_repo" "$_belka_dc_rf_repo" || :
+            return 0
+            ;;
+
+    esac
+
+    _belka_dc_rf_refresh=0
+    [ "$BELKA_DC_UPDATE" -eq 1 ] && _belka_dc_rf_refresh=1
+    [ -f "$_belka_dc_rf_index" ] || _belka_dc_rf_refresh=1
+    if [ "$_belka_dc_rf_refresh" -eq 0 ]; then
+        belka_index_fresh "$_belka_dc_rf_index" || _belka_dc_rf_refresh=1
+    fi
+
+    if [ "$_belka_dc_rf_refresh" -eq 0 ] && [ -f "$_belka_dc_rf_index" ]; then
+        BELKA_DC_REPO_INDEX=$_belka_dc_rf_index
+        return 0
+    fi
+
+    if [ "$BELKA_DC_OFFLINE" -eq 1 ]; then
+        if [ -f "$_belka_dc_rf_index" ]; then
+            belka_log WARN "offline: se usa el indice cacheado de $_belka_dc_rf_repo"
+            BELKA_DC_REPO_INDEX=$_belka_dc_rf_index
+                return 0
+        fi
+        belka_log ERROR "offline y no hay indice cacheado para $_belka_dc_rf_repo"
+        return $BELKA_EX_DOWNLOAD
+    fi
+
+    _belka_dc_rf_tried=''
+    _belka_dc_rf_cand=$(belka_dc_repo_candidates "$_belka_dc_rf_repo") || return $?
+    _belka_dc_rf_list=$(
+        {
+            [ -n "$_belka_dc_rf_cached" ] && printf '%s\n' "$_belka_dc_rf_cached"
+            printf '%s\n' "$_belka_dc_rf_cand"
+        } | awk 'NF && !seen[$0]++'
+    )
+    [ -n "$_belka_dc_rf_list" ] || {
+        belka_log ERROR "no hay rutas candidatas para el repo $_belka_dc_rf_repo"
+        return $BELKA_EX_USAGE
+    }
+
+    _belka_dc_rf_tmp=$BELKA_TMPDIR/repo-$_belka_dc_rf_id.tsv
+    while IFS= read -r _belka_dc_rf_url; do
+        [ -n "$_belka_dc_rf_url" ] || continue
+        _belka_dc_rf_tried="$_belka_dc_rf_tried$_belka_dc_rf_url
+"
+        if belka_download "$_belka_dc_rf_url" "$_belka_dc_rf_tmp" &&
+           belka_dc_index_valid "$_belka_dc_rf_tmp"; then
+            mv -f "$_belka_dc_rf_tmp" "$_belka_dc_rf_index" || return 1
+            belka_dc_repo_save_route "$_belka_dc_rf_repo" "$_belka_dc_rf_url" || :
+            BELKA_DC_REPO_INDEX=$_belka_dc_rf_index
+            return 0
+        fi
+        rm -f "$_belka_dc_rf_tmp"
+    done <<EOF
+$_belka_dc_rf_list
+EOF
+
+    if [ -f "$_belka_dc_rf_index" ]; then
+        belka_log WARN "no se pudo refrescar $_belka_dc_rf_repo; se usa el cache disponible"
+        BELKA_DC_REPO_INDEX=$_belka_dc_rf_index
+        return 0
+    fi
+    belka_log ERROR "no se pudo descargar el indice de $_belka_dc_rf_repo"
+    belka_log ERROR "rutas probadas:"
+    printf '%s' "$_belka_dc_rf_tried" | sed 's/^/  /' >&2
+    return $BELKA_EX_DOWNLOAD
+}
+
+# Descarga todos los repos en orden y deja repo<TAB>archivo en repo-list.
+belka_dc_repo_fetch_all() {
+    : > "$BELKA_DC_DIR/repo-list"
+    if [ ! -f "$BELKA_DC_DIR/repos" ]; then
+        return 0
+    fi
+    while IFS= read -r _belka_dc_rfa_repo; do
+        [ -n "$_belka_dc_rfa_repo" ] || continue
+        belka_dc_repo_fetch "$_belka_dc_rfa_repo" || return $?
+        printf '%s\t%s\n' "$_belka_dc_rfa_repo" "$BELKA_DC_REPO_INDEX" \
+            >> "$BELKA_DC_DIR/repo-list"
+    done < "$BELKA_DC_DIR/repos"
+    return 0
+}
+
+# Elige una fila del indice para un paquete.
+# Globales: BELKA_DC_IR_{NAME,VERSION,URL,SHA,EXEC,CAT,TERM,TYPE}
+belka_dc_index_select() {
+    _belka_dc_is_file=$1
+    _belka_dc_is_name=$2
+    _belka_dc_is_pin=$3
+
+    _belka_dc_is_rows=$(awk -F'\t' -v n="$_belka_dc_is_name" '
+        { sub(/\r$/, "") }
+        /^[ \t]*#/ || /^[ \t]*$/ { next }
+        $1 == n { print }
+    ' "$_belka_dc_is_file")
+    [ -n "$_belka_dc_is_rows" ] || return 1
+
+    _belka_dc_is_sel=''
+    if [ -n "$_belka_dc_is_pin" ]; then
+        while IFS= read -r _belka_dc_is_row; do
+            [ -n "$_belka_dc_is_row" ] || continue
+            _belka_dc_is_v=$(printf '%s\n' "$_belka_dc_is_row" | cut -f2)
+            if belka_dc_version_eq "$_belka_dc_is_v" "$_belka_dc_is_pin"; then
+                _belka_dc_is_sel="$_belka_dc_is_sel$_belka_dc_is_row
+"
+            fi
+        done <<EOF
+$_belka_dc_is_rows
+EOF
+        [ -n "$_belka_dc_is_sel" ] || return 2
+    else
+        _belka_dc_is_best=''
+        while IFS= read -r _belka_dc_is_row; do
+            [ -n "$_belka_dc_is_row" ] || continue
+            _belka_dc_is_v=$(printf '%s\n' "$_belka_dc_is_row" | cut -f2)
+            if [ -z "$_belka_dc_is_best" ] ||
+               [ "$(belka_version_gt "$_belka_dc_is_v" "$_belka_dc_is_best")" = 1 ]; then
+                _belka_dc_is_best=$_belka_dc_is_v
+            fi
+        done <<EOF
+$_belka_dc_is_rows
+EOF
+        while IFS= read -r _belka_dc_is_row; do
+            [ -n "$_belka_dc_is_row" ] || continue
+            _belka_dc_is_v=$(printf '%s\n' "$_belka_dc_is_row" | cut -f2)
+            if belka_dc_version_eq "$_belka_dc_is_v" "$_belka_dc_is_best"; then
+                _belka_dc_is_sel="$_belka_dc_is_sel$_belka_dc_is_row
+"
+            fi
+        done <<EOF
+$_belka_dc_is_rows
+EOF
+    fi
+
+    _belka_dc_is_chosen=''
+    _belka_dc_is_fallback=''
+    while IFS= read -r _belka_dc_is_row; do
+        [ -n "$_belka_dc_is_row" ] || continue
+        _belka_dc_is_t=$(printf '%s\n' "$_belka_dc_is_row" | cut -f9)
+        if [ -z "$_belka_dc_is_t" ] || [ "$_belka_dc_is_t" = tar ]; then
+            _belka_dc_is_chosen=$_belka_dc_is_row
+            break
+        fi
+        [ -n "$_belka_dc_is_fallback" ] || _belka_dc_is_fallback=$_belka_dc_is_row
+    done <<EOF
+$_belka_dc_is_sel
+EOF
+    [ -n "$_belka_dc_is_chosen" ] || _belka_dc_is_chosen=$_belka_dc_is_fallback
+    [ -n "$_belka_dc_is_chosen" ] || return 1
+
+    BELKA_DC_IR_NAME='' BELKA_DC_IR_VERSION='' BELKA_DC_IR_URL='' \
+        BELKA_DC_IR_SHA='' BELKA_DC_IR_EXEC='' BELKA_DC_IR_CAT='' \
+        BELKA_DC_IR_TERM='' BELKA_DC_IR_TYPE=''
+    IFS=$BELKA_TAB read -r BELKA_DC_IR_NAME BELKA_DC_IR_VERSION \
+        BELKA_DC_IR_URL BELKA_DC_IR_SHA _belka_dc_is_desc BELKA_DC_IR_EXEC \
+        BELKA_DC_IR_CAT BELKA_DC_IR_TERM BELKA_DC_IR_TYPE _belka_dc_is_sig \
+        _belka_dc_is_zsync <<EOF
+$_belka_dc_is_chosen
+EOF
+    [ -n "$BELKA_DC_IR_EXEC" ] && [ "$BELKA_DC_IR_EXEC" != - ] ||
+        BELKA_DC_IR_EXEC=$_belka_dc_is_name
+    [ -n "$BELKA_DC_IR_CAT" ] && [ "$BELKA_DC_IR_CAT" != - ] ||
+        BELKA_DC_IR_CAT=Utility
+    [ -n "$BELKA_DC_IR_TERM" ] || BELKA_DC_IR_TERM=N
+    [ -n "$BELKA_DC_IR_TYPE" ] || BELKA_DC_IR_TYPE=tar
+    return 0
+}
+
+# Busca un paquete en los repos, en orden. Gana el primer repo que lo tiene.
+# Globales: BELKA_DC_RR_{NAME,VERSION,URL,SHA,EXEC,CAT,TERM,TYPE,REPO}
+belka_dc_repo_lookup() {
+    _belka_dc_rl_name=$1
+    _belka_dc_rl_pin=$2
+    _belka_dc_rl_found=''
+    while IFS=$BELKA_TAB read -r _belka_dc_rl_repo _belka_dc_rl_index; do
+        [ -n "$_belka_dc_rl_repo" ] || continue
+        _belka_dc_rl_rc=0
+        belka_dc_index_select "$_belka_dc_rl_index" "$_belka_dc_rl_name" \
+            "$_belka_dc_rl_pin" || _belka_dc_rl_rc=$?
+        case $_belka_dc_rl_rc in
+            0)
+                _belka_dc_rl_found=1
+                break
+                ;;
+            2)
+                belka_log ERROR "$_belka_dc_rl_name@$_belka_dc_rl_pin no existe en el repo $_belka_dc_rl_repo (que es el primero que tiene el paquete)"
+                return $BELKA_EX_USAGE
+                ;;
+            *)
+                continue
+                ;;
+        esac
+    done < "$BELKA_DC_DIR/repo-list"
+    [ -n "$_belka_dc_rl_found" ] || {
+        belka_log ERROR "paquete no encontrado en los repos: $_belka_dc_rl_name"
+        return $BELKA_EX_USAGE
+    }
+    BELKA_DC_RR_NAME=$BELKA_DC_IR_NAME
+    BELKA_DC_RR_VERSION=$BELKA_DC_IR_VERSION
+    BELKA_DC_RR_URL=$BELKA_DC_IR_URL
+    BELKA_DC_RR_SHA=$BELKA_DC_IR_SHA
+    BELKA_DC_RR_EXEC=$BELKA_DC_IR_EXEC
+    BELKA_DC_RR_CAT=$BELKA_DC_IR_CAT
+    BELKA_DC_RR_TERM=$BELKA_DC_IR_TERM
+    BELKA_DC_RR_TYPE=$BELKA_DC_IR_TYPE
+    BELKA_DC_RR_REPO=$_belka_dc_rl_repo
+    return 0
+}
+
+# Agrega una resolucion normalizada y su linea de lock.
+# Argumentos: nombre version sha url kind source exec cat term type asset localpath
+belka_dc_resolved_add() {
+    [ $# -eq 12 ] || {
+        belka_log ERROR "resolucion incompleta (se esperaban 12 campos)"
+        return 1
+    }
+    _belka_dc_ra_name=$1
+    _belka_dc_ra_ver=$2
+    _belka_dc_ra_sha=$3
+    _belka_dc_ra_url=$4
+    _belka_dc_ra_kind=$5
+    _belka_dc_ra_source=$6
+    _belka_dc_ra_exec=$7
+    _belka_dc_ra_cat=$8
+    _belka_dc_ra_term=$9
+    shift 9
+    _belka_dc_ra_type=$1
+    _belka_dc_ra_asset=$2
+    _belka_dc_ra_local=$3
+
+    belka_dc_valid_name "$_belka_dc_ra_name" || {
+        belka_log ERROR "nombre de paquete invalido: $_belka_dc_ra_name"
+        return 1
+    }
+    belka_dc_valid_version "$_belka_dc_ra_ver" || {
+        belka_log ERROR "$_belka_dc_ra_name: version invalida: $_belka_dc_ra_ver"
+        return 1
+    }
+    [ -n "$_belka_dc_ra_url" ] || {
+        belka_log ERROR "$_belka_dc_ra_name: resolucion sin URL"
+        return 1
+    }
+    [ -n "$_belka_dc_ra_sha" ] || {
+        belka_log ERROR "$_belka_dc_ra_name: el indice no tiene sha256; no se puede fijar en belka.lock"
+        return 1
+    }
+    if [ "$BELKA_DC_VERIFY" -eq 1 ]; then
+        case $_belka_dc_ra_sha in
+            *[!0-9A-Fa-f]*|'')
+                belka_log ERROR "$_belka_dc_ra_name: sha256 invalido: $_belka_dc_ra_sha"
+                return 1
+                ;;
+        esac
+        [ ${#_belka_dc_ra_sha} -eq 64 ] || {
+            belka_log ERROR "$_belka_dc_ra_name: sha256 invalido (se esperaban 64 caracteres)"
+            return 1
+        }
+    fi
+    for _belka_dc_ra_f in "$_belka_dc_ra_name" "$_belka_dc_ra_ver" \
+        "$_belka_dc_ra_sha" "$_belka_dc_ra_url" "$_belka_dc_ra_kind" \
+        "$_belka_dc_ra_source" "$_belka_dc_ra_exec" "$_belka_dc_ra_cat" \
+        "$_belka_dc_ra_term" "$_belka_dc_ra_type" "$_belka_dc_ra_asset" \
+        "$_belka_dc_ra_local"; do
+        case $_belka_dc_ra_f in
+            *"$BELKA_TAB"*|*'
+'*)
+                belka_log ERROR "$_belka_dc_ra_name: valor con tabulador o salto de linea no permitido"
+                return 1
+                ;;
+        esac
+    done
+    if grep -qxF -- "$_belka_dc_ra_name" "$BELKA_DC_DIR/resolved.names"; then
+        belka_log ERROR "paquete duplicado en la resolucion: $_belka_dc_ra_name"
+        return 1
+    fi
+    printf '%s\n' "$_belka_dc_ra_name" >> "$BELKA_DC_DIR/resolved.names"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$_belka_dc_ra_name" "$_belka_dc_ra_ver" "$_belka_dc_ra_sha" \
+        "$_belka_dc_ra_url" "$_belka_dc_ra_kind" "$_belka_dc_ra_source" \
+        "$_belka_dc_ra_exec" "$_belka_dc_ra_cat" "$_belka_dc_ra_term" \
+        "$_belka_dc_ra_type" "$_belka_dc_ra_asset" "$_belka_dc_ra_local" \
+        >> "$BELKA_DC_DIR/resolved.tsv"
+    printf '%s\t%s\t%s\t%s\n' "$_belka_dc_ra_name" "$_belka_dc_ra_ver" \
+        "$_belka_dc_ra_sha" "$_belka_dc_ra_url" >> "$BELKA_DC_DIR/lock.tsv"
+    return 0
+}
+
+belka_dc_resolve_repo() {
+    _belka_dc_rr_name=$1
+    _belka_dc_rr_pin=$2
+    belka_dc_repo_lookup "$_belka_dc_rr_name" "$_belka_dc_rr_pin" || return $?
+    belka_dc_resolved_add "$BELKA_DC_RR_NAME" "$BELKA_DC_RR_VERSION" \
+        "$BELKA_DC_RR_SHA" "$BELKA_DC_RR_URL" repo "$BELKA_DC_RR_REPO" \
+        "$BELKA_DC_RR_EXEC" "$BELKA_DC_RR_CAT" "$BELKA_DC_RR_TERM" \
+        "$BELKA_DC_RR_TYPE" - -
+}
+
+belka_dc_resolve_local() {
+    _belka_dc_rloc_name=$1
+    _belka_dc_rloc_path=$2
+    [ -f "$_belka_dc_rloc_path" ] || {
+        belka_log ERROR "local.$_belka_dc_rloc_name: no existe el archivo $_belka_dc_rloc_path"
+        return $BELKA_EX_USAGE
+    }
+    _belka_dc_rloc_sha=$(belka_sha256 "$_belka_dc_rloc_path" 2>/dev/null || printf '')
+    [ -n "$_belka_dc_rloc_sha" ] || {
+        belka_log ERROR "local.$_belka_dc_rloc_name: no se pudo calcular el sha256"
+        return $BELKA_EX_VERIFY
+    }
+    _belka_dc_rloc_short=$(printf '%s' "$_belka_dc_rloc_sha" | cut -c1-12)
+    _belka_dc_rloc_ver=local-$_belka_dc_rloc_short
+    _belka_dc_rloc_type=tar
+    case $_belka_dc_rloc_path in
+        *.AppImage|*.appimage) _belka_dc_rloc_type=appimage ;;
+    esac
+    belka_dc_resolved_add "$_belka_dc_rloc_name" "$_belka_dc_rloc_ver" \
+        "$_belka_dc_rloc_sha" "file://$_belka_dc_rloc_path" local \
+        "$_belka_dc_rloc_path" "$_belka_dc_rloc_name" Utility N \
+        "$_belka_dc_rloc_type" - "$_belka_dc_rloc_path"
+}
+
+# Resuelve todos los paquetes declarados. Escribe resolved.tsv y lock.tsv.
+belka_dc_resolve() {
+    belka_state_init || return 1
+    belka_dc_load || return 1
+    belka_dc_repo_fetch_all || return $?
+    : > "$BELKA_DC_DIR/resolved.tsv"
+    : > "$BELKA_DC_DIR/lock.tsv"
+    : > "$BELKA_DC_DIR/resolved.names"
+
+    while IFS=$BELKA_TAB read -r _belka_dc_res_pkg _belka_dc_res_pin; do
+        [ -n "$_belka_dc_res_pkg" ] || continue
+        if grep -qxF -- "$_belka_dc_res_pkg" "$BELKA_DC_DIR/overrides"; then
+            continue
+        fi
+        belka_dc_resolve_repo "$_belka_dc_res_pkg" "$_belka_dc_res_pin" || return $?
+    done < "$BELKA_DC_DIR/packages"
+
+    if [ -s "$BELKA_DC_DIR/external.final" ]; then
+        _belka_dc_res_ext=$(cut -f1 "$BELKA_DC_DIR/external.final" | head -n 1)
+        belka_log ERROR "belka.toml: external.$_belka_dc_res_ext: la resolucion de paquetes externos llega en la etapa de rebuild"
+        return $BELKA_EX_DEP
+    fi
+
+    while IFS=$BELKA_TAB read -r _belka_dc_res_name _belka_dc_res_path; do
+        [ -n "$_belka_dc_res_name" ] || continue
+        belka_dc_resolve_local "$_belka_dc_res_name" "$_belka_dc_res_path" ||
+            return $?
+    done < "$BELKA_DC_DIR/local.final"
+    return 0
+}
+
+# Comando interno: resuelve la configuracion; con --lock imprime solo el lock.
+belka_dc_cmd_resolve() {
+    _belka_dc_cr_lock=0
+    if [ "${1:-}" = --lock ]; then
+        _belka_dc_cr_lock=1
+        shift
+    fi
+    belka_dc_parse_flags "$@"
+    if [ -n "${BELKA_DC_REST:-}" ]; then
+        belka_die "$BELKA_EX_USAGE" "argumento inesperado: $(printf '%s' "$BELKA_DC_REST" | head -n 1)"
+    fi
+    belka_dc_resolve || return $?
+    if [ "$_belka_dc_cr_lock" -eq 1 ]; then
+        cat "$BELKA_DC_DIR/lock.tsv"
+    else
+        cat "$BELKA_DC_DIR/resolved.tsv"
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # Store y generaciones.
 #
 # Layout bajo BELKA_PREFIX:
@@ -4283,6 +4804,7 @@ belka_main() {
         __dc-dump)           belka_dc_cmd_dump "$@" ;;
         __dc-lock-dump)      belka_dc_cmd_lock_dump "$@" ;;
         __dc-lock-reconcile) belka_dc_cmd_lock_reconcile "$@" ;;
+        __dc-resolve)        belka_dc_cmd_resolve "$@" ;;
         __dc-gen)            belka_dc_cmd_gen "$@" ;;
         __dc-parser)
             belka_dc_ensure_parser || exit $BELKA_EX_DEP
