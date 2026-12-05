@@ -15,6 +15,8 @@ BELKA_BIN=$ROOT/bin/belka
 TOML_SRC=$ROOT/belka.toml
 AWK_SRC=$ROOT/belka-toml.awk
 BELKA_SH=${BELKA_SH:-sh}
+SHA_A=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+SHA_B=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 
 [ -f "$BELKA_BIN" ] || { printf 'no se encuentra %s\n' "$BELKA_BIN" >&2; exit 2; }
 [ -f "$TOML_SRC" ] || { printf 'no se encuentra %s\n' "$TOML_SRC" >&2; exit 2; }
@@ -281,6 +283,129 @@ test_flag_errors() {
     fi
 }
 
+
+# --------------------------------------------------------------------------
+# 2) Lockfile
+# --------------------------------------------------------------------------
+
+test_lock_read_comments() {
+    T=$(t_sandbox)
+    printf '# generado por belka, no editar\n# otro comentario\nfoo\t1.0\t%s\thttps://x/f\n' \
+        "$SHA_A" > "$T/xdg/belka/belka.lock"
+    t_belka __dc-lock-dump > "$T/out" || return 1
+    [ "$(wc -l < "$T/out")" -eq 1 ] || return 1
+    t_line "$T/out" "$(printf 'foo\t1.0\t%s\thttps://x/f' "$SHA_A")"
+}
+
+test_lock_missing() {
+    T=$(t_sandbox)
+    t_belka __dc-lock-dump > "$T/out" || return 1
+    [ ! -s "$T/out" ]
+}
+
+test_lock_field_errors() {
+    T=$(t_sandbox)
+    printf '# generado por belka, no editar\nfoo\t1.0\t%s\thttps://x/f\nbar\t2.0\thttps://x/b\n' \
+        "$SHA_A" > "$T/xdg/belka/belka.lock"
+    rc=0
+    t_belka __dc-lock-dump > /dev/null 2> "$T/err" || rc=$?
+    [ "$rc" -ne 0 ] || return 1
+    grep -q 'línea 3' "$T/err" || return 1
+
+    T=$(t_sandbox)
+    printf '# generado por belka, no editar\nfoo\t1.0\t%s\thttps://x/f\tsobra\n' \
+        "$SHA_A" > "$T/xdg/belka/belka.lock"
+    rc=0
+    t_belka __dc-lock-dump > /dev/null 2> "$T/err" || rc=$?
+    [ "$rc" -ne 0 ] || return 1
+    grep -q 'línea 2' "$T/err" || return 1
+
+    T=$(t_sandbox)
+    printf '# generado por belka, no editar\nfoo\t\t%s\thttps://x/f\n' \
+        "$SHA_A" > "$T/xdg/belka/belka.lock"
+    rc=0
+    t_belka __dc-lock-dump > /dev/null 2> "$T/err" || rc=$?
+    [ "$rc" -ne 0 ] || return 1
+    grep -q 'campo vacio' "$T/err" || return 1
+
+    T=$(t_sandbox)
+    printf '# generado por belka, no editar\nfoo\t1.0\t%s\thttps://x/f\nfoo\t2.0\t%s\thttps://x/f2\n' \
+        "$SHA_A" "$SHA_B" > "$T/xdg/belka/belka.lock"
+    rc=0
+    t_belka __dc-lock-dump > /dev/null 2> "$T/err" || rc=$?
+    [ "$rc" -ne 0 ] || return 1
+    grep -q 'línea 3' "$T/err" || return 1
+}
+
+test_lock_write_sorted_atomic() {
+    T=$(t_sandbox)
+    printf 'zeta\t1.0\t%s\thttps://x/z\nalpha\t2.0\t%s\thttps://x/a\n' \
+        "$SHA_A" "$SHA_B" > "$T/resolved.tsv"
+    t_belka __dc-lock-reconcile --write "$T/resolved.tsv" > /dev/null || return 1
+    [ "$(sed -n '1p' "$T/xdg/belka/belka.lock")" = '# generado por belka, no editar' ] || return 1
+    [ "$(sed -n '2p' "$T/xdg/belka/belka.lock" | cut -f1)" = alpha ] || return 1
+    [ "$(sed -n '3p' "$T/xdg/belka/belka.lock" | cut -f1)" = zeta ] || return 1
+    [ -z "$(find "$T/xdg/belka" -name '.belka*' -print)" ] || return 1
+    [ "$(wc -l < "$T/xdg/belka/belka.lock")" -eq 3 ]
+}
+
+test_lock_prune_undeclared() {
+    T=$(t_sandbox)
+    printf '# generado por belka, no editar\nfoo\t1.0\t%s\thttps://x/f\nbar\t2.0\t%s\thttps://x/b\n' \
+        "$SHA_A" "$SHA_B" > "$T/xdg/belka/belka.lock"
+    printf 'foo\t1.0\t%s\thttps://x/f\n' "$SHA_A" > "$T/resolved.tsv"
+    t_belka __dc-lock-reconcile --write "$T/resolved.tsv" > /dev/null || return 1
+    t_belka __dc-lock-dump > "$T/out" || return 1
+    [ "$(wc -l < "$T/out")" -eq 1 ] || return 1
+    t_line "$T/out" "$(printf 'foo\t1.0\t%s\thttps://x/f' "$SHA_A")" || return 1
+    if grep -q '^bar	' "$T/xdg/belka/belka.lock"; then
+        printf 'bar deberia haber sido podado\n' >&2
+        return 1
+    fi
+}
+
+test_lock_repin_version() {
+    T=$(t_sandbox)
+    printf '# generado por belka, no editar\nfoo\t1.0\t%s\thttps://x/f\n' \
+        "$SHA_A" > "$T/xdg/belka/belka.lock"
+    printf 'foo\t2.0\t%s\thttps://x/f\n' "$SHA_B" > "$T/resolved.tsv"
+    t_belka __dc-lock-reconcile --write "$T/resolved.tsv" > /dev/null || return 1
+    t_line "$T/xdg/belka/belka.lock" "$(printf 'foo\t2.0\t%s\thttps://x/f' "$SHA_B")"
+}
+
+test_lock_repin_url() {
+    T=$(t_sandbox)
+    printf '# generado por belka, no editar\nfoo\t1.0\t%s\thttps://x/viejo\n' \
+        "$SHA_A" > "$T/xdg/belka/belka.lock"
+    printf 'foo\t1.0\t%s\thttps://x/nuevo\n' "$SHA_B" > "$T/resolved.tsv"
+    t_belka __dc-lock-reconcile --write "$T/resolved.tsv" > /dev/null || return 1
+    t_line "$T/xdg/belka/belka.lock" "$(printf 'foo\t1.0\t%s\thttps://x/nuevo' "$SHA_B")"
+}
+
+test_lock_hash_mismatch() {
+    T=$(t_sandbox)
+    printf '# generado por belka, no editar\nfoo\t1.0\t%s\thttps://x/f\n' \
+        "$SHA_A" > "$T/xdg/belka/belka.lock"
+    printf 'foo\t1.0\t%s\thttps://x/f\n' "$SHA_B" > "$T/resolved.tsv"
+    rc=0
+    t_belka __dc-lock-reconcile --write "$T/resolved.tsv" > /dev/null 2> "$T/err" || rc=$?
+    [ "$rc" -eq 3 ] || return 1
+    grep -q 'foo' "$T/err" || return 1
+    grep -q 'aaaaaaaaaaaa' "$T/err" || return 1
+    grep -q 'bbbbbbbbbbbb' "$T/err" || return 1
+    grep -q 'belka update foo' "$T/err" || return 1
+    t_line "$T/xdg/belka/belka.lock" "$(printf 'foo\t1.0\t%s\thttps://x/f' "$SHA_A")"
+}
+
+test_local_relative_message() {
+    T=$(t_sandbox)
+    printf '[local]\nfoo = "relativo/foo.AppImage"\n' > "$T/xdg/belka/belka.toml"
+    rc=0
+    t_belka __dc-dump > /dev/null 2> "$T/err" || rc=$?
+    [ "$rc" -ne 0 ] || return 1
+    grep -q 'ruta absoluta' "$T/err" || return 1
+    grep -q '~' "$T/err"
+}
 # --------------------------------------------------------------------------
 
 t_run test_parser_template
@@ -292,6 +417,15 @@ t_run test_precedence
 t_run test_invalid_configs
 t_run test_missing_toml
 t_run test_flag_errors
+t_run test_lock_read_comments
+t_run test_lock_missing
+t_run test_lock_field_errors
+t_run test_lock_write_sorted_atomic
+t_run test_lock_prune_undeclared
+t_run test_lock_repin_version
+t_run test_lock_repin_url
+t_run test_lock_hash_mismatch
+t_run test_local_relative_message
 
 printf '\n%d tests, %d fallidos (%s)\n' "$TESTS_RUN" "$TESTS_FAIL" "$BELKA_SH"
 [ "$TESTS_FAIL" -eq 0 ]

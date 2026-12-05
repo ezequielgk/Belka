@@ -875,7 +875,7 @@ belka_dc_load() {
                 case $_belka_dc_path in
                     /*) ;;
                     *)
-                        belka_log ERROR "belka.toml: local.$_belka_dc_name debe ser una ruta absoluta o empezar con ~"
+                        belka_log ERROR "belka.toml: local.$_belka_dc_name: usá una ruta absoluta o ~"
                         return 1
                         ;;
                 esac
@@ -970,6 +970,198 @@ belka_dc_load() {
     BELKA_DC_KEEP=${BELKA_DC_FLAG_KEEP:-$_belka_dc_toml_keep}
     BELKA_DC_ON_CONFLICT=$_belka_dc_toml_on_conflict
     BELKA_DC_DRY_RUN=${BELKA_DC_FLAG_DRY_RUN:-$_belka_dc_toml_dry_run}
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Lockfile (belka.lock): formato, lectura, validacion y reconciliacion.
+#
+# Formato: primera linea "# generado por belka, no editar" y luego una linea
+# por paquete: nombre<TAB>version<TAB>sha256<TAB>url.
+# ---------------------------------------------------------------------------
+
+# Carga belka.lock en un indice temporal; ignora comentarios y valida campos.
+belka_dc_lock_load() {
+    BELKA_DC_LOCK=$(belka_dc_lock_path)
+    BELKA_DC_DIR=${BELKA_DC_DIR:-$BELKA_TMPDIR/dc}
+    BELKA_DC_LOCK_DIR=$BELKA_DC_DIR/lock
+    rm -rf "$BELKA_DC_LOCK_DIR"
+    mkdir -p "$BELKA_DC_LOCK_DIR" || return 1
+    : > "$BELKA_DC_LOCK_DIR/table"
+    : > "$BELKA_DC_LOCK_DIR/names"
+
+    [ -f "$BELKA_DC_LOCK" ] || return 0
+
+    _belka_dc_ll_bad=$(awk -F'\t' '
+        /^[ \t]*#/ || /^[ \t]*$/ { next }
+        NF != 4 { print NR; exit }
+    ' "$BELKA_DC_LOCK")
+    if [ -n "$_belka_dc_ll_bad" ]; then
+        belka_log ERROR "belka.lock línea $_belka_dc_ll_bad: se esperaban 4 campos separados por tab"
+        return 1
+    fi
+
+    _belka_dc_ll_n=0
+    while IFS= read -r _belka_dc_ll_line || [ -n "$_belka_dc_ll_line" ]; do
+        _belka_dc_ll_n=$((_belka_dc_ll_n + 1))
+        _belka_dc_ll_trim=$(printf '%s' "$_belka_dc_ll_line" | sed 's/^[[:space:]]*//')
+        case $_belka_dc_ll_trim in
+            ''|'#'*) continue ;;
+        esac
+
+        IFS=$BELKA_TAB read -r _belka_dc_ll_name _belka_dc_ll_ver \
+            _belka_dc_ll_sha _belka_dc_ll_url <<EOF
+$_belka_dc_ll_line
+EOF
+        if [ -z "$_belka_dc_ll_name" ] || [ -z "$_belka_dc_ll_ver" ] ||
+           [ -z "$_belka_dc_ll_sha" ] || [ -z "$_belka_dc_ll_url" ]; then
+            belka_log ERROR "belka.lock línea $_belka_dc_ll_n: campo vacio"
+            return 1
+        fi
+        if grep -qxF -- "$_belka_dc_ll_name" "$BELKA_DC_LOCK_DIR/names"; then
+            belka_log ERROR "belka.lock línea $_belka_dc_ll_n: paquete duplicado: $_belka_dc_ll_name"
+            return 1
+        fi
+        printf '%s\n' "$_belka_dc_ll_name" >> "$BELKA_DC_LOCK_DIR/names"
+        printf '%s\t%s\t%s\t%s\n' "$_belka_dc_ll_name" "$_belka_dc_ll_ver" \
+            "$_belka_dc_ll_sha" "$_belka_dc_ll_url" >> "$BELKA_DC_LOCK_DIR/table"
+    done < "$BELKA_DC_LOCK"
+    return 0
+}
+
+# Busca un paquete en el lock cargado.
+# Globales: BELKA_DC_LK_NAME, BELKA_DC_LK_VERSION, BELKA_DC_LK_SHA, BELKA_DC_LK_URL
+belka_dc_lock_lookup() {
+    _belka_dc_lk_line=$(awk -F'\t' -v n="$1" '$1 == n { print; exit }' \
+        "$BELKA_DC_LOCK_DIR/table")
+    [ -n "$_belka_dc_lk_line" ] || return 1
+    IFS=$BELKA_TAB read -r BELKA_DC_LK_NAME BELKA_DC_LK_VERSION \
+        BELKA_DC_LK_SHA BELKA_DC_LK_URL <<EOF
+$_belka_dc_lk_line
+EOF
+    [ "$BELKA_DC_LK_NAME" = "$1" ] || return 1
+    return 0
+}
+
+# Compara las resoluciones nuevas contra el lock y prepara el candidato.
+#
+# Casos:
+#   - version o URL distintos: se vuelve a fijar el hash, sin error.
+#   - version y URL iguales con sha distinto: error (hash cambiado).
+# El candidato contiene solo lo declarado; al commitear se poda el resto.
+belka_dc_lock_check() {
+    _belka_dc_lc_file=$1
+    if [ ! -f "$_belka_dc_lc_file" ]; then
+        belka_log ERROR "no existe el archivo de resoluciones: $_belka_dc_lc_file"
+        return 1
+    fi
+    if [ -z "${BELKA_DC_LOCK_DIR:-}" ] || [ ! -d "$BELKA_DC_LOCK_DIR" ]; then
+        belka_dc_lock_load || return 1
+    fi
+
+    _belka_dc_lc_bad=$(awk -F'\t' 'NF != 4 { print NR; exit }' "$_belka_dc_lc_file")
+    if [ -n "$_belka_dc_lc_bad" ]; then
+        belka_log ERROR "resoluciones línea $_belka_dc_lc_bad: se esperaban 4 campos separados por tab"
+        return 1
+    fi
+
+    _belka_dc_lc_cand=$BELKA_DC_LOCK_DIR/candidate
+    _belka_dc_lc_cnames=$BELKA_DC_LOCK_DIR/candidate.names
+    : > "$_belka_dc_lc_cand"
+    : > "$_belka_dc_lc_cnames"
+
+    _belka_dc_lc_n=0
+    while IFS= read -r _belka_dc_lc_line || [ -n "$_belka_dc_lc_line" ]; do
+        _belka_dc_lc_n=$((_belka_dc_lc_n + 1))
+        IFS=$BELKA_TAB read -r _belka_dc_lc_name _belka_dc_lc_ver \
+            _belka_dc_lc_sha _belka_dc_lc_url <<EOF
+$_belka_dc_lc_line
+EOF
+        if [ -z "$_belka_dc_lc_name" ] || [ -z "$_belka_dc_lc_ver" ] ||
+           [ -z "$_belka_dc_lc_sha" ] || [ -z "$_belka_dc_lc_url" ]; then
+            belka_log ERROR "resoluciones línea $_belka_dc_lc_n: campo vacio"
+            rm -f "$_belka_dc_lc_cand" "$_belka_dc_lc_cnames"
+            return 1
+        fi
+        if grep -qxF -- "$_belka_dc_lc_name" "$_belka_dc_lc_cnames"; then
+            belka_log ERROR "resoluciones línea $_belka_dc_lc_n: paquete duplicado: $_belka_dc_lc_name"
+            rm -f "$_belka_dc_lc_cand" "$_belka_dc_lc_cnames"
+            return 1
+        fi
+        printf '%s\n' "$_belka_dc_lc_name" >> "$_belka_dc_lc_cnames"
+
+        if belka_dc_lock_lookup "$_belka_dc_lc_name"; then
+            if [ "$BELKA_DC_LK_URL" = "$_belka_dc_lc_url" ] &&
+               [ "$BELKA_DC_LK_VERSION" = "$_belka_dc_lc_ver" ] &&
+               [ "$BELKA_DC_LK_SHA" != "$_belka_dc_lc_sha" ]; then
+                _belka_dc_lc_old=$(printf '%s' "$BELKA_DC_LK_SHA" | cut -c1-12)
+                _belka_dc_lc_new=$(printf '%s' "$_belka_dc_lc_sha" | cut -c1-12)
+                belka_log ERROR "$_belka_dc_lc_name: el sha256 cambió para la misma versión ($_belka_dc_lc_ver)"
+                belka_log ERROR "  en belka.lock: $_belka_dc_lc_old"
+                belka_log ERROR "  resuelto ahora: $_belka_dc_lc_new"
+                belka_log ERROR "si el cambio es esperado, ejecutá: belka update $_belka_dc_lc_name"
+                rm -f "$_belka_dc_lc_cand" "$_belka_dc_lc_cnames"
+                return $BELKA_EX_VERIFY
+            fi
+        fi
+
+        printf '%s\t%s\t%s\t%s\n' "$_belka_dc_lc_name" "$_belka_dc_lc_ver" \
+            "$_belka_dc_lc_sha" "$_belka_dc_lc_url" >> "$_belka_dc_lc_cand"
+    done < "$_belka_dc_lc_file"
+    return 0
+}
+
+# Escribe el candidato de forma atomica, con cabecera y ordenado por nombre.
+belka_dc_lock_commit() {
+    _belka_dc_lcm_cand=$BELKA_DC_LOCK_DIR/candidate
+    if [ ! -f "$_belka_dc_lcm_cand" ]; then
+        belka_log ERROR "no hay resoluciones preparadas para escribir el lock"
+        return 1
+    fi
+    {
+        printf '# generado por belka, no editar\n'
+        LC_ALL=C sort -t "$BELKA_TAB" -k1,1 "$_belka_dc_lcm_cand"
+    } | belka_dc_atomic_write "$BELKA_DC_LOCK" || return 1
+    return 0
+}
+
+# Comando interno: imprime las entradas del lock (sin cabecera ni comentarios).
+belka_dc_cmd_lock_dump() {
+    [ $# -eq 0 ] || belka_die "$BELKA_EX_USAGE" "uso: belka __dc-lock-dump"
+    belka_dc_lock_load || return 1
+    while IFS= read -r _belka_dc_ld_line; do
+        [ -n "$_belka_dc_ld_line" ] && printf '%s\n' "$_belka_dc_ld_line"
+    done < "$BELKA_DC_LOCK_DIR/table"
+    return 0
+}
+
+# Comando interno: compara un archivo de resoluciones y, con --write, lo fija.
+belka_dc_cmd_lock_reconcile() {
+    _belka_dc_lr_write=0
+    _belka_dc_lr_file=''
+    for _belka_dc_lr_arg do
+        case $_belka_dc_lr_arg in
+            --write) _belka_dc_lr_write=1 ;;
+            -*) belka_die "$BELKA_EX_USAGE" "opcion desconocida: $_belka_dc_lr_arg" ;;
+            *)
+                if [ -n "$_belka_dc_lr_file" ]; then
+                    belka_die "$BELKA_EX_USAGE" "uso: belka __dc-lock-reconcile [--write] <archivo>"
+                fi
+                _belka_dc_lr_file=$_belka_dc_lr_arg
+                ;;
+        esac
+    done
+    [ -n "$_belka_dc_lr_file" ] ||
+        belka_die "$BELKA_EX_USAGE" "uso: belka __dc-lock-reconcile [--write] <archivo>"
+
+    belka_dc_lock_load || return 1
+    belka_dc_lock_check "$_belka_dc_lr_file" || return $?
+    if [ "$_belka_dc_lr_write" -eq 1 ]; then
+        belka_dc_lock_commit || return 1
+    fi
+    while IFS= read -r _belka_dc_lr_line; do
+        [ -n "$_belka_dc_lr_line" ] && printf '%s\n' "$_belka_dc_lr_line"
+    done < "$BELKA_DC_LOCK_DIR/candidate"
     return 0
 }
 
@@ -3666,6 +3858,8 @@ belka_main() {
         verify|check)        belka_cmd_verify "$@" ;;
         rollback)            belka_cmd_rollback "$@" ;;
         __dc-dump)           belka_dc_cmd_dump "$@" ;;
+        __dc-lock-dump)      belka_dc_cmd_lock_dump "$@" ;;
+        __dc-lock-reconcile) belka_dc_cmd_lock_reconcile "$@" ;;
         __dc-parser)
             belka_dc_ensure_parser || exit $BELKA_EX_DEP
             cat "$BELKA_DC_PARSER"
