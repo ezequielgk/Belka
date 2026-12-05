@@ -62,7 +62,27 @@ t_belka() {
     env -i PATH="$T/fakebin:$PATH" HOME="$T/home" \
         XDG_CONFIG_HOME="$T/xdg" XDG_DATA_HOME="$T/xdgdata" \
         XDG_CACHE_HOME="$T/cache" TMPDIR="$T/tmp" \
+        BELKA_PREFIX="$T/prefix" BELKA_STATE_DIR="$T/state" \
+        BELKA_CACHE_DIR="$T/cache" \
         "$BELKA_SH" "$BELKA_BIN" "$@"
+}
+
+t_gen() {
+    t_belka __dc-gen "$@"
+}
+
+# Crea una generacion con un solo comando y devuelve su numero.
+t_make_gen() {
+    _t_mg_name=$1
+    _t_mg_target=$T/prefix/store/$_t_mg_name/1.0/tree/bin/$_t_mg_name
+    mkdir -p "$(dirname "$_t_mg_target")" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$_t_mg_target" || return 1
+    chmod +x "$_t_mg_target" || return 1
+    _t_mg_stage=$(t_gen begin) || return 1
+    t_gen add-link "$_t_mg_stage" "$_t_mg_name" "$_t_mg_target" || return 1
+    t_gen add-meta "$_t_mg_stage" "$_t_mg_name" 1.0 "$SHA_A" \
+        "https://x/$_t_mg_name" || return 1
+    t_gen commit "$_t_mg_stage"
 }
 
 t_toml() {
@@ -407,6 +427,186 @@ test_local_relative_message() {
     grep -q '~' "$T/err"
 }
 # --------------------------------------------------------------------------
+# 3) Store y generaciones
+# --------------------------------------------------------------------------
+
+test_gen_commit_layout() {
+    T=$(t_sandbox)
+    target=$T/prefix/store/foo/1.0/tree/bin/foo
+    mkdir -p "$(dirname "$target")" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$target"
+    chmod +x "$target"
+    stage=$(t_gen begin) || return 1
+    case $stage in
+        "$T/prefix/generations"/.stage.*) ;;
+        *)
+            printf 'staging fuera de generations: %s\n' "$stage" >&2
+            return 1
+            ;;
+    esac
+    [ -d "$stage/bin" ] && [ -d "$stage/applications" ] && [ -d "$stage/meta" ] ||
+        return 1
+    t_gen add-meta "$stage" zeta 2.0 "$SHA_B" "https://x/z" || return 1
+    t_gen add-link "$stage" foo "$target" || return 1
+    t_gen add-meta "$stage" foo 1.0 "$SHA_A" "https://x/f" || return 1
+    n=$(t_gen commit "$stage") || return 1
+    [ "$n" = 1 ] || return 1
+    [ "$(cat "$T/prefix/generations/1/meta/generation")" = 1 ] || return 1
+    [ -s "$T/prefix/generations/1/meta/created" ] || return 1
+    [ "$(readlink "$T/prefix/generations/1/bin/foo")" = \
+        '../../../store/foo/1.0/tree/bin/foo' ] || return 1
+    [ "$(sed -n '1p' "$T/prefix/generations/1/meta/packages.tsv" | cut -f1)" = foo ] ||
+        return 1
+    [ "$(sed -n '2p' "$T/prefix/generations/1/meta/packages.tsv" | cut -f1)" = zeta ] ||
+        return 1
+    [ -z "$(find "$T/prefix/generations" -maxdepth 1 -name '.stage.*' -print)" ]
+}
+
+test_gen_activate_wrappers() {
+    T=$(t_sandbox)
+    n=$(t_make_gen foo) || return 1
+    t_gen activate "$n" || return 1
+    [ "$(t_gen current)" = "$n" ] || return 1
+    [ "$(readlink "$T/prefix/current")" = "generations/$n" ] || return 1
+    [ -L "$T/prefix/bin/foo" ] || return 1
+    [ "$(readlink "$T/prefix/bin/foo")" = ../current/bin/foo ] || return 1
+    "$T/prefix/bin/foo" || return 1
+
+    n2=$(t_make_gen bar) || return 1
+    t_gen activate "$n2" || return 1
+    [ "$(t_gen current)" = "$n2" ] || return 1
+    [ -L "$T/prefix/bin/bar" ] || return 1
+    [ ! -e "$T/prefix/bin/foo" ] && [ ! -L "$T/prefix/bin/foo" ] || return 1
+    [ "$(readlink "$T/prefix/bin/bar")" = ../current/bin/bar ]
+}
+
+test_gen_foreign_command() {
+    T=$(t_sandbox)
+    mkdir -p "$T/prefix/bin" || return 1
+    printf '#!/bin/sh\nexit 7\n' > "$T/prefix/bin/foo"
+    chmod +x "$T/prefix/bin/foo"
+    n=$(t_make_gen foo) || return 1
+    t_gen activate "$n" 2> "$T/err" || return 1
+    grep -q 'se conserva' "$T/err" || return 1
+    [ ! -L "$T/prefix/bin/foo" ] || return 1
+    [ "$(cat "$T/prefix/bin/foo")" = '#!/bin/sh
+exit 7' ] || return 1
+
+    t_gen activate "$n" replace || return 1
+    [ -L "$T/prefix/bin/foo" ] || return 1
+    [ "$(readlink "$T/prefix/bin/foo")" = ../current/bin/foo ]
+}
+
+test_gen_replace_rollback() {
+    T=$(t_sandbox)
+    mkdir -p "$T/prefix/bin/zzz" || return 1
+    printf '#!/bin/sh\nexit 7\n' > "$T/prefix/bin/foo"
+    chmod +x "$T/prefix/bin/foo"
+
+    target_foo=$T/prefix/store/foo/1.0/tree/bin/foo
+    target_zzz=$T/prefix/store/zzz/1.0/tree/bin/zzz
+    mkdir -p "$(dirname "$target_foo")" "$(dirname "$target_zzz")"
+    printf 'x\n' > "$target_foo"
+    printf 'x\n' > "$target_zzz"
+    stage=$(t_gen begin) || return 1
+    t_gen add-link "$stage" foo "$target_foo" || return 1
+    t_gen add-link "$stage" zzz "$target_zzz" || return 1
+    n=$(t_gen commit "$stage") || return 1
+
+    if t_gen activate "$n" replace > /dev/null 2>&1; then
+        printf 'activar con un directorio ajeno deberia fallar\n' >&2
+        return 1
+    fi
+    [ ! -L "$T/prefix/bin/foo" ] || return 1
+    [ "$(cat "$T/prefix/bin/foo")" = '#!/bin/sh
+exit 7' ] || return 1
+    [ -d "$T/prefix/bin/zzz" ] || return 1
+    [ ! -e "$T/prefix/current" ] && [ ! -L "$T/prefix/current" ] || return 1
+    [ -z "$(find "$T/tmp" -maxdepth 1 -name 'gen-activate.*' -print)" ]
+}
+
+test_gen_prune() {
+    T=$(t_sandbox)
+    t_make_gen uno > /dev/null || return 1
+    t_make_gen dos > /dev/null || return 1
+    t_make_gen tres > /dev/null || return 1
+    t_gen activate 3 || return 1
+    t_gen prune 1 || return 1
+    [ "$(t_gen list)" = 3 ] || return 1
+
+    t_make_gen cuatro > /dev/null || return 1
+    t_make_gen cinco > /dev/null || return 1
+    t_make_gen seis > /dev/null || return 1
+    t_gen activate 4 || return 1
+    t_gen prune 1 || return 1
+    [ -d "$T/prefix/generations/4" ] || return 1
+    [ -d "$T/prefix/generations/6" ] || return 1
+    [ ! -d "$T/prefix/generations/5" ] || return 1
+    [ "$(t_gen current)" = 4 ]
+}
+
+test_gen_previous() {
+    T=$(t_sandbox)
+    t_make_gen uno > /dev/null || return 1
+    t_make_gen dos > /dev/null || return 1
+    t_make_gen tres > /dev/null || return 1
+    t_gen activate 3 || return 1
+    [ "$(t_gen previous)" = 2 ] || return 1
+    t_gen activate 2 || return 1
+    [ "$(t_gen previous)" = 1 ] || return 1
+    t_gen activate 1 || return 1
+    if t_gen previous > /dev/null 2>&1; then
+        printf 'no deberia haber generacion anterior a la 1\n' >&2
+        return 1
+    fi
+}
+
+test_gen_errors() {
+    T=$(t_sandbox)
+    if t_gen current > /dev/null 2>&1; then
+        printf 'no deberia haber current al inicio\n' >&2
+        return 1
+    fi
+    if t_gen activate 99 > /dev/null 2>&1; then
+        printf 'activar una generacion inexistente deberia fallar\n' >&2
+        return 1
+    fi
+    if t_gen prune 0 > /dev/null 2>&1; then
+        printf 'prune con keep 0 deberia fallar\n' >&2
+        return 1
+    fi
+
+    target=$T/prefix/store/dup/1.0/tree/bin/dup
+    mkdir -p "$(dirname "$target")"
+    printf 'x\n' > "$target"
+    stage=$(t_gen begin) || return 1
+    t_gen add-link "$stage" dup "$target" || return 1
+    t_gen add-meta "$stage" dup 1.0 "$SHA_A" https://x/d || return 1
+    t_gen add-meta "$stage" dup 1.0 "$SHA_A" https://x/d || return 1
+    if t_gen commit "$stage" > /dev/null 2>&1; then
+        printf 'commit con paquetes duplicados deberia fallar\n' >&2
+        return 1
+    fi
+    [ -d "$stage" ]
+}
+
+test_gen_origin() {
+    T=$(t_sandbox)
+    t_gen origin-write foo github github:acme/foo 1.0 "$SHA_A" https://x/f ||
+        return 1
+    [ -f "$T/state/foo/.origin" ] || return 1
+    [ ! -e "$T/prefix/store/foo/.origin" ] || return 1
+    t_gen origin-read foo > "$T/origin" || return 1
+    t_line "$T/origin" "$(printf 'kind\tgithub')" || return 1
+    t_line "$T/origin" "$(printf 'version\t1.0')" || return 1
+    t_line "$T/origin" "$(printf 'sha256\t%s' "$SHA_A")" || return 1
+    if t_gen origin-read bar > /dev/null 2>&1; then
+        printf 'leer un origen inexistente deberia fallar\n' >&2
+        return 1
+    fi
+}
+
+# --------------------------------------------------------------------------
 
 t_run test_parser_template
 t_run test_embedded_parser
@@ -426,6 +626,14 @@ t_run test_lock_repin_version
 t_run test_lock_repin_url
 t_run test_lock_hash_mismatch
 t_run test_local_relative_message
+t_run test_gen_commit_layout
+t_run test_gen_activate_wrappers
+t_run test_gen_foreign_command
+t_run test_gen_replace_rollback
+t_run test_gen_prune
+t_run test_gen_previous
+t_run test_gen_errors
+t_run test_gen_origin
 
 printf '\n%d tests, %d fallidos (%s)\n' "$TESTS_RUN" "$TESTS_FAIL" "$BELKA_SH"
 [ "$TESTS_FAIL" -eq 0 ]

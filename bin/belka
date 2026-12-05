@@ -1165,6 +1165,429 @@ belka_dc_cmd_lock_reconcile() {
     return 0
 }
 
+# ---------------------------------------------------------------------------
+# Store y generaciones.
+#
+# Layout bajo BELKA_PREFIX:
+#   store/<nombre>/<version>/tree         contenido extraido del paquete
+#   generations/<N>/bin                   enlaces a los comandos de la generacion
+#   generations/<N>/applications          .desktop de la generacion
+#   generations/<N>/meta                  paquetes y datos de la generacion
+#   current -> generations/<N>
+#   bin/<cmd> -> ../current/bin/<cmd>     enlaces estables en el PATH
+#
+# Los origenes se guardan en BELKA_STATE_DIR/<nombre>/.origin.
+# ---------------------------------------------------------------------------
+
+belka_dc_gen_paths() {
+    BELKA_DC_GENS=$BELKA_PREFIX/generations
+    BELKA_DC_CURRENT=$BELKA_PREFIX/current
+    BELKA_DC_BIN_DIR=$BELKA_PREFIX/bin
+}
+
+# Lista las generaciones existentes, de menor a mayor.
+belka_dc_gen_list() {
+    [ -d "$BELKA_DC_GENS" ] || return 0
+    for _belka_dc_gl_dir in "$BELKA_DC_GENS"/*; do
+        [ -d "$_belka_dc_gl_dir" ] || continue
+        _belka_dc_gl_n=${_belka_dc_gl_dir##*/}
+        belka_dc_valid_uint "$_belka_dc_gl_n" || continue
+        printf '%s\n' "$_belka_dc_gl_n"
+    done | sort -n
+}
+
+# Lee la generacion activa. Imprime el numero o falla si no hay current valido.
+belka_dc_gen_current() {
+    [ -L "$BELKA_DC_CURRENT" ] || return 1
+    _belka_dc_gc_t=$(readlink "$BELKA_DC_CURRENT" 2>/dev/null) || return 1
+    case $_belka_dc_gc_t in
+        generations/*) _belka_dc_gc_n=${_belka_dc_gc_t#generations/} ;;
+        "$BELKA_DC_GENS"/*) _belka_dc_gc_n=${_belka_dc_gc_t#"$BELKA_DC_GENS"/} ;;
+        *) return 1 ;;
+    esac
+    belka_dc_valid_uint "$_belka_dc_gc_n" || return 1
+    printf '%s\n' "$_belka_dc_gc_n"
+}
+
+# Imprime la generacion anterior a la activa (la mas alta que sea menor).
+belka_dc_gen_previous() {
+    _belka_dc_gp_cur=$(belka_dc_gen_current) || return 1
+    _belka_dc_gp_prev=''
+    for _belka_dc_gp_n in $(belka_dc_gen_list); do
+        [ "$_belka_dc_gp_n" -lt "$_belka_dc_gp_cur" ] || continue
+        _belka_dc_gp_prev=$_belka_dc_gp_n
+    done
+    [ -n "$_belka_dc_gp_prev" ] || return 1
+    printf '%s\n' "$_belka_dc_gp_prev"
+}
+
+# Crea un directorio de generacion en staging (aun no numerado).
+# Deja la ruta en BELKA_DC_GEN_STAGE.
+belka_dc_gen_begin() {
+    belka_state_init || return 1
+    belka_dc_gen_paths
+    mkdir -p "$BELKA_DC_GENS" "$BELKA_DC_BIN_DIR" || return 1
+    _belka_dc_gb_stage=$(mktemp -d "$BELKA_DC_GENS/.stage.XXXXXX" 2>/dev/null) || return 1
+    if ! mkdir -p "$_belka_dc_gb_stage/bin" "$_belka_dc_gb_stage/applications" \
+        "$_belka_dc_gb_stage/meta"; then
+        rm -rf "$_belka_dc_gb_stage"
+        return 1
+    fi
+    : > "$_belka_dc_gb_stage/meta/packages.tsv"
+    BELKA_DC_GEN_STAGE=$_belka_dc_gb_stage
+    return 0
+}
+
+# Agrega un comando a una generacion en staging, apuntando al store.
+belka_dc_gen_add_link() {
+    _belka_dc_gal_stage=$1
+    _belka_dc_gal_name=$2
+    _belka_dc_gal_target=$3
+    belka_dc_valid_name "$_belka_dc_gal_name" || {
+        belka_log ERROR "nombre de comando invalido: $_belka_dc_gal_name"
+        return 1
+    }
+    case $_belka_dc_gal_target in
+        /*) ;;
+        *)
+            belka_log ERROR "el destino de $_belka_dc_gal_name debe ser una ruta absoluta"
+            return 1
+            ;;
+    esac
+    if [ ! -e "$_belka_dc_gal_target" ] && [ ! -L "$_belka_dc_gal_target" ]; then
+        belka_log ERROR "no existe el destino de $_belka_dc_gal_name: $_belka_dc_gal_target"
+        return 1
+    fi
+    case $_belka_dc_gal_target in
+        "$BELKA_PREFIX"/*)
+            _belka_dc_gal_rel=${_belka_dc_gal_target#"$BELKA_PREFIX"/}
+            _belka_dc_gal_link=../../../$_belka_dc_gal_rel
+            ;;
+        *)
+            _belka_dc_gal_link=$_belka_dc_gal_target
+            ;;
+    esac
+    ln -s "$_belka_dc_gal_link" "$_belka_dc_gal_stage/bin/$_belka_dc_gal_name"
+}
+
+# Agrega una entrada de paquete a los metadatos de la generacion.
+belka_dc_gen_add_meta() {
+    _belka_dc_gam_stage=$1
+    _belka_dc_gam_name=$2
+    _belka_dc_gam_ver=$3
+    _belka_dc_gam_sha=$4
+    _belka_dc_gam_url=$5
+    belka_dc_valid_name "$_belka_dc_gam_name" || {
+        belka_log ERROR "nombre de paquete invalido: $_belka_dc_gam_name"
+        return 1
+    }
+    [ -n "$_belka_dc_gam_ver" ] && [ -n "$_belka_dc_gam_sha" ] &&
+        [ -n "$_belka_dc_gam_url" ] || {
+        belka_log ERROR "metadatos incompletos para $_belka_dc_gam_name"
+        return 1
+    }
+    printf '%s\t%s\t%s\t%s\n' "$_belka_dc_gam_name" "$_belka_dc_gam_ver" \
+        "$_belka_dc_gam_sha" "$_belka_dc_gam_url" >> "$_belka_dc_gam_stage/meta/packages.tsv"
+}
+
+# Numera, completa y mueve una generacion de staging a su lugar definitivo.
+belka_dc_gen_commit() {
+    _belka_dc_gcm_stage=$1
+    case $_belka_dc_gcm_stage in
+        "$BELKA_DC_GENS"/.stage.*) ;;
+        *)
+            belka_log ERROR "generacion en staging invalida: $_belka_dc_gcm_stage"
+            return 1
+            ;;
+    esac
+    [ -d "$_belka_dc_gcm_stage/bin" ] || {
+        belka_log ERROR "la generacion no tiene bin/: $_belka_dc_gcm_stage"
+        return 1
+    }
+    _belka_dc_gcm_dup=$(cut -f1 "$_belka_dc_gcm_stage/meta/packages.tsv" 2>/dev/null |
+        LC_ALL=C sort | uniq -d)
+    if [ -n "$_belka_dc_gcm_dup" ]; then
+        belka_log ERROR "paquete duplicado en la generacion: $_belka_dc_gcm_dup"
+        return 1
+    fi
+    LC_ALL=C sort -t "$BELKA_TAB" -k1,1 "$_belka_dc_gcm_stage/meta/packages.tsv" \
+        > "$_belka_dc_gcm_stage/meta/packages.tsv.tmp" || return 1
+    mv -f "$_belka_dc_gcm_stage/meta/packages.tsv.tmp" \
+        "$_belka_dc_gcm_stage/meta/packages.tsv" || return 1
+
+    _belka_dc_gcm_next=1
+    for _belka_dc_gcm_n in $(belka_dc_gen_list); do
+        _belka_dc_gcm_next=$((_belka_dc_gcm_n + 1))
+    done
+    _belka_dc_gcm_dest=$BELKA_DC_GENS/$_belka_dc_gcm_next
+    [ ! -e "$_belka_dc_gcm_dest" ] || {
+        belka_log ERROR "ya existe la generacion $_belka_dc_gcm_next"
+        return 1
+    }
+    printf '%s\n' "$_belka_dc_gcm_next" > "$_belka_dc_gcm_stage/meta/generation" || return 1
+    date +%s > "$_belka_dc_gcm_stage/meta/created" 2>/dev/null || : > "$_belka_dc_gcm_stage/meta/created"
+    mv "$_belka_dc_gcm_stage" "$_belka_dc_gcm_dest" || return 1
+    printf '%s\n' "$_belka_dc_gcm_next"
+    return 0
+}
+
+# Determina si un enlace de bin/ es un wrapper creado por Belka.
+belka_dc_gen_is_wrapper() {
+    _belka_dc_giw_link=$1
+    [ -L "$_belka_dc_giw_link" ] || return 1
+    _belka_dc_giw_t=$(readlink "$_belka_dc_giw_link" 2>/dev/null) || return 1
+    case $_belka_dc_giw_t in
+        ../current/bin/*|"$BELKA_PREFIX"/current/bin/*) return 0 ;;
+    esac
+    return 1
+}
+
+# Activa una generacion: mueve current y crea/limpia los wrappers de bin/.
+# El segundo argumento es la politica para comandos ajenos: skip (defecto) o replace.
+belka_dc_gen_activate() {
+    _belka_dc_ga_n=$1
+    _belka_dc_ga_policy=${2:-skip}
+    belka_dc_valid_uint "$_belka_dc_ga_n" || {
+        belka_log ERROR "generacion invalida: $_belka_dc_ga_n"
+        return 1
+    }
+    if [ ! -d "$BELKA_DC_GENS/$_belka_dc_ga_n/bin" ]; then
+        belka_log ERROR "no existe la generacion $_belka_dc_ga_n"
+        return 1
+    fi
+
+    _belka_dc_ga_old=''
+    if [ -L "$BELKA_DC_CURRENT" ]; then
+        _belka_dc_ga_old=$(readlink "$BELKA_DC_CURRENT" 2>/dev/null) || _belka_dc_ga_old=''
+    fi
+
+    belka_dc_atomic_symlink "generations/$_belka_dc_ga_n" "$BELKA_DC_CURRENT" || {
+        belka_log ERROR "no se pudo activar la generacion $_belka_dc_ga_n"
+        return 1
+    }
+
+    _belka_dc_ga_created=''
+    _belka_dc_ga_backups=''
+    _belka_dc_ga_backup=''
+    if [ "$_belka_dc_ga_policy" = replace ]; then
+        _belka_dc_ga_backup=$(mktemp -d "$BELKA_TMPDIR/gen-activate.XXXXXX" 2>/dev/null) ||
+            _belka_dc_ga_backup=''
+    fi
+    _belka_dc_ga_fail=0
+    for _belka_dc_ga_name in $(find "$BELKA_DC_GENS/$_belka_dc_ga_n/bin" \
+        -mindepth 1 -maxdepth 1 -print | sed 's|.*/||' | LC_ALL=C sort); do
+        _belka_dc_ga_wrap=$BELKA_DC_BIN_DIR/$_belka_dc_ga_name
+        case $_belka_dc_ga_name in
+            .belka*|'') continue ;;
+        esac
+        if [ -e "$_belka_dc_ga_wrap" ] || [ -L "$_belka_dc_ga_wrap" ]; then
+            if belka_dc_gen_is_wrapper "$_belka_dc_ga_wrap"; then
+                continue
+            fi
+            case $_belka_dc_ga_policy in
+                replace)
+                    if [ -d "$_belka_dc_ga_wrap" ] && [ ! -L "$_belka_dc_ga_wrap" ]; then
+                        belka_log ERROR "no se puede reemplazar el directorio $_belka_dc_ga_wrap"
+                        _belka_dc_ga_fail=1
+                        break
+                    fi
+                    if [ -n "$_belka_dc_ga_backup" ]; then
+                        mv -f "$_belka_dc_ga_wrap" \
+                            "$_belka_dc_ga_backup/$_belka_dc_ga_name" ||
+                            { _belka_dc_ga_fail=1; break; }
+                        _belka_dc_ga_backups="$_belka_dc_ga_backups$_belka_dc_ga_name
+"
+                    else
+                        rm -f "$_belka_dc_ga_wrap" || { _belka_dc_ga_fail=1; break; }
+                    fi
+                    ;;
+                *)
+                    belka_log WARN "$_belka_dc_ga_wrap ya existe y no es de Belka; se conserva"
+                    continue
+                    ;;
+            esac
+        fi
+        if ! belka_dc_atomic_symlink "../current/bin/$_belka_dc_ga_name" "$_belka_dc_ga_wrap"; then
+            _belka_dc_ga_fail=1
+            break
+        fi
+        _belka_dc_ga_created="$_belka_dc_ga_created$_belka_dc_ga_name
+"
+    done
+
+    if [ "$_belka_dc_ga_fail" -eq 1 ]; then
+        while IFS= read -r _belka_dc_ga_name; do
+            [ -n "$_belka_dc_ga_name" ] || continue
+            rm -f "$BELKA_DC_BIN_DIR/$_belka_dc_ga_name"
+        done <<EOF
+$_belka_dc_ga_created
+EOF
+        if [ -n "$_belka_dc_ga_backup" ] && [ -n "$_belka_dc_ga_backups" ]; then
+            while IFS= read -r _belka_dc_ga_name; do
+                [ -n "$_belka_dc_ga_name" ] || continue
+                rm -f "$BELKA_DC_BIN_DIR/$_belka_dc_ga_name"
+                mv -f "$_belka_dc_ga_backup/$_belka_dc_ga_name" \
+                    "$BELKA_DC_BIN_DIR/$_belka_dc_ga_name" 2>/dev/null || :
+            done <<EOF
+$_belka_dc_ga_backups
+EOF
+        fi
+        [ -z "$_belka_dc_ga_backup" ] || rm -rf "$_belka_dc_ga_backup"
+        if [ -n "$_belka_dc_ga_old" ]; then
+            belka_dc_atomic_symlink "$_belka_dc_ga_old" "$BELKA_DC_CURRENT" || :
+        else
+            rm -f "$BELKA_DC_CURRENT"
+        fi
+        belka_log ERROR "no se pudo activar la generacion $_belka_dc_ga_n"
+        return 1
+    fi
+    [ -z "$_belka_dc_ga_backup" ] || rm -rf "$_belka_dc_ga_backup"
+
+    for _belka_dc_ga_wrap in "$BELKA_DC_BIN_DIR"/*; do
+        [ -e "$_belka_dc_ga_wrap" ] || [ -L "$_belka_dc_ga_wrap" ] || continue
+        _belka_dc_ga_name=${_belka_dc_ga_wrap##*/}
+        case $_belka_dc_ga_name in
+            .belka*) continue ;;
+        esac
+        [ -e "$BELKA_DC_GENS/$_belka_dc_ga_n/bin/$_belka_dc_ga_name" ] ||
+            [ -L "$BELKA_DC_GENS/$_belka_dc_ga_n/bin/$_belka_dc_ga_name" ] && continue
+        if belka_dc_gen_is_wrapper "$_belka_dc_ga_wrap"; then
+            rm -f "$_belka_dc_ga_wrap"
+        fi
+    done
+    return 0
+}
+
+# Borra generaciones viejas. Conserva las keep mas nuevas y siempre la activa.
+belka_dc_gen_prune() {
+    _belka_dc_gp_keep=$1
+    belka_dc_valid_uint "$_belka_dc_gp_keep" || {
+        belka_log ERROR "keep_generations debe ser un entero positivo"
+        return 1
+    }
+    _belka_dc_gp_cur=$(belka_dc_gen_current 2>/dev/null) || _belka_dc_gp_cur=''
+    _belka_dc_gp_seen=0
+    for _belka_dc_gp_n in $(belka_dc_gen_list | sort -rn); do
+        if [ "$_belka_dc_gp_n" = "$_belka_dc_gp_cur" ]; then
+            _belka_dc_gp_seen=$((_belka_dc_gp_seen + 1))
+            continue
+        fi
+        if [ "$_belka_dc_gp_seen" -lt "$_belka_dc_gp_keep" ]; then
+            _belka_dc_gp_seen=$((_belka_dc_gp_seen + 1))
+        else
+            rm -rf "${BELKA_DC_GENS:?}/$_belka_dc_gp_n" || return 1
+        fi
+    done
+    return 0
+}
+
+# Escribe el origen de un paquete junto a su estado (no dentro del store).
+belka_dc_origin_write() {
+    _belka_dc_ow_name=$1
+    _belka_dc_ow_kind=$2
+    _belka_dc_ow_source=$3
+    _belka_dc_ow_ver=$4
+    _belka_dc_ow_sha=$5
+    _belka_dc_ow_url=$6
+    belka_dc_valid_name "$_belka_dc_ow_name" || {
+        belka_log ERROR "nombre de paquete invalido: $_belka_dc_ow_name"
+        return 1
+    }
+    [ -n "$_belka_dc_ow_kind" ] || _belka_dc_ow_kind=-
+    [ -n "$_belka_dc_ow_source" ] || _belka_dc_ow_source=-
+    [ -n "$_belka_dc_ow_ver" ] || _belka_dc_ow_ver=-
+    [ -n "$_belka_dc_ow_sha" ] || _belka_dc_ow_sha=-
+    [ -n "$_belka_dc_ow_url" ] || _belka_dc_ow_url=-
+    {
+        printf 'kind\t%s\n' "$_belka_dc_ow_kind"
+        printf 'source\t%s\n' "$_belka_dc_ow_source"
+        printf 'version\t%s\n' "$_belka_dc_ow_ver"
+        printf 'sha256\t%s\n' "$_belka_dc_ow_sha"
+        printf 'url\t%s\n' "$_belka_dc_ow_url"
+    } | belka_dc_atomic_write "$BELKA_STATE_DIR/$_belka_dc_ow_name/.origin"
+}
+
+# Lee el origen de un paquete y lo imprime como clave<TAB>valor.
+belka_dc_origin_read() {
+    _belka_dc_or_file=$BELKA_STATE_DIR/$1/.origin
+    [ -f "$_belka_dc_or_file" ] || {
+        belka_log ERROR "no hay origen guardado para $1"
+        return 1
+    }
+    cat "$_belka_dc_or_file"
+}
+
+# Comando interno: operaciones de generaciones para pruebas y para el rebuild.
+belka_dc_cmd_gen() {
+    _belka_dc_cg_action=${1:-}
+    [ -n "$_belka_dc_cg_action" ] || belka_die "$BELKA_EX_USAGE" "uso: belka __dc-gen <accion>"
+    shift
+    belka_state_init || return 1
+    belka_dc_gen_paths
+
+    case $_belka_dc_cg_action in
+        begin)
+            [ $# -eq 0 ] || belka_die "$BELKA_EX_USAGE" "uso: belka __dc-gen begin"
+            belka_dc_gen_begin || return 1
+            printf '%s\n' "$BELKA_DC_GEN_STAGE"
+            ;;
+        add-link)
+            [ $# -eq 3 ] || belka_die "$BELKA_EX_USAGE" "uso: belka __dc-gen add-link <stage> <nombre> <destino>"
+            belka_dc_gen_add_link "$1" "$2" "$3"
+            ;;
+        add-meta)
+            [ $# -eq 5 ] || belka_die "$BELKA_EX_USAGE" "uso: belka __dc-gen add-meta <stage> <nombre> <version> <sha> <url>"
+            belka_dc_gen_add_meta "$1" "$2" "$3" "$4" "$5"
+            ;;
+        commit)
+            [ $# -eq 1 ] || belka_die "$BELKA_EX_USAGE" "uso: belka __dc-gen commit <stage>"
+            belka_dc_gen_commit "$1"
+            ;;
+        activate)
+            [ $# -ge 1 ] && [ $# -le 2 ] ||
+                belka_die "$BELKA_EX_USAGE" "uso: belka __dc-gen activate <N> [skip|replace]"
+            belka_dc_gen_activate "$1" "${2:-skip}"
+            ;;
+        prune)
+            [ $# -eq 1 ] || belka_die "$BELKA_EX_USAGE" "uso: belka __dc-gen prune <keep>"
+            belka_dc_gen_prune "$1"
+            ;;
+        list)
+            [ $# -eq 0 ] || belka_die "$BELKA_EX_USAGE" "uso: belka __dc-gen list"
+            belka_dc_gen_list
+            ;;
+        current)
+            [ $# -eq 0 ] || belka_die "$BELKA_EX_USAGE" "uso: belka __dc-gen current"
+            belka_dc_gen_current
+            ;;
+        previous)
+            [ $# -eq 0 ] || belka_die "$BELKA_EX_USAGE" "uso: belka __dc-gen previous"
+            belka_dc_gen_previous
+            ;;
+        meta)
+            [ $# -eq 1 ] || belka_die "$BELKA_EX_USAGE" "uso: belka __dc-gen meta <N>"
+            _belka_dc_cg_file=$BELKA_DC_GENS/$1/meta/packages.tsv
+            [ -f "$_belka_dc_cg_file" ] || {
+                belka_log ERROR "no existe la generacion $1"
+                return 1
+            }
+            cat "$_belka_dc_cg_file"
+            ;;
+        origin-write)
+            [ $# -eq 6 ] ||
+                belka_die "$BELKA_EX_USAGE" "uso: belka __dc-gen origin-write <nombre> <kind> <source> <version> <sha> <url>"
+            belka_dc_origin_write "$@"
+            ;;
+        origin-read)
+            [ $# -eq 1 ] || belka_die "$BELKA_EX_USAGE" "uso: belka __dc-gen origin-read <nombre>"
+            belka_dc_origin_read "$1"
+            ;;
+        *)
+            belka_die "$BELKA_EX_USAGE" "accion desconocida: $_belka_dc_cg_action"
+            ;;
+    esac
+}
+
 # Comando interno: imprime la configuracion normalizada (para tests y debug).
 belka_dc_cmd_dump() {
     belka_dc_parse_flags "$@"
@@ -3860,6 +4283,7 @@ belka_main() {
         __dc-dump)           belka_dc_cmd_dump "$@" ;;
         __dc-lock-dump)      belka_dc_cmd_lock_dump "$@" ;;
         __dc-lock-reconcile) belka_dc_cmd_lock_reconcile "$@" ;;
+        __dc-gen)            belka_dc_cmd_gen "$@" ;;
         __dc-parser)
             belka_dc_ensure_parser || exit $BELKA_EX_DEP
             cat "$BELKA_DC_PARSER"
