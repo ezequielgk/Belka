@@ -1592,6 +1592,58 @@ test_add_without_toml_is_imperative() {
     return 0
 }
 
+test_update_declarative() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    t_tar_pkg "$T/build" foo-1.0 foo "$T/dist/foo1.tar.gz" || return 1
+    t_tar_pkg "$T/build" foo-2.0 foo "$T/dist/foo2.tar.gz" || return 1
+    t_tar_pkg "$T/build" bar-1.0 bar "$T/dist/bar1.tar.gz" || return 1
+    t_tar_pkg "$T/build" bar-2.0 bar "$T/dist/bar2.tar.gz" || return 1
+    _f1=$(t_sha "$T/dist/foo1.tar.gz")
+    _f2=$(t_sha "$T/dist/foo2.tar.gz")
+    _b1=$(t_sha "$T/dist/bar1.tar.gz")
+    _b2=$(t_sha "$T/dist/bar2.tar.gz")
+    t_url 'https://dl.test/foo1.tar.gz' "$T/dist/foo1.tar.gz"
+    t_url 'https://dl.test/foo2.tar.gz' "$T/dist/foo2.tar.gz"
+    t_url 'https://dl.test/bar1.tar.gz' "$T/dist/bar1.tar.gz"
+    t_url 'https://dl.test/bar2.tar.gz' "$T/dist/bar2.tar.gz"
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo1.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_f1")" \
+        "$(printf 'bar\t1.0\thttps://dl.test/bar1.tar.gz\t%s\tBar\tbar\tUtility\tN\ttar' "$_b1")"
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n\n' "$T"
+        printf 'packages = [\n  "foo",\n  "bar",\n]\n'
+    } | t_toml || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+    _cur=$(readlink "$T/prefix/current") || return 1
+
+    # Aparecen versiones nuevas.
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo1.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_f1")" \
+        "$(printf 'foo\t2.0\thttps://dl.test/foo2.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_f2")" \
+        "$(printf 'bar\t1.0\thttps://dl.test/bar1.tar.gz\t%s\tBar\tbar\tUtility\tN\ttar' "$_b1")" \
+        "$(printf 'bar\t2.0\thttps://dl.test/bar2.tar.gz\t%s\tBar\tbar\tUtility\tN\ttar' "$_b2")"
+
+    t_belka update foo > /dev/null 2>&1 || return 1
+    grep -q "^foo$(printf '\t')2.0" "$T/xdg/belka/belka.lock" || return 1
+    grep -q "^bar$(printf '\t')1.0" "$T/xdg/belka/belka.lock" || return 1
+    [ "$(readlink "$T/prefix/current")" = "$_cur" ] || return 1
+
+    t_belka update > /dev/null 2>&1 || return 1
+    grep -q "^foo$(printf '\t')2.0" "$T/xdg/belka/belka.lock" || return 1
+    grep -q "^bar$(printf '\t')2.0" "$T/xdg/belka/belka.lock" || return 1
+    [ "$(readlink "$T/prefix/current")" = "$_cur" ] || return 1
+
+    if t_belka update nope > /dev/null 2>&1; then
+        printf 'update de un paquete no declarado deberia fallar\n' >&2
+        return 1
+    fi
+
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -x "$T/prefix/current/bin/foo" ] || return 1
+    [ -x "$T/prefix/current/bin/bar" ]
+}
+
 test_import_generation() {
     T=$(t_sandbox)
     mkdir -p "$T/repo" "$T/state/foo" "$T/state/hello" "$T/state/localx" \
@@ -1696,6 +1748,7 @@ t_run test_add_declarative
 t_run test_rm_external_local
 t_run test_add_then_switch
 t_run test_add_without_toml_is_imperative
+t_run test_update_declarative
 t_run test_import_generation
 
 printf '\n%d tests, %d fallidos (%s)\n' "$TESTS_RUN" "$TESTS_FAIL" "$BELKA_SH"
