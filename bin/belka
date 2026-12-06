@@ -2393,6 +2393,34 @@ belka_dc_gen_is_wrapper() {
     return 1
 }
 
+# Detecta enlaces creados por el modo imperativo anterior (pkg/ o store/).
+# El primer switch tras una migracion los reemplaza sin preguntar.
+belka_dc_gen_is_old_belka() {
+    _belka_dc_giob_link=$1
+    [ -L "$_belka_dc_giob_link" ] || return 1
+    _belka_dc_giob_t=$(readlink "$_belka_dc_giob_link" 2>/dev/null) || return 1
+    case $_belka_dc_giob_t in
+        ../pkg/*|pkg/*|../store/*|"$BELKA_PREFIX"/pkg/*|"$BELKA_PREFIX"/store/*)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# Pregunta si reemplazar un comando ajeno. Sin terminal, conserva (skip).
+# Retorna 0 si hay que reemplazar, 1 si se conserva.
+belka_dc_gen_conflict_ask() {
+    _belka_dc_gca_link=$1
+    [ -t 0 ] || return 1
+    printf 'belka: %s ya existe y no es de Belka. ¿Reemplazarlo? [s/N] ' \
+        "$_belka_dc_gca_link" >&2
+    IFS= read -r _belka_dc_gca_ans || _belka_dc_gca_ans=''
+    case $_belka_dc_gca_ans in
+        s|S|y|Y) return 0 ;;
+    esac
+    return 1
+}
+
 # Activa una generacion: mueve current y crea/limpia los wrappers de bin/.
 # El segundo argumento es la politica para comandos ajenos: skip (defecto) o replace.
 belka_dc_gen_activate() {
@@ -2435,28 +2463,38 @@ belka_dc_gen_activate() {
             if belka_dc_gen_is_wrapper "$_belka_dc_ga_wrap"; then
                 continue
             fi
-            case $_belka_dc_ga_policy in
-                replace)
-                    if [ -d "$_belka_dc_ga_wrap" ] && [ ! -L "$_belka_dc_ga_wrap" ]; then
-                        belka_log ERROR "no se puede reemplazar el directorio $_belka_dc_ga_wrap"
-                        _belka_dc_ga_fail=1
-                        break
-                    fi
-                    if [ -n "$_belka_dc_ga_backup" ]; then
-                        mv -f "$_belka_dc_ga_wrap" \
-                            "$_belka_dc_ga_backup/$_belka_dc_ga_name" ||
-                            { _belka_dc_ga_fail=1; break; }
-                        _belka_dc_ga_backups="$_belka_dc_ga_backups$_belka_dc_ga_name
-"
-                    else
-                        rm -f "$_belka_dc_ga_wrap" || { _belka_dc_ga_fail=1; break; }
-                    fi
-                    ;;
-                *)
+            _belka_dc_ga_do_replace=0
+            if belka_dc_gen_is_old_belka "$_belka_dc_ga_wrap"; then
+                # Migracion: los enlaces del Belka imperativo son nuestros.
+                _belka_dc_ga_do_replace=1
+            else
+                case $_belka_dc_ga_policy in
+                    replace) _belka_dc_ga_do_replace=1 ;;
+                    ask)
+                        if belka_dc_gen_conflict_ask "$_belka_dc_ga_wrap"; then
+                            _belka_dc_ga_do_replace=1
+                        fi
+                        ;;
+                esac
+                if [ "$_belka_dc_ga_do_replace" -eq 0 ]; then
                     belka_log WARN "$_belka_dc_ga_wrap ya existe y no es de Belka; se conserva"
                     continue
-                    ;;
-            esac
+                fi
+            fi
+            if [ -d "$_belka_dc_ga_wrap" ] && [ ! -L "$_belka_dc_ga_wrap" ]; then
+                belka_log ERROR "no se puede reemplazar el directorio $_belka_dc_ga_wrap"
+                _belka_dc_ga_fail=1
+                break
+            fi
+            if [ -n "$_belka_dc_ga_backup" ]; then
+                mv -f "$_belka_dc_ga_wrap" \
+                    "$_belka_dc_ga_backup/$_belka_dc_ga_name" ||
+                    { _belka_dc_ga_fail=1; break; }
+                _belka_dc_ga_backups="$_belka_dc_ga_backups$_belka_dc_ga_name
+"
+            else
+                rm -f "$_belka_dc_ga_wrap" || { _belka_dc_ga_fail=1; break; }
+            fi
         fi
         if ! belka_dc_atomic_symlink "../current/bin/$_belka_dc_ga_name" "$_belka_dc_ga_wrap"; then
             _belka_dc_ga_fail=1
@@ -2504,6 +2542,170 @@ EOF
             [ -L "$BELKA_DC_GENS/$_belka_dc_ga_n/bin/$_belka_dc_ga_name" ] && continue
         if belka_dc_gen_is_wrapper "$_belka_dc_ga_wrap"; then
             rm -f "$_belka_dc_ga_wrap"
+        fi
+    done
+    return 0
+}
+
+# Copia un icono al staging de la generacion y devuelve su extension.
+belka_dc_gen_icon_copy() {
+    _belka_dc_gic_stage=$1
+    _belka_dc_gic_name=$2
+    _belka_dc_gic_src=$3
+    [ -f "$_belka_dc_gic_src" ] || return 1
+    _belka_dc_gic_base=${_belka_dc_gic_src##*/}
+    case $_belka_dc_gic_base in
+        *.*) _belka_dc_gic_ext=${_belka_dc_gic_base##*.} ;;
+        *) _belka_dc_gic_ext=png ;;
+    esac
+    case $_belka_dc_gic_ext in
+        png|svg|xpm) ;;
+        *) _belka_dc_gic_ext=png ;;
+    esac
+    mkdir -p "$_belka_dc_gic_stage/applications/icons" || return 1
+    cp -f "$_belka_dc_gic_src" \
+        "$_belka_dc_gic_stage/applications/icons/$_belka_dc_gic_name.$_belka_dc_gic_ext" ||
+        return 1
+    printf '%s\n' "$_belka_dc_gic_ext"
+}
+
+# Agrega el .desktop de un paquete a la generacion en staging.
+# Exec apunta al enlace estable de bin/ y el icono a current/applications.
+# Argumentos: stage nombre tree tipo comando categoria terminal
+belka_dc_gen_add_desktop() {
+    _belka_dc_gad_stage=$1
+    _belka_dc_gad_name=$2
+    _belka_dc_gad_tree=$3
+    _belka_dc_gad_type=$4
+    _belka_dc_gad_bin=$5
+    _belka_dc_gad_cat=$6
+    _belka_dc_gad_term=$7
+    [ "$_belka_dc_gad_term" = Y ] && return 0
+
+    _belka_dc_gad_desk=''
+    _belka_dc_gad_icon=''
+    if [ "$_belka_dc_gad_type" = appimage ]; then
+        _belka_dc_gad_src=''
+        for _belka_dc_gad_f in "$_belka_dc_gad_tree"/*.AppImage; do
+            [ -f "$_belka_dc_gad_f" ] || continue
+            _belka_dc_gad_src=$_belka_dc_gad_f
+            break
+        done
+        [ -n "$_belka_dc_gad_src" ] || return 0
+        BELKA_MD_DESKTOP=''
+        BELKA_MD_ICON=''
+        belka_extract_metadata appimage "$_belka_dc_gad_name" \
+            "$_belka_dc_gad_src" "$_belka_dc_gad_tree" 1 >/dev/null 2>&1 || :
+        _belka_dc_gad_desk=$BELKA_MD_DESKTOP
+        _belka_dc_gad_icon=$BELKA_MD_ICON
+    else
+        _belka_dc_gad_desk=$(find "$_belka_dc_gad_tree" -name '*.desktop' \
+            -type f 2>/dev/null | awk '{ print length($0), $0 }' |
+            sort -n | cut -d' ' -f2- | head -n 1)
+        _belka_dc_gad_icon=$(belka_pick_icon "$_belka_dc_gad_tree" \
+            "$_belka_dc_gad_name")
+    fi
+    [ -n "$_belka_dc_gad_desk" ] || [ -n "$_belka_dc_gad_icon" ] || return 0
+
+    _belka_dc_gad_cat=$(belka_desktop_sanitize "${_belka_dc_gad_cat:-Utility}")
+    [ -n "$_belka_dc_gad_cat" ] || _belka_dc_gad_cat=Utility
+    _belka_dc_gad_dname=$(belka_desktop_sanitize "$_belka_dc_gad_name")
+    _belka_dc_gad_iconval=''
+    if [ -n "$_belka_dc_gad_icon" ]; then
+        _belka_dc_gad_ext=$(belka_dc_gen_icon_copy "$_belka_dc_gad_stage" \
+            "$_belka_dc_gad_name" "$_belka_dc_gad_icon" 2>/dev/null) || \
+            _belka_dc_gad_ext=''
+        [ -n "$_belka_dc_gad_ext" ] &&
+            _belka_dc_gad_iconval=$BELKA_PREFIX/current/applications/icons/$_belka_dc_gad_name.$_belka_dc_gad_ext
+    fi
+
+    _belka_dc_gad_file=$_belka_dc_gad_stage/applications/belka-$_belka_dc_gad_name.desktop
+    if [ -n "$_belka_dc_gad_desk" ]; then
+        _belka_dc_gad_orig=$(sed -n 's/^Name=//p' "$_belka_dc_gad_desk" |
+            head -n 1)
+        [ -n "$_belka_dc_gad_orig" ] &&
+            _belka_dc_gad_dname=$(belka_desktop_sanitize "$_belka_dc_gad_orig")
+        awk -v exec="$BELKA_PREFIX/bin/$_belka_dc_gad_bin" \
+            -v term=false -v name="$_belka_dc_gad_dname" \
+            -v icon="$_belka_dc_gad_iconval" '
+            BEGIN { exec_done=0; term_done=0; name_done=0; icon_done=0 }
+            /^Exec=/     { print "Exec=" exec; exec_done=1; next }
+            /^Terminal=/ { print "Terminal=" term; term_done=1; next }
+            /^Name=/     { print "Name=" name; name_done=1; next }
+            /^Icon=/     {
+                if (icon != "") print "Icon=" icon
+                else print
+                icon_done=1
+                next
+            }
+            { print }
+            END {
+                if (!exec_done) print "Exec=" exec
+                if (!term_done) print "Terminal=" term
+                if (!name_done) print "Name=" name
+                if (!icon_done && icon != "") print "Icon=" icon
+            }
+        ' "$_belka_dc_gad_desk" > "$_belka_dc_gad_file" || return 1
+    else
+        {
+            printf '[Desktop Entry]\n'
+            printf 'Type=Application\n'
+            printf 'Name=%s\n' "$_belka_dc_gad_dname"
+            printf 'Exec=%s\n' "$BELKA_PREFIX/bin/$_belka_dc_gad_bin"
+            printf 'Terminal=false\n'
+            printf 'Categories=%s;\n' "$_belka_dc_gad_cat"
+            [ -n "$_belka_dc_gad_iconval" ] &&
+                printf 'Icon=%s\n' "$_belka_dc_gad_iconval"
+        } > "$_belka_dc_gad_file" || return 1
+    fi
+    return 0
+}
+
+# Activa los .desktop de una generacion en el directorio de aplicaciones.
+belka_dc_gen_activate_desktops() {
+    _belka_dc_gadn_gen=$1
+    _belka_dc_gadn_dir=${XDG_DATA_HOME:-$HOME/.local/share}/applications
+    [ "${BELKA_SYSTEM:-0}" -eq 1 ] && _belka_dc_gadn_dir=/usr/share/applications
+    if ! mkdir -p "$_belka_dc_gadn_dir" 2>/dev/null; then
+        belka_log WARN "no se pudo crear $_belka_dc_gadn_dir; se omiten los accesos directos"
+        return 0
+    fi
+
+    for _belka_dc_gadn_f in "$_belka_dc_gadn_dir"/belka-*.desktop; do
+        [ -L "$_belka_dc_gadn_f" ] || continue
+        _belka_dc_gadn_t=$(readlink "$_belka_dc_gadn_f" 2>/dev/null) || continue
+        case $_belka_dc_gadn_t in
+            "$BELKA_PREFIX"/generations/*) rm -f "$_belka_dc_gadn_f" ;;
+        esac
+    done
+
+    _belka_dc_gadn_apps=$BELKA_DC_GENS/$_belka_dc_gadn_gen/applications
+    [ -d "$_belka_dc_gadn_apps" ] || return 0
+    for _belka_dc_gadn_f in "$_belka_dc_gadn_apps"/*.desktop; do
+        [ -f "$_belka_dc_gadn_f" ] || continue
+        belka_dc_atomic_symlink "$_belka_dc_gadn_f" \
+            "$_belka_dc_gadn_dir/${_belka_dc_gadn_f##*/}" ||
+            belka_log WARN "no se pudo activar el acceso directo ${_belka_dc_gadn_f##*/}"
+    done
+    return 0
+}
+
+# Con prune activo, quita enlaces viejos de Belka que ya no estan declarados.
+belka_dc_gen_prune_links() {
+    _belka_dc_gpl_gen=$1
+    for _belka_dc_gpl_f in "$BELKA_DC_BIN_DIR"/*; do
+        [ -e "$_belka_dc_gpl_f" ] || [ -L "$_belka_dc_gpl_f" ] || continue
+        _belka_dc_gpl_name=${_belka_dc_gpl_f##*/}
+        case $_belka_dc_gpl_name in
+            .belka*|'') continue ;;
+        esac
+        if [ -e "$BELKA_DC_GENS/$_belka_dc_gpl_gen/bin/$_belka_dc_gpl_name" ] ||
+           [ -L "$BELKA_DC_GENS/$_belka_dc_gpl_gen/bin/$_belka_dc_gpl_name" ]; then
+            continue
+        fi
+        if belka_dc_gen_is_wrapper "$_belka_dc_gpl_f" ||
+           belka_dc_gen_is_old_belka "$_belka_dc_gpl_f"; then
+            rm -f "$_belka_dc_gpl_f"
         fi
     done
     return 0
@@ -2683,10 +2885,12 @@ belka_dc_gen_build_from_resolved() {
         _belka_dc_gbr_bins=$_belka_dc_gbr_exec
         { [ -n "$_belka_dc_gbr_bins" ] && [ "$_belka_dc_gbr_bins" != - ]; } ||
             _belka_dc_gbr_bins=$_belka_dc_gbr_name
+        _belka_dc_gbr_first=''
         _belka_dc_gbr_oldifs=$IFS
         IFS=,
         for _belka_dc_gbr_bin in $_belka_dc_gbr_bins; do
             [ -n "$_belka_dc_gbr_bin" ] || continue
+            [ -n "$_belka_dc_gbr_first" ] || _belka_dc_gbr_first=$_belka_dc_gbr_bin
             if [ "$_belka_dc_gbr_type" = appimage ]; then
                 _belka_dc_gbr_target=$_belka_dc_gbr_tree/$_belka_dc_gbr_name.AppImage
                 if [ ! -f "$_belka_dc_gbr_target" ]; then
@@ -2719,6 +2923,15 @@ belka_dc_gen_build_from_resolved() {
         done
         IFS=$_belka_dc_gbr_oldifs
         [ "$_belka_dc_gbr_fail" -eq 0 ] || break
+        if [ -n "$_belka_dc_gbr_first" ]; then
+            belka_dc_gen_add_desktop "$_belka_dc_gbr_stage" \
+                "$_belka_dc_gbr_name" "$_belka_dc_gbr_tree" \
+                "$_belka_dc_gbr_type" "$_belka_dc_gbr_first" \
+                "$_belka_dc_gbr_cat" "$_belka_dc_gbr_term" || {
+                _belka_dc_gbr_fail=1
+                break
+            }
+        fi
     done < "$BELKA_DC_DIR/resolved.tsv"
 
     if [ "$_belka_dc_gbr_fail" -eq 1 ]; then
@@ -2761,7 +2974,9 @@ belka_dc_rebuild() {
 
     # El lock solo se fija cuando todas las descargas verificaron bien.
     belka_dc_lock_commit || return 1
-    belka_dc_gen_build_from_resolved || return $?
+    _belka_dc_rb_gen=$(belka_dc_gen_build_from_resolved) || return $?
+    BELKA_DC_REBUILD_GEN=$_belka_dc_rb_gen
+    printf '%s\n' "$_belka_dc_rb_gen"
 }
 
 # Comando interno: rebuild sin activar (para pruebas y para switch).
@@ -2784,6 +2999,185 @@ belka_cmd_rebuild() {
     if [ -n "$_belka_cr_out" ]; then
         belka_log SUCCESS "generación $_belka_cr_out preparada (sin activar)"
     fi
+    return 0
+}
+
+# Muestra que cambiaria un switch, sin tocar lock, store ni generaciones.
+belka_dc_diff() {
+    belka_dc_resolve || return $?
+    belka_dc_lock_check "$BELKA_DC_DIR/lock.tsv" || return $?
+    belka_dc_gen_paths
+
+    _belka_dc_df_cur=$(belka_dc_gen_current 2>/dev/null) || _belka_dc_df_cur=''
+    _belka_dc_df_base=$BELKA_DC_DIR/diff.base
+    : > "$_belka_dc_df_base"
+    if [ -n "$_belka_dc_df_cur" ] &&
+       [ -f "$BELKA_DC_GENS/$_belka_dc_df_cur/meta/packages.tsv" ]; then
+        cp "$BELKA_DC_GENS/$_belka_dc_df_cur/meta/packages.tsv" \
+            "$_belka_dc_df_base" || return 1
+    fi
+
+    _belka_dc_df_changes=0
+    while IFS=$BELKA_TAB read -r _belka_dc_df_name _belka_dc_df_ver \
+        _belka_dc_df_sha _belka_dc_df_url _belka_dc_df_kind \
+        _belka_dc_df_source _belka_dc_df_exec _belka_dc_df_cat \
+        _belka_dc_df_term _belka_dc_df_type _belka_dc_df_asset \
+        _belka_dc_df_local; do
+        [ -n "$_belka_dc_df_name" ] || continue
+        _belka_dc_df_old=$(awk -F'\t' -v n="$_belka_dc_df_name" \
+            '$1 == n { print; exit }' "$_belka_dc_df_base")
+        if [ -z "$_belka_dc_df_old" ]; then
+            printf 'nuevo %s %s\n' "$_belka_dc_df_name" "$_belka_dc_df_ver"
+            _belka_dc_df_changes=1
+            continue
+        fi
+        IFS=$BELKA_TAB read -r _belka_dc_df_on _belka_dc_df_ov \
+            _belka_dc_df_os _belka_dc_df_ou <<EOF
+$_belka_dc_df_old
+EOF
+        if ! belka_dc_version_eq "$_belka_dc_df_ov" "$_belka_dc_df_ver" ||
+           [ "$_belka_dc_df_os" != "$_belka_dc_df_sha" ]; then
+            printf 'actualiza %s %s -> %s\n' "$_belka_dc_df_name" \
+                "$_belka_dc_df_ov" "$_belka_dc_df_ver"
+            _belka_dc_df_changes=1
+        fi
+    done < "$BELKA_DC_DIR/resolved.tsv"
+
+    while IFS=$BELKA_TAB read -r _belka_dc_df_name _belka_dc_df_ver \
+        _belka_dc_df_sha _belka_dc_df_url; do
+        [ -n "$_belka_dc_df_name" ] || continue
+        grep -qxF -- "$_belka_dc_df_name" "$BELKA_DC_DIR/resolved.names" &&
+            continue
+        if [ "${BELKA_DC_PRUNE:-0}" -eq 1 ]; then
+            printf 'elimina %s %s\n' "$_belka_dc_df_name" "$_belka_dc_df_ver"
+        else
+            printf 'no declarado, se conserva: %s %s\n' \
+                "$_belka_dc_df_name" "$_belka_dc_df_ver"
+        fi
+        _belka_dc_df_changes=1
+    done < "$_belka_dc_df_base"
+
+    while IFS=$BELKA_TAB read -r _belka_dc_df_name _belka_dc_df_ver \
+        _belka_dc_df_sha _belka_dc_df_url; do
+        [ -n "$_belka_dc_df_name" ] || continue
+        grep -qxF -- "$_belka_dc_df_name" "$BELKA_DC_DIR/resolved.names" &&
+            continue
+        printf 'lock: quita %s\n' "$_belka_dc_df_name"
+        _belka_dc_df_changes=1
+    done < "$BELKA_DC_LOCK_DIR/table"
+
+    [ "$_belka_dc_df_changes" -eq 1 ] || printf 'sin cambios\n'
+    return 0
+}
+
+# Activa una generacion recien construida: wrappers, desktops y poda.
+belka_dc_switch() {
+    BELKA_DC_REBUILD_GEN=''
+    belka_dc_rebuild >/dev/null || return $?
+    _belka_dc_sw_gen=$BELKA_DC_REBUILD_GEN
+    [ -n "$_belka_dc_sw_gen" ] || {
+        belka_log ERROR "no se pudo preparar la generación"
+        return 1
+    }
+    belka_dc_gen_paths
+    _belka_dc_sw_policy=$BELKA_DC_ON_CONFLICT
+    case $_belka_dc_sw_policy in
+        ask|skip|replace) ;;
+        *) _belka_dc_sw_policy=skip ;;
+    esac
+    belka_dc_gen_activate "$_belka_dc_sw_gen" "$_belka_dc_sw_policy" ||
+        return $?
+    belka_dc_gen_activate_desktops "$_belka_dc_sw_gen" || :
+    if [ "${BELKA_DC_PRUNE:-0}" -eq 1 ]; then
+        belka_dc_gen_prune_links "$_belka_dc_sw_gen" || :
+    fi
+    belka_dc_gen_prune "$BELKA_DC_KEEP" || :
+    printf '%s\n' "$_belka_dc_sw_gen"
+    return 0
+}
+
+# Vuelve a la generacion anterior (solo contenido declarativo).
+belka_dc_rollback() {
+    belka_state_init || return $BELKA_EX_DEP
+    belka_dc_gen_paths
+    _belka_dc_rbk_prev=$(belka_dc_gen_previous) || {
+        belka_log ERROR "no hay una generación anterior para revertir"
+        return $BELKA_EX_USAGE
+    }
+    if [ "${BELKA_DRY_RUN:-0}" -eq 1 ]; then
+        belka_log INFO "[dry-run] se activaría la generación $_belka_dc_rbk_prev"
+        return 0
+    fi
+    belka_dc_gen_activate "$_belka_dc_rbk_prev" skip || return $?
+    belka_dc_gen_activate_desktops "$_belka_dc_rbk_prev" || :
+    belka_log SUCCESS "generación $_belka_dc_rbk_prev activada (rollback)"
+    belka_log WARN "belka.toml no cambió: el próximo 'belka switch' volverá a aplicar la configuración declarada"
+    return 0
+}
+
+# Comando diff: compara la configuracion con la generacion activa.
+belka_dc_cmd_diff() {
+    belka_dc_parse_flags "$@"
+    if [ -n "${BELKA_DC_REST:-}" ]; then
+        belka_die "$BELKA_EX_USAGE" "argumento inesperado: $(printf '%s' "$BELKA_DC_REST" | head -n 1)"
+    fi
+    belka_dc_diff || return $?
+}
+
+# Comando switch: rebuild, activacion y poda de generaciones.
+belka_dc_cmd_switch() {
+    belka_dc_parse_flags "$@"
+    if [ -n "${BELKA_DC_REST:-}" ]; then
+        belka_die "$BELKA_EX_USAGE" "argumento inesperado: $(printf '%s' "$BELKA_DC_REST" | head -n 1)"
+    fi
+    if [ "${BELKA_DC_FLAG_DRY_RUN:-0}" -eq 1 ] ||
+       [ "${BELKA_DRY_RUN:-0}" -eq 1 ]; then
+        belka_dc_diff || return $?
+        return 0
+    fi
+    belka_dc_switch || return $?
+}
+
+# Comando interno: rollback de generaciones (para pruebas y para el CLI).
+belka_dc_cmd_rollback() {
+    belka_dc_parse_flags "$@"
+    if [ -n "${BELKA_DC_REST:-}" ]; then
+        belka_die "$BELKA_EX_USAGE" "argumento inesperado: $(printf '%s' "$BELKA_DC_REST" | head -n 1)"
+    fi
+    if [ "${BELKA_DC_FLAG_DRY_RUN:-0}" -eq 1 ]; then
+        BELKA_DRY_RUN=1
+    fi
+    belka_dc_rollback
+}
+
+# Comando 'diff': muestra que cambiaria, sin escribir nada.
+belka_cmd_diff() {
+    if [ ! -f "$(belka_dc_toml_path)" ]; then
+        belka_log ERROR "no existe belka.toml: $(belka_dc_toml_path)"
+        belka_log ERROR "creá uno con 'belka import' o copiá la plantilla"
+        return $BELKA_EX_USAGE
+    fi
+    belka_dc_cmd_diff "$@"
+}
+
+# Comando 'switch': aplica y activa la configuracion declarativa.
+belka_cmd_switch() {
+    if [ ! -f "$(belka_dc_toml_path)" ]; then
+        belka_log ERROR "no existe belka.toml: $(belka_dc_toml_path)"
+        belka_log ERROR "creá uno con 'belka import' o copiá la plantilla"
+        return $BELKA_EX_USAGE
+    fi
+    _belka_cs_out=$(belka_dc_cmd_switch "$@") || return $?
+    case $_belka_cs_out in
+        '') ;;
+        *[!0-9]*)
+            # dry-run/diff: el texto va tal cual a la salida.
+            printf '%s\n' "$_belka_cs_out"
+            ;;
+        *)
+            belka_log SUCCESS "generación $_belka_cs_out activada"
+            ;;
+    esac
     return 0
 }
 
@@ -4904,6 +5298,10 @@ belka_cmd_rollback() {
         esac
     done
     shift $((OPTIND - 1))
+    if [ $# -eq 0 ] && [ -f "$(belka_dc_toml_path)" ]; then
+        belka_dc_rollback
+        exit $?
+    fi
     [ $# -eq 1 ] || { belka_usage >&2; exit $BELKA_EX_USAGE; }
     belka_state_init || exit $BELKA_EX_DEP
     _belka_rb_name=$1
@@ -5386,6 +5784,12 @@ CONSULTA Y MANTENIMIENTO:
   verify <nombre>          Verifica el checksum (sha256) de los archivos locales
   rollback <nombre>        Revierte un paquete a su versión instalada anterior
 
+MODO DECLARATIVO (belka.toml):
+  diff                     Muestra qué cambiaría, sin tocar nada
+  rebuild                  Descarga y prepara una generación, sin activar
+  switch                   Hace rebuild y activa la configuración
+  rollback                 Vuelve a la generación anterior
+
 
 OPCIONES GLOBALES:
   -s, --system             Instala a nivel sistema (/usr/local, /var/lib/belka)
@@ -5475,6 +5879,8 @@ belka_main() {
         update)              belka_cmd_update "$@" ;;
         upgrade)             belka_cmd_upgrade "$@" ;;
         rebuild)             belka_cmd_rebuild "$@" ;;
+        diff)                belka_cmd_diff "$@" ;;
+        switch)              belka_cmd_switch "$@" ;;
         list|ls)             belka_cmd_list "$@" ;;
         search|find)         belka_cmd_search "$@" ;;
         info|show)           belka_cmd_info "$@" ;;
@@ -5485,6 +5891,9 @@ belka_main() {
         __dc-lock-reconcile) belka_dc_cmd_lock_reconcile "$@" ;;
         __dc-resolve)        belka_dc_cmd_resolve "$@" ;;
         __dc-rebuild)        belka_dc_cmd_rebuild "$@" ;;
+        __dc-diff)           belka_dc_cmd_diff "$@" ;;
+        __dc-switch)         belka_dc_cmd_switch "$@" ;;
+        __dc-rollback)       belka_dc_cmd_rollback "$@" ;;
         __dc-gen)            belka_dc_cmd_gen "$@" ;;
         __dc-parser)
             belka_dc_ensure_parser || exit $BELKA_EX_DEP
