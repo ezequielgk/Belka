@@ -1,9 +1,8 @@
 #!/bin/sh
 set -e
 
-echo "Limpiando instalaciones y cachés anteriores..."
-rm -rf ~/.local/belka ~/.local/share/belka ~/.cache/belka ~/.config/belka
-rm -f ~/.local/bin/belka
+# Bootstrap de Belka. Solo deja el binario y la configuración listos:
+# no instala paquetes, no toca el store y no activa generaciones.
 
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -13,12 +12,20 @@ curl -sL "$URL" | tar -xz -C "$TMP_DIR"
 chmod +x "$TMP_DIR/belka"
 
 BELKA_VER=$("$TMP_DIR/belka" -V | awk '{print $2}')
-echo "Instalando Belka (v${BELKA_VER}) de forma limpia..."
+echo "Instalando Belka (v${BELKA_VER})..."
 
-# Autogeneramos belka.toml y aplicamos el modo declarativo.
+# Binario de arranque fuera del prefijo gestionado, para no pisar bin/ ni store/.
+BELKA_BOOTSTRAP_DIR="$HOME/.local/bin"
+mkdir -p "$BELKA_BOOTSTRAP_DIR"
+cp -f "$TMP_DIR/belka" "$BELKA_BOOTSTRAP_DIR/belka"
+chmod +x "$BELKA_BOOTSTRAP_DIR/belka"
+
+# Generamos belka.toml solo si falta; nunca sobrescribimos configuración existente.
 BELKA_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/belka"
-mkdir -p "$BELKA_CONFIG_DIR"
-cat > "$BELKA_CONFIG_DIR/belka.toml" <<EOF
+BELKA_CONFIG_FILE="$BELKA_CONFIG_DIR/belka.toml"
+if [ ! -f "$BELKA_CONFIG_FILE" ]; then
+    mkdir -p "$BELKA_CONFIG_DIR"
+    cat > "$BELKA_CONFIG_FILE" <<'EOF'
 # belka.toml - configuración declarativa de Belka
 # Generado por install.sh. Editá este archivo y aplicá con "belka switch".
 
@@ -30,43 +37,57 @@ packages = [
   "belka",
 ]
 EOF
-
-if ! "$TMP_DIR/belka" -q switch; then
-    echo "Error durante la instalación."
-    exit 1
+    echo "Creado $BELKA_CONFIG_FILE"
+else
+    echo "Se conserva $BELKA_CONFIG_FILE"
 fi
 
 BELKA_BIN_DIR="$HOME/.local/belka/bin"
 
 setup_path() {
-    _setup_rc_file="$1"
-    if [ -f "$_setup_rc_file" ] && ! grep -q "$BELKA_BIN_DIR" "$_setup_rc_file"; then
-        echo "" >> "$_setup_rc_file"
-        echo "# Belka Package Manager" >> "$_setup_rc_file"
-        echo "export PATH=\"$BELKA_BIN_DIR:\$PATH\"" >> "$_setup_rc_file"
-        echo "Añadido $BELKA_BIN_DIR a $_setup_rc_file"
+    _setup_dir="$1"
+    _setup_rc_file="$2"
+    if [ -f "$_setup_rc_file" ] && ! grep -q "$_setup_dir" "$_setup_rc_file"; then
+        {
+            echo ""
+            echo "# Belka Package Manager"
+            echo "export PATH=\"$_setup_dir:\$PATH\""
+        } >> "$_setup_rc_file"
+        echo "Añadido $_setup_dir a $_setup_rc_file"
     fi
 }
 
 setup_fish_path() {
+    _setup_dir="$1"
     _setup_fish_config="$HOME/.config/fish/config.fish"
     if command -v fish >/dev/null 2>&1; then
         mkdir -p "$HOME/.config/fish"
-        if [ ! -f "$_setup_fish_config" ] || ! grep -q "$BELKA_BIN_DIR" "$_setup_fish_config"; then
-            echo "" >> "$_setup_fish_config"
-            echo "# Belka Package Manager" >> "$_setup_fish_config"
-            echo "set -gx PATH \"$BELKA_BIN_DIR\" \$PATH" >> "$_setup_fish_config"
-            echo "Añadido $BELKA_BIN_DIR a $_setup_fish_config"
+        if [ ! -f "$_setup_fish_config" ] || ! grep -q "$_setup_dir" "$_setup_fish_config"; then
+            {
+                echo ""
+                echo "# Belka Package Manager"
+                echo "set -gx PATH \"$_setup_dir\" \$PATH"
+            } >> "$_setup_fish_config"
+            echo "Añadido $_setup_dir a $_setup_fish_config"
         fi
     fi
 }
 
 echo "Configurando variables de entorno..."
-setup_path "$HOME/.bashrc"
-setup_path "$HOME/.zshrc"
-setup_fish_path
+# Primero el directorio del binario de arranque, después el de los wrappers
+# gestionados, para que el wrapper de una generación tenga prioridad.
+setup_path "$BELKA_BOOTSTRAP_DIR" "$HOME/.bashrc"
+setup_path "$BELKA_BOOTSTRAP_DIR" "$HOME/.zshrc"
+setup_path "$BELKA_BIN_DIR" "$HOME/.bashrc"
+setup_path "$BELKA_BIN_DIR" "$HOME/.zshrc"
+setup_fish_path "$BELKA_BOOTSTRAP_DIR"
+setup_fish_path "$BELKA_BIN_DIR"
 
 echo "¡Belka se ha instalado con éxito!"
+echo ""
+echo "Revisá los cambios pendientes y aplicalos:"
+echo "    belka diff"
+echo "    belka switch"
 echo ""
 echo "Por favor, reinicia tu terminal o ejecuta:"
 if command -v fish >/dev/null 2>&1 && [ "$(basename "$SHELL")" = "fish" ]; then

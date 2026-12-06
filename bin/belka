@@ -1775,6 +1775,89 @@ belka_dc_arch_tokens() {
     esac
 }
 
+# Tokens del sistema operativo actual (separados por espacio).
+belka_dc_os_tokens() {
+    case $(uname -s 2>/dev/null || printf '') in
+        Linux)   printf 'linux\n' ;;
+        Darwin)  printf 'darwin macos osx\n' ;;
+        FreeBSD) printf 'freebsd\n' ;;
+        OpenBSD) printf 'openbsd\n' ;;
+        NetBSD)  printf 'netbsd\n' ;;
+        *)       uname -s 2>/dev/null | tr '[:upper:]' '[:lower:]' ;;
+    esac
+}
+
+# Tokens de otros sistemas operativos, para descartar assets ajenos si se puede.
+belka_dc_os_foreign() {
+    case $(uname -s 2>/dev/null || printf '') in
+        Linux)
+            printf 'darwin macos osx apple windows win32 win64 mingw msvc freebsd openbsd netbsd android ios\n' ;;
+        Darwin)
+            printf 'linux windows win32 win64 mingw msvc freebsd openbsd netbsd android ios\n' ;;
+        FreeBSD|OpenBSD|NetBSD)
+            printf 'linux darwin macos osx apple windows win32 win64 mingw msvc android ios\n' ;;
+        *)  printf '' ;;
+    esac
+}
+
+# Devuelve 0 si el nombre contiene alguno de los tokens indicados.
+belka_dc_asset_token() {
+    for _belka_dc_at_t in $2; do
+        case $1 in
+            *"$_belka_dc_at_t"*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# Elige el primer asset instalable segun arquitectura y SO, en orden de preferencia.
+belka_dc_asset_pick_default() {
+    _belka_dc_apd_file=$1
+    _belka_dc_apd_arch=$2
+    _belka_dc_apd_os=$3
+    _belka_dc_apd_foreign=$4
+    _belka_dc_apd_pass=1
+    while [ "$_belka_dc_apd_pass" -le 5 ]; do
+        _belka_dc_apd_sel=$(while IFS=$BELKA_TAB read -r _belka_dc_apd_n \
+            _belka_dc_apd_u; do
+            [ -n "$_belka_dc_apd_n" ] || continue
+            _belka_dc_apd_l=$(printf '%s' "$_belka_dc_apd_n" |
+                tr '[:upper:]' '[:lower:]')
+            case $_belka_dc_apd_l in
+                *.sha256|*.sha|*.asc|*.sig|*.zsync|*.deb|*.rpm|*.json) continue ;;
+                *.tar.gz|*.tar.xz|*.tar.bz2|*.tar.zst|*.tgz|*.txz|*.tbz2|*.tzst|*.zip|*.appimage) ;;
+                *) continue ;;
+            esac
+            _belka_dc_apd_arch_ok=0
+            _belka_dc_apd_os_ok=0
+            _belka_dc_apd_foreign_ok=0
+            belka_dc_asset_token "$_belka_dc_apd_l" "$_belka_dc_apd_arch" &&
+                _belka_dc_apd_arch_ok=1
+            belka_dc_asset_token "$_belka_dc_apd_l" "$_belka_dc_apd_os" &&
+                _belka_dc_apd_os_ok=1
+            belka_dc_asset_token "$_belka_dc_apd_l" "$_belka_dc_apd_foreign" &&
+                _belka_dc_apd_foreign_ok=1
+            case $_belka_dc_apd_pass in
+                1) [ "$_belka_dc_apd_arch_ok" -eq 1 ] &&
+                   [ "$_belka_dc_apd_os_ok" -eq 1 ] || continue ;;
+                2) [ "$_belka_dc_apd_arch_ok" -eq 1 ] &&
+                   [ "$_belka_dc_apd_foreign_ok" -eq 0 ] || continue ;;
+                3) [ "$_belka_dc_apd_arch_ok" -eq 1 ] || continue ;;
+                4) [ "$_belka_dc_apd_foreign_ok" -eq 0 ] || continue ;;
+                5) ;;
+            esac
+            printf '%s\t%s\n' "$_belka_dc_apd_n" "$_belka_dc_apd_u"
+            break
+        done < "$_belka_dc_apd_file")
+        if [ -n "$_belka_dc_apd_sel" ]; then
+            printf '%s\n' "$_belka_dc_apd_sel"
+            return 0
+        fi
+        _belka_dc_apd_pass=$((_belka_dc_apd_pass + 1))
+    done
+    return 1
+}
+
 # Elige un asset: patron explicito o el que mejor coincide con la arquitectura.
 # Imprime nombre<TAB>url. Retorna 2 si un patron explicito no coincide.
 belka_dc_asset_pick() {
@@ -1800,45 +1883,8 @@ belka_dc_asset_pick() {
         return 0
     fi
 
-    # Primero un archivo de la arquitectura actual.
-    _belka_dc_ap_sel=$(while IFS=$BELKA_TAB read -r _belka_dc_ap_n _belka_dc_ap_u; do
-        [ -n "$_belka_dc_ap_n" ] || continue
-        _belka_dc_ap_l=$(printf '%s' "$_belka_dc_ap_n" | tr '[:upper:]' '[:lower:]')
-        case $_belka_dc_ap_l in
-            *.sha256|*.sha|*.asc|*.sig|*.zsync|*.deb|*.rpm|*.json) continue ;;
-            *.tar.gz|*.tar.xz|*.tar.bz2|*.tar.zst|*.tgz|*.txz|*.tbz2|*.tzst|*.zip|*.appimage) ;;
-            *) continue ;;
-        esac
-        _belka_dc_ap_hit=0
-        for _belka_dc_ap_t in $_belka_dc_ap_arch; do
-            case $_belka_dc_ap_l in
-                *"$_belka_dc_ap_t"*) _belka_dc_ap_hit=1; break ;;
-            esac
-        done
-        [ "$_belka_dc_ap_hit" -eq 1 ] || continue
-        printf '%s\t%s\n' "$_belka_dc_ap_n" "$_belka_dc_ap_u"
-        break
-    done < "$_belka_dc_ap_file")
-    if [ -n "$_belka_dc_ap_sel" ]; then
-        printf '%s\n' "$_belka_dc_ap_sel"
-        return 0
-    fi
-
-    # Si no hay coincidencia de arquitectura, cualquier archivo instalable.
-    _belka_dc_ap_sel=$(while IFS=$BELKA_TAB read -r _belka_dc_ap_n _belka_dc_ap_u; do
-        [ -n "$_belka_dc_ap_n" ] || continue
-        _belka_dc_ap_l=$(printf '%s' "$_belka_dc_ap_n" | tr '[:upper:]' '[:lower:]')
-        case $_belka_dc_ap_l in
-            *.sha256|*.sha|*.asc|*.sig|*.zsync|*.deb|*.rpm|*.json) continue ;;
-            *.tar.gz|*.tar.xz|*.tar.bz2|*.tar.zst|*.tgz|*.txz|*.tbz2|*.tzst|*.zip|*.appimage) ;;
-            *) continue ;;
-        esac
-        printf '%s\t%s\n' "$_belka_dc_ap_n" "$_belka_dc_ap_u"
-        break
-    done < "$_belka_dc_ap_file")
-    [ -n "$_belka_dc_ap_sel" ] || return 1
-    printf '%s\n' "$_belka_dc_ap_sel"
-    return 0
+    belka_dc_asset_pick_default "$_belka_dc_ap_file" "$_belka_dc_ap_arch" \
+        "$(belka_dc_os_tokens)" "$(belka_dc_os_foreign)"
 }
 
 # Descarga un JSON de la API de GitHub (sin cachear, es metadata).

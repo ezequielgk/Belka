@@ -12,7 +12,7 @@ Opcionales: `gpg` (verificación de firmas), `mktemp` (incluye un fallback nativ
 
 ## Instalación
 
-Belka cuenta con un script de instalación rápida (bootstrap) que descarga la última versión, la instala en un entorno aislado y configura automáticamente tu `PATH` para bash, zsh o fish.
+Belka cuenta con un script de instalación rápida (bootstrap) que descarga la última versión, deja el binario disponible y configura automáticamente tu `PATH` para bash, zsh o fish. No instala paquetes ni activa generaciones: al terminar te indica revisar `belka diff` y aplicar con `belka switch`.
 
 Ejecuta el siguiente comando en tu terminal:
 
@@ -21,7 +21,7 @@ curl -sL https://raw.githubusercontent.com/ezequielgk/Belka/main/install.sh | ba
 ```
 
 **Configuración del PATH:**
-El instalador añadirá automáticamente la ruta segura `~/.local/belka/bin` a tu configuración de terminal (ej. `~/.bashrc`, `~/.zshrc`, o `~/.config/fish/config.fish`). Una vez instalado, asegúrate de recargar tu shell o abrir una nueva sesión para que el comando `belka` quede disponible.
+El instalador deja el binario de arranque en `~/.local/bin/belka` y añade `~/.local/bin` y `~/.local/belka/bin` a tu configuración de terminal (ej. `~/.bashrc`, `~/.zshrc`, o `~/.config/fish/config.fish`). Así el comando `belka` queda disponible y, después de `belka switch`, los wrappers gestionados tienen prioridad. Una vez instalado, recargá tu shell o abrí una nueva sesión.
 
 ### Migrando desde Moss (Versiones Antiguas)
 
@@ -123,7 +123,7 @@ En modo declarativo, el store vive en `$BELKA_PREFIX/store/<nombre>/<version>/tr
 bin/belka                     # CLI principal de Belka
 belka.toml                    # Plantilla del modo declarativo (embebida en bin/belka)
 belka-toml.awk                # Parser del subconjunto de TOML (embebido en bin/belka)
-install.sh                    # Bootstrap: descarga, genera belka.toml y hace switch
+install.sh                    # Bootstrap: descarga el binario y crea belka.toml si falta
 meta/apps.list               # Semilla del repositorio de GitHub (TSV)
 scripts/build-repo.sh        # Generador del índice desde GitHub Releases
 packages.tsv                 # Índice compilado automáticamente por el Bot (en la raíz)

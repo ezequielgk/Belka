@@ -848,6 +848,39 @@ exit 7' ] || return 1
     [ -z "$(find "$T/tmp" -maxdepth 1 -name 'gen-activate.*' -print)" ]
 }
 
+test_gen_activate_failure_restores() {
+    T=$(t_sandbox)
+    n1=$(t_make_gen foo) || return 1
+    t_gen activate "$n1" || return 1
+    [ "$(t_gen current)" = "$n1" ] || return 1
+    [ -L "$T/prefix/bin/foo" ] || return 1
+
+    # Un directorio ajeno llamado zzz impide crear ese wrapper.
+    mkdir -p "$T/prefix/bin/zzz" || return 1
+    target_foo=$T/prefix/store/foo/1.0/tree/bin/foo
+    target_zzz=$T/prefix/store/zzz/1.0/tree/bin/zzz
+    mkdir -p "$(dirname "$target_zzz")" || return 1
+    printf 'x\n' > "$target_zzz"
+    stage=$(t_gen begin) || return 1
+    t_gen add-link "$stage" foo "$target_foo" || return 1
+    t_gen add-link "$stage" zzz "$target_zzz" || return 1
+    n2=$(t_gen commit "$stage") || return 1
+    [ "$n2" != "$n1" ] || return 1
+
+    if t_gen activate "$n2" replace > /dev/null 2>&1; then
+        printf 'la activacion con un directorio ajeno deberia fallar\n' >&2
+        return 1
+    fi
+
+    # current y los wrappers quedan como estaban antes del intento.
+    [ "$(t_gen current)" = "$n1" ] || return 1
+    [ "$(readlink "$T/prefix/current")" = "generations/$n1" ] || return 1
+    [ -L "$T/prefix/bin/foo" ] || return 1
+    [ "$(readlink "$T/prefix/bin/foo")" = ../current/bin/foo ] || return 1
+    [ -d "$T/prefix/bin/zzz" ] || return 1
+    [ -z "$(find "$T/tmp" -maxdepth 1 -name 'gen-activate.*' -print)" ]
+}
+
 test_gen_prune() {
     T=$(t_sandbox)
     t_make_gen uno > /dev/null || return 1
@@ -1172,6 +1205,30 @@ EOF
     t_belka __dc-rebuild --update > /dev/null || return 1
     grep -q "^hello$(printf '\t')v2.0" "$T/xdg/belka/belka.lock" || return 1
     [ -x "$T/prefix/store/hello/v2.0/tree/bin/hx" ]
+}
+
+test_asset_pick_real_release() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    t_tar_pkg "$T/build" ripgrep-16.0.0-x86_64-unknown-linux-gnu rg \
+        "$T/dist/rg-linux.tar.gz" || return 1
+    t_url 'https://api.github.com/repos/BurntSushi/ripgrep/releases/latest' \
+        "$ROOT/tests/fixtures/ripgrep-16.0.0.json"
+    t_url 'https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-gnu.tar.gz' \
+        "$T/dist/rg-linux.tar.gz"
+    {
+        printf '[external.ripgrep]\n'
+        printf 'source = "github:BurntSushi/ripgrep"\n'
+        printf 'bin = ["rg"]\n'
+    } | t_toml || return 1
+
+    t_belka __dc-resolve > "$T/out" 2> "$T/err" || return 1
+    grep -q 'ripgrep-16.0.0-x86_64-unknown-linux-gnu.tar.gz' "$T/out" || return 1
+    if grep -q 'apple-darwin\|pc-windows' "$T/out"; then
+        printf 'se eligio un asset de otro sistema operativo\n' >&2
+        return 1
+    fi
+    [ ! -e "$T/xdg/belka/belka.lock" ]
 }
 
 # --------------------------------------------------------------------------
@@ -1516,6 +1573,31 @@ test_add_declarative() {
     grep -q "^package$(printf '\t')bar$(printf '\t')2.0" "$T/out"
 }
 
+test_add_rm_single_line_rejected() {
+    T=$(t_sandbox)
+    printf 'repos = [ "file://%s/repo/packages.tsv" ]\npackages = [ "foo", "bar" ]\n' \
+        "$T" | t_toml || return 1
+    cp "$T/xdg/belka/belka.toml" "$T/before" || return 1
+
+    if t_belka add baz > /dev/null 2>&1; then
+        printf 'add deberia rechazar una lista en una sola linea\n' >&2
+        return 1
+    fi
+    cmp -s "$T/before" "$T/xdg/belka/belka.toml" || {
+        printf 'add no deberia tocar el archivo\n' >&2
+        return 1
+    }
+    if t_belka rm foo > /dev/null 2>&1; then
+        printf 'rm deberia rechazar una lista en una sola linea\n' >&2
+        return 1
+    fi
+    cmp -s "$T/before" "$T/xdg/belka/belka.toml" || {
+        printf 'rm no deberia tocar el archivo\n' >&2
+        return 1
+    }
+    return 0
+}
+
 test_rm_external_local() {
     T=$(t_sandbox)
     {
@@ -1722,6 +1804,7 @@ t_run test_gen_commit_layout
 t_run test_gen_activate_wrappers
 t_run test_gen_foreign_command
 t_run test_gen_replace_rollback
+t_run test_gen_activate_failure_restores
 t_run test_gen_prune
 t_run test_gen_previous
 t_run test_gen_errors
@@ -1734,6 +1817,7 @@ t_run test_rebuild_prune_undeclared
 t_run test_rebuild_hash_mismatch
 t_run test_rebuild_external
 t_run test_rebuild_external_update
+t_run test_asset_pick_real_release
 t_run test_diff_no_changes
 t_run test_diff_changes
 t_run test_diff_prune
@@ -1745,6 +1829,7 @@ t_run test_switch_generation_prune
 t_run test_switch_dry_run
 t_run test_rollback_generation
 t_run test_add_declarative
+t_run test_add_rm_single_line_rejected
 t_run test_rm_external_local
 t_run test_add_then_switch
 t_run test_add_without_toml_is_imperative
