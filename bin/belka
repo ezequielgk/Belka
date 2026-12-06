@@ -1775,6 +1775,21 @@ belka_dc_arch_tokens() {
     esac
 }
 
+# Tokens de arquitecturas distintas a la actual, para descartar assets ajenos.
+belka_dc_arch_foreign() {
+    case $(uname -m 2>/dev/null || printf '') in
+        x86_64|amd64|x64)
+            printf 'aarch64 arm64 armv8 armv7 armv6 armhf arm riscv s390x ppc powerpc mips i386 i486 i586 i686\n' ;;
+        aarch64|arm64|armv8*)
+            printf 'x86_64 amd64 x64 i386 i486 i586 i686 armv7 armv6 armhf arm riscv s390x ppc powerpc mips\n' ;;
+        armv7*|armv6*|armhf)
+            printf 'x86_64 amd64 x64 aarch64 arm64 armv8 riscv s390x ppc powerpc mips i386 i486 i586 i686\n' ;;
+        i386|i486|i586|i686|x86)
+            printf 'x86_64 amd64 x64 aarch64 arm64 armv8 armv7 armv6 armhf arm riscv s390x ppc powerpc mips\n' ;;
+        *)  printf '' ;;
+    esac
+}
+
 # Tokens del sistema operativo actual (separados por espacio).
 belka_dc_os_tokens() {
     case $(uname -s 2>/dev/null || printf '') in
@@ -1810,81 +1825,111 @@ belka_dc_asset_token() {
     return 1
 }
 
-# Elige el primer asset instalable segun arquitectura y SO, en orden de preferencia.
+# Solo se aceptan archivos instalables. Quedan fuera deb, rpm, msi, zip, snap,
+# dmg, exe, apk y cualquier checksum o firma (.sha256, .asc, .sig, .zsync...).
+belka_dc_asset_is_installable() {
+    case $1 in
+        *.tar.gz|*.tar.xz|*.tar.bz2|*.tar.zst|*.tgz|*.txz|*.tbz2|*.tzst|*.appimage)
+            return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Elige el unico asset que coincide con arquitectura y SO. Si hay varios
+# candidatos igual de buenos, deja la lista en $6 y devuelve 3.
 belka_dc_asset_pick_default() {
     _belka_dc_apd_file=$1
     _belka_dc_apd_arch=$2
     _belka_dc_apd_os=$3
     _belka_dc_apd_foreign=$4
+    _belka_dc_apd_farch=$5
+    _belka_dc_apd_cand=$6
     _belka_dc_apd_pass=1
-    while [ "$_belka_dc_apd_pass" -le 5 ]; do
-        _belka_dc_apd_sel=$(while IFS=$BELKA_TAB read -r _belka_dc_apd_n \
-            _belka_dc_apd_u; do
+    while [ "$_belka_dc_apd_pass" -le 6 ]; do
+        : > "$_belka_dc_apd_cand"
+        while IFS=$BELKA_TAB read -r _belka_dc_apd_n _belka_dc_apd_u; do
             [ -n "$_belka_dc_apd_n" ] || continue
             _belka_dc_apd_l=$(printf '%s' "$_belka_dc_apd_n" |
                 tr '[:upper:]' '[:lower:]')
-            case $_belka_dc_apd_l in
-                *.sha256|*.sha|*.asc|*.sig|*.zsync|*.deb|*.rpm|*.json) continue ;;
-                *.tar.gz|*.tar.xz|*.tar.bz2|*.tar.zst|*.tgz|*.txz|*.tbz2|*.tzst|*.zip|*.appimage) ;;
-                *) continue ;;
-            esac
+            belka_dc_asset_is_installable "$_belka_dc_apd_l" || continue
             _belka_dc_apd_arch_ok=0
             _belka_dc_apd_os_ok=0
             _belka_dc_apd_foreign_ok=0
+            _belka_dc_apd_farch_ok=0
             belka_dc_asset_token "$_belka_dc_apd_l" "$_belka_dc_apd_arch" &&
                 _belka_dc_apd_arch_ok=1
             belka_dc_asset_token "$_belka_dc_apd_l" "$_belka_dc_apd_os" &&
                 _belka_dc_apd_os_ok=1
             belka_dc_asset_token "$_belka_dc_apd_l" "$_belka_dc_apd_foreign" &&
                 _belka_dc_apd_foreign_ok=1
+            belka_dc_asset_token "$_belka_dc_apd_l" "$_belka_dc_apd_farch" &&
+                _belka_dc_apd_farch_ok=1
             case $_belka_dc_apd_pass in
                 1) [ "$_belka_dc_apd_arch_ok" -eq 1 ] &&
                    [ "$_belka_dc_apd_os_ok" -eq 1 ] || continue ;;
                 2) [ "$_belka_dc_apd_arch_ok" -eq 1 ] &&
-                   [ "$_belka_dc_apd_foreign_ok" -eq 0 ] || continue ;;
+                   [ "$_belka_dc_apd_foreign_ok" -eq 0 ] &&
+                   [ "$_belka_dc_apd_farch_ok" -eq 0 ] || continue ;;
                 3) [ "$_belka_dc_apd_arch_ok" -eq 1 ] || continue ;;
-                4) [ "$_belka_dc_apd_foreign_ok" -eq 0 ] || continue ;;
-                5) ;;
+                4) [ "$_belka_dc_apd_foreign_ok" -eq 0 ] &&
+                   [ "$_belka_dc_apd_farch_ok" -eq 0 ] || continue ;;
+                5) [ "$_belka_dc_apd_foreign_ok" -eq 0 ] || continue ;;
+                6) ;;
             esac
-            printf '%s\t%s\n' "$_belka_dc_apd_n" "$_belka_dc_apd_u"
-            break
-        done < "$_belka_dc_apd_file")
-        if [ -n "$_belka_dc_apd_sel" ]; then
-            printf '%s\n' "$_belka_dc_apd_sel"
-            return 0
+            printf '%s\t%s\n' "$_belka_dc_apd_n" "$_belka_dc_apd_u" \
+                >> "$_belka_dc_apd_cand"
+        done < "$_belka_dc_apd_file"
+        _belka_dc_apd_count=$(wc -l < "$_belka_dc_apd_cand" | tr -d ' \t')
+        if [ "${_belka_dc_apd_count:-0}" -gt 0 ]; then
+            if [ "$_belka_dc_apd_count" -eq 1 ]; then
+                cat "$_belka_dc_apd_cand"
+                return 0
+            fi
+            return 3
         fi
         _belka_dc_apd_pass=$((_belka_dc_apd_pass + 1))
     done
     return 1
 }
 
-# Elige un asset: patron explicito o el que mejor coincide con la arquitectura.
-# Imprime nombre<TAB>url. Retorna 2 si un patron explicito no coincide.
+# Elige un asset: patron explicito o el que mejor coincide con arquitectura y SO.
+# Imprime nombre<TAB>url. Devuelve 2 si el patron no coincide, 3 si hay empate
+# (deja los candidatos en el cuarto argumento) y 1 si no hay nada instalable.
 belka_dc_asset_pick() {
     _belka_dc_ap_file=$1
     _belka_dc_ap_pat=$2
     _belka_dc_ap_arch=$3
+    _belka_dc_ap_cand=$4
     [ -s "$_belka_dc_ap_file" ] || return 1
 
     if [ -n "$_belka_dc_ap_pat" ]; then
-        _belka_dc_ap_sel=$(while IFS=$BELKA_TAB read -r _belka_dc_ap_n _belka_dc_ap_u; do
+        : > "$_belka_dc_ap_cand"
+        while IFS=$BELKA_TAB read -r _belka_dc_ap_n _belka_dc_ap_u; do
             [ -n "$_belka_dc_ap_n" ] || continue
+            _belka_dc_ap_l=$(printf '%s' "$_belka_dc_ap_n" |
+                tr '[:upper:]' '[:lower:]')
+            belka_dc_asset_is_installable "$_belka_dc_ap_l" || continue
             # El patron sale de belka.toml y se usa como glob a proposito.
             # shellcheck disable=SC2254
             case $_belka_dc_ap_n in
                 $_belka_dc_ap_pat)
-                    printf '%s\t%s\n' "$_belka_dc_ap_n" "$_belka_dc_ap_u"
-                    break
+                    printf '%s\t%s\n' "$_belka_dc_ap_n" "$_belka_dc_ap_u" \
+                        >> "$_belka_dc_ap_cand"
                     ;;
             esac
-        done < "$_belka_dc_ap_file")
-        [ -n "$_belka_dc_ap_sel" ] || return 2
-        printf '%s\n' "$_belka_dc_ap_sel"
-        return 0
+        done < "$_belka_dc_ap_file"
+        _belka_dc_ap_count=$(wc -l < "$_belka_dc_ap_cand" | tr -d ' \t')
+        [ "${_belka_dc_ap_count:-0}" -gt 0 ] || return 2
+        if [ "$_belka_dc_ap_count" -eq 1 ]; then
+            cat "$_belka_dc_ap_cand"
+            return 0
+        fi
+        return 3
     fi
 
     belka_dc_asset_pick_default "$_belka_dc_ap_file" "$_belka_dc_ap_arch" \
-        "$(belka_dc_os_tokens)" "$(belka_dc_os_foreign)"
+        "$(belka_dc_os_tokens)" "$(belka_dc_os_foreign)" \
+        "$(belka_dc_arch_foreign)" "$_belka_dc_ap_cand"
 }
 
 # Descarga un JSON de la API de GitHub (sin cachear, es metadata).
@@ -1954,9 +1999,19 @@ belka_dc_external_github() {
         return $BELKA_EX_USAGE
     fi
 
+    _belka_dc_eg_cand=$BELKA_TMPDIR/ext-$_belka_dc_eg_name.candidates
     _belka_dc_eg_sel=$(belka_dc_asset_pick "$_belka_dc_eg_assets" \
-        "$_belka_dc_eg_asset" "$(belka_dc_arch_tokens)")
+        "$_belka_dc_eg_asset" "$(belka_dc_arch_tokens)" "$_belka_dc_eg_cand")
     _belka_dc_eg_rc=$?
+    if [ "$_belka_dc_eg_rc" -eq 3 ]; then
+        belka_log ERROR "external.$_belka_dc_eg_name: hay varios archivos candidatos en el release $_belka_dc_eg_tag"
+        belka_log ERROR "  elegí uno con asset = \"...\" en belka.toml:"
+        while IFS=$BELKA_TAB read -r _belka_dc_eg_cn _belka_dc_eg_cu; do
+            [ -n "$_belka_dc_eg_cn" ] || continue
+            belka_log ERROR "    $_belka_dc_eg_cn"
+        done < "$_belka_dc_eg_cand"
+        return $BELKA_EX_USAGE
+    fi
     if [ "$_belka_dc_eg_rc" -ne 0 ]; then
         belka_log ERROR "external.$_belka_dc_eg_name: no se pudo elegir un archivo del release $_belka_dc_eg_tag"
         [ -z "$_belka_dc_eg_asset" ] ||

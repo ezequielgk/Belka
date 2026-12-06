@@ -1,0 +1,41 @@
+{
+  "tag_name": "v1.15.1",
+  "assets": [
+    {
+      "name": "Obsidian-1.15.1-arm64.AppImage",
+      "browser_download_url": "https://github.com/obsidianmd/obsidian-releases/releases/download/v1.15.1/Obsidian-1.15.1-arm64.AppImage"
+    },
+    {
+      "name": "obsidian-1.15.1-arm64.tar.gz",
+      "browser_download_url": "https://github.com/obsidianmd/obsidian-releases/releases/download/v1.15.1/obsidian-1.15.1-arm64.tar.gz"
+    },
+    {
+      "name": "Obsidian-1.15.1.apk",
+      "browser_download_url": "https://github.com/obsidianmd/obsidian-releases/releases/download/v1.15.1/Obsidian-1.15.1.apk"
+    },
+    {
+      "name": "Obsidian-1.15.1.AppImage",
+      "browser_download_url": "https://github.com/obsidianmd/obsidian-releases/releases/download/v1.15.1/Obsidian-1.15.1.AppImage"
+    },
+    {
+      "name": "obsidian-1.15.1.asar.gz",
+      "browser_download_url": "https://github.com/obsidianmd/obsidian-releases/releases/download/v1.15.1/obsidian-1.15.1.asar.gz"
+    },
+    {
+      "name": "Obsidian-1.15.1.dmg",
+      "browser_download_url": "https://github.com/obsidianmd/obsidian-releases/releases/download/v1.15.1/Obsidian-1.15.1.dmg"
+    },
+    {
+      "name": "Obsidian-1.15.1.exe",
+      "browser_download_url": "https://github.com/obsidianmd/obsidian-releases/releases/download/v1.15.1/Obsidian-1.15.1.exe"
+    },
+    {
+      "name": "obsidian-1.15.1.tar.gz",
+      "browser_download_url": "https://github.com/obsidianmd/obsidian-releases/releases/download/v1.15.1/obsidian-1.15.1.tar.gz"
+    },
+    {
+      "name": "obsidian_1.15.1_amd64.deb",
+      "browser_download_url": "https://github.com/obsidianmd/obsidian-releases/releases/download/v1.15.1/obsidian_1.15.1_amd64.deb"
+    }
+  ]
+}
