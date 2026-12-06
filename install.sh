@@ -15,11 +15,23 @@ chmod +x "$TMP_DIR/belka"
 BELKA_VER=$("$TMP_DIR/belka" -V | awk '{print $2}')
 echo "Instalando Belka (v${BELKA_VER}) de forma limpia..."
 
-# Sincronizamos silenciosamente para bajar el último índice
-"$TMP_DIR/belka" -q update || true
+# Autogeneramos belka.toml y aplicamos el modo declarativo.
+BELKA_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/belka"
+mkdir -p "$BELKA_CONFIG_DIR"
+cat > "$BELKA_CONFIG_DIR/belka.toml" <<EOF
+# belka.toml - configuración declarativa de Belka
+# Generado por install.sh. Editá este archivo y aplicá con "belka switch".
 
-# Instalamos usando el nombre para que verifique el SHA256 contra packages.tsv
-if ! "$TMP_DIR/belka" install -q -f belka; then
+repos = [
+  "https://raw.githubusercontent.com/ezequielgk/Belka/main/packages.tsv",
+]
+
+packages = [
+  "belka",
+]
+EOF
+
+if ! "$TMP_DIR/belka" -q switch; then
     echo "Error durante la instalación."
     exit 1
 fi
@@ -27,24 +39,24 @@ fi
 BELKA_BIN_DIR="$HOME/.local/belka/bin"
 
 setup_path() {
-    local rc_file="$1"
-    if [ -f "$rc_file" ] && ! grep -q "$BELKA_BIN_DIR" "$rc_file"; then
-        echo "" >> "$rc_file"
-        echo "# Belka Package Manager" >> "$rc_file"
-        echo "export PATH=\"$BELKA_BIN_DIR:\$PATH\"" >> "$rc_file"
-        echo "Añadido $BELKA_BIN_DIR a $rc_file"
+    _setup_rc_file="$1"
+    if [ -f "$_setup_rc_file" ] && ! grep -q "$BELKA_BIN_DIR" "$_setup_rc_file"; then
+        echo "" >> "$_setup_rc_file"
+        echo "# Belka Package Manager" >> "$_setup_rc_file"
+        echo "export PATH=\"$BELKA_BIN_DIR:\$PATH\"" >> "$_setup_rc_file"
+        echo "Añadido $BELKA_BIN_DIR a $_setup_rc_file"
     fi
 }
 
 setup_fish_path() {
-    local fish_config="$HOME/.config/fish/config.fish"
+    _setup_fish_config="$HOME/.config/fish/config.fish"
     if command -v fish >/dev/null 2>&1; then
         mkdir -p "$HOME/.config/fish"
-        if [ ! -f "$fish_config" ] || ! grep -q "$BELKA_BIN_DIR" "$fish_config"; then
-            echo "" >> "$fish_config"
-            echo "# Belka Package Manager" >> "$fish_config"
-            echo "set -gx PATH \"$BELKA_BIN_DIR\" \$PATH" >> "$fish_config"
-            echo "Añadido $BELKA_BIN_DIR a $fish_config"
+        if [ ! -f "$_setup_fish_config" ] || ! grep -q "$BELKA_BIN_DIR" "$_setup_fish_config"; then
+            echo "" >> "$_setup_fish_config"
+            echo "# Belka Package Manager" >> "$_setup_fish_config"
+            echo "set -gx PATH \"$BELKA_BIN_DIR\" \$PATH" >> "$_setup_fish_config"
+            echo "Añadido $BELKA_BIN_DIR a $_setup_fish_config"
         fi
     fi
 }

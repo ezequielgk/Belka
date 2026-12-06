@@ -1476,6 +1476,168 @@ test_rollback_generation() {
 }
 
 # --------------------------------------------------------------------------
+# 7) add, rm e import declarativos
+# --------------------------------------------------------------------------
+
+test_add_declarative() {
+    T=$(t_sandbox)
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n\n' "$T"
+        printf 'packages = [\n  # "ejemplo",\n]\n'
+    } | t_toml || return 1
+
+    t_belka add foo > /dev/null 2>&1 || return 1
+    grep -qx '  "foo",' "$T/xdg/belka/belka.toml" || return 1
+    t_belka add foo > /dev/null 2>&1 || return 1
+    [ "$(grep -c '^  "foo",$' "$T/xdg/belka/belka.toml")" -eq 1 ] || return 1
+    t_belka add bar@2.0 > /dev/null 2>&1 || return 1
+    grep -qx '  "bar@2.0",' "$T/xdg/belka/belka.toml" || return 1
+    t_belka add 'nope@1@2' > /dev/null 2>&1 && return 1
+    if [ -e "$T/prefix/store" ] || [ -e "$T/prefix/generations" ]; then
+        printf 'add no deberia instalar nada\n' >&2
+        return 1
+    fi
+    t_belka __dc-dump > "$T/out" 2>&1 || return 1
+    grep -q "^package$(printf '\t')foo" "$T/out" || return 1
+    grep -q "^package$(printf '\t')bar$(printf '\t')2.0" "$T/out" || return 1
+
+    t_belka rm foo > /dev/null 2>&1 || return 1
+    if grep -qx '  "foo",' "$T/xdg/belka/belka.toml"; then
+        printf 'rm no quito foo\n' >&2
+        return 1
+    fi
+    grep -qx '  "bar@2.0",' "$T/xdg/belka/belka.toml" || return 1
+    t_belka rm noexiste > /dev/null 2>&1 || return 1
+    t_belka __dc-dump > "$T/out" 2>&1 || return 1
+    if grep -q "^package$(printf '\t')foo" "$T/out"; then
+        printf 'foo deberia estar fuera del toml\n' >&2
+        return 1
+    fi
+    grep -q "^package$(printf '\t')bar$(printf '\t')2.0" "$T/out"
+}
+
+test_rm_external_local() {
+    T=$(t_sandbox)
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n\n' "$T"
+        printf 'packages = [ ]\n\n'
+        printf '[external]\nfoo = "github:acme/foo"\nbar = "https://x/bar.tar.gz"\n\n'
+        printf '[external.hello]\nsource = "github:acme/hello"\nversion = "1.0"\n\n'
+        printf '[local]\nbaz = "/tmp/baz.tar.gz"\n'
+    } | t_toml || return 1
+
+    t_belka rm foo > /dev/null 2>&1 || return 1
+    if grep -q '^foo = ' "$T/xdg/belka/belka.toml"; then
+        printf 'rm no quito external foo\n' >&2
+        return 1
+    fi
+    t_belka rm hello > /dev/null 2>&1 || return 1
+    if grep -q '^\[external\.hello\]' "$T/xdg/belka/belka.toml"; then
+        printf 'rm no quito la subtabla external.hello\n' >&2
+        return 1
+    fi
+    t_belka rm baz > /dev/null 2>&1 || return 1
+    if grep -q '^baz = ' "$T/xdg/belka/belka.toml"; then
+        printf 'rm no quito local baz\n' >&2
+        return 1
+    fi
+    grep -q '^bar = ' "$T/xdg/belka/belka.toml" || return 1
+    t_belka __dc-dump > "$T/out" 2>&1 || return 1
+    grep -q "^external$(printf '\t')bar" "$T/out"
+}
+
+test_add_then_switch() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    t_tar_pkg "$T/build" foo-1.0 foo "$T/dist/foo1.tar.gz" || return 1
+    t_tar_pkg "$T/build" foo-2.0 foo "$T/dist/foo2.tar.gz" || return 1
+    _s1=$(t_sha "$T/dist/foo1.tar.gz")
+    _s2=$(t_sha "$T/dist/foo2.tar.gz")
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo1.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_s1")" \
+        "$(printf 'foo\t2.0\thttps://dl.test/foo2.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_s2")"
+    t_url 'https://dl.test/foo1.tar.gz' "$T/dist/foo1.tar.gz"
+    t_url 'https://dl.test/foo2.tar.gz' "$T/dist/foo2.tar.gz"
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n\n' "$T"
+        printf 'packages = [ ]\n'
+    } | t_toml || return 1
+
+    t_belka add 'foo@1.0' > /dev/null 2>&1 || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -x "$T/prefix/current/bin/foo" ] || return 1
+    grep -q "^foo$(printf '\t')1.0" "$T/xdg/belka/belka.lock" || return 1
+    [ "$(readlink "$T/prefix/bin/foo")" = ../current/bin/foo ] || return 1
+
+    t_belka rm foo > /dev/null 2>&1 || return 1
+    t_belka switch --prune > /dev/null 2>&1 || return 1
+    [ ! -e "$T/prefix/bin/foo" ] && [ ! -L "$T/prefix/bin/foo" ] || return 1
+    if grep -q "^foo$(printf '\t')" "$T/xdg/belka/belka.lock"; then
+        printf 'switch --prune deberia quitar foo del lock\n' >&2
+        return 1
+    fi
+    return 0
+}
+
+test_add_without_toml_is_imperative() {
+    T=$(t_sandbox)
+    if t_belka add foo > /dev/null 2>&1; then
+        printf 'add sin belka.toml deberia intentar instalar (y fallar sin red)\n' >&2
+        return 1
+    fi
+    if [ -e "$T/xdg/belka/belka.toml" ]; then
+        printf 'add sin belka.toml no deberia crear el archivo\n' >&2
+        return 1
+    fi
+    return 0
+}
+
+test_import_generation() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/state/foo" "$T/state/hello" "$T/state/localx" \
+        "$T/prefix/bin" "$T/prefix/pkg/foo/1.0/tree/bin"
+    printf '#!/bin/sh\nexit 0\n' > "$T/prefix/pkg/foo/1.0/tree/bin/foo" || return 1
+    chmod +x "$T/prefix/pkg/foo/1.0/tree/bin/foo" || return 1
+    ln -s ../pkg/foo/1.0/tree/bin/foo "$T/prefix/bin/foo" || return 1
+    printf 'kind\trepo\nsource\tfile://%s/repo/packages.tsv\nversion\t1.0\nsha256\t%s\nurl\thttps://dl.test/foo.tar.gz\n' \
+        "$T" "$SHA_A" > "$T/state/foo/.origin" || return 1
+    printf 'kind\texternal\nsource\tgithub:acme/hello\nversion\tv2.0\nsha256\t%s\nurl\thttps://dl.test/hello.tar.gz\nexec\thx\n' \
+        "$SHA_B" > "$T/state/hello/.origin" || return 1
+    printf 'name=localx\nversion=local-abc\nurl=file:///tmp/localx.tar.gz\nsha256=%s\n' \
+        "$SHA_C" > "$T/state/localx/manifest" || return 1
+
+    t_belka import -n > "$T/out" 2>/dev/null || return 1
+    if [ -e "$T/xdg/belka/belka.toml" ]; then
+        printf 'import -n no deberia escribir\n' >&2
+        return 1
+    fi
+    grep -q 'foo@1.0' "$T/out" || return 1
+
+    t_belka import > /dev/null 2>&1 || return 1
+    _toml=$T/xdg/belka/belka.toml
+    [ -f "$_toml" ] || return 1
+    grep -q "  \"foo@1.0\"," "$_toml" || return 1
+    grep -q "file://$T/repo/packages.tsv" "$_toml" || return 1
+    grep -qx '\[external.hello\]' "$_toml" || return 1
+    t_line "$_toml" 'source = "github:acme/hello"' || return 1
+    t_line "$_toml" 'version = "v2.0"' || return 1
+    t_line "$_toml" 'bin = [ "hx" ]' || return 1
+    grep -q '^localx = "/tmp/localx.tar.gz"' "$_toml" || return 1
+
+    t_belka __dc-dump > "$T/out" 2>&1 || return 1
+    grep -q "^package$(printf '\t')foo$(printf '\t')1.0" "$T/out" || return 1
+    grep -q "^external$(printf '\t')hello" "$T/out" || return 1
+    grep -q "^local$(printf '\t')localx" "$T/out" || return 1
+
+    if t_belka import > /dev/null 2>&1; then
+        printf 'import deberia negarse a sobrescribir sin --force\n' >&2
+        return 1
+    fi
+    t_belka import --force > /dev/null 2>&1 || return 1
+    grep -q 'foo@1.0' "$_toml"
+}
+
+# --------------------------------------------------------------------------
 
 t_run test_parser_template
 t_run test_embedded_parser
@@ -1530,6 +1692,11 @@ t_run test_switch_prune
 t_run test_switch_generation_prune
 t_run test_switch_dry_run
 t_run test_rollback_generation
+t_run test_add_declarative
+t_run test_rm_external_local
+t_run test_add_then_switch
+t_run test_add_without_toml_is_imperative
+t_run test_import_generation
 
 printf '\n%d tests, %d fallidos (%s)\n' "$TESTS_RUN" "$TESTS_FAIL" "$BELKA_SH"
 [ "$TESTS_FAIL" -eq 0 ]

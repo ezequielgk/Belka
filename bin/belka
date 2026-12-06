@@ -3181,6 +3181,544 @@ belka_cmd_switch() {
     return 0
 }
 
+# ---------------------------------------------------------------------------
+# Edicion de belka.toml (add / rm) conservando el formato del archivo.
+# ---------------------------------------------------------------------------
+
+# Devuelve 0 si el paquete ya esta declarado en packages, [external] o [local].
+belka_dc_toml_pkg_present() {
+    _belka_dc_tpp_file=$1
+    _belka_dc_tpp_name=$2
+    _belka_dc_tpp_out=$(awk -v name="$_belka_dc_tpp_name" '
+        function trim(s) { sub(/^[ \t\r]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+        BEGIN { sec = ""; inpkg = 0 }
+        {
+            line = trim($0)
+            if (line ~ /^\[[^]]+\]$/) {
+                sec = substr(line, 2, length(line) - 2)
+                inpkg = 0
+                if (sec == "external." name) { print "yes"; exit }
+                next
+            }
+            if (inpkg) {
+                if (line ~ /^\]/) { inpkg = 0; next }
+                if (line ~ /^"/) {
+                    t = substr(line, 2)
+                    q = index(t, "\"")
+                    if (q > 0) {
+                        inner = substr(t, 1, q - 1)
+                        base = inner
+                        sub(/@.*/, "", base)
+                        if (base == name) { print "yes"; exit }
+                    }
+                }
+                next
+            }
+            if (sec == "" && line ~ /^packages[ \t]*=/) {
+                if (line ~ /\]/) {
+                    if (index(line, "\"" name "\"") > 0 ||
+                        index(line, "\"" name "@") > 0) { print "yes"; exit }
+                } else {
+                    inpkg = 1
+                }
+                next
+            }
+            if ((sec == "external" || sec == "local") &&
+                match(line, /^[A-Za-z0-9._+-]+[ \t]*=/)) {
+                k = line
+                sub(/[ \t]*=.*/, "", k)
+                if (k == name) { print "yes"; exit }
+            }
+        }
+    ' "$_belka_dc_tpp_file")
+    [ "$_belka_dc_tpp_out" = yes ]
+}
+
+# Agrega una entrada ("nombre" o "nombre@version") a la lista packages.
+belka_dc_toml_add_pkg() {
+    _belka_dc_tap_file=$1
+    _belka_dc_tap_entry=$2
+    [ -f "$_belka_dc_tap_file" ] || return 1
+    _belka_dc_tap_dir=$(dirname "$_belka_dc_tap_file")
+    _belka_dc_tap_tmp=$(mktemp "$_belka_dc_tap_dir/.belka.toml.XXXXXX" 2>/dev/null) || {
+        belka_log ERROR "no se pudo crear un temporal junto a belka.toml"
+        return 1
+    }
+    awk -v entry="$_belka_dc_tap_entry" '
+        function trim(s) { sub(/^[ \t\r]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+        BEGIN { done = 0; sec = 0; err = 0 }
+        {
+            line = trim($0)
+            if (line ~ /^\[[^]]+\]$/) {
+                if (!done) {
+                    print "packages = ["
+                    print "  \"" entry "\","
+                    print "]"
+                    print ""
+                    done = 1
+                }
+                sec = 1
+                print
+                next
+            }
+            if (!done && sec == 0 && line ~ /^packages[ \t]*=/) {
+                if (line ~ /\]/) {
+                    body = line
+                    sub(/^[^[]*\[/, "", body)
+                    sub(/\].*$/, "", body)
+                    if (trim(body) != "") {
+                        print "belka: packages en una sola linea; editalo a mano" > "/dev/stderr"
+                        err = 3
+                        exit 3
+                    }
+                    print "packages = ["
+                    print "  \"" entry "\","
+                    print "]"
+                } else {
+                    print
+                    print "  \"" entry "\","
+                }
+                done = 1
+                next
+            }
+            print
+        }
+        END {
+            if (err) exit err
+            if (!done) {
+                print ""
+                print "packages = ["
+                print "  \"" entry "\","
+                print "]"
+            }
+        }
+    ' "$_belka_dc_tap_file" > "$_belka_dc_tap_tmp"
+    _belka_dc_tap_rc=$?
+    if [ "$_belka_dc_tap_rc" -ne 0 ]; then
+        rm -f "$_belka_dc_tap_tmp"
+        return "$_belka_dc_tap_rc"
+    fi
+    chmod 644 "$_belka_dc_tap_tmp" 2>/dev/null || :
+    if ! mv -f "$_belka_dc_tap_tmp" "$_belka_dc_tap_file"; then
+        rm -f "$_belka_dc_tap_tmp"
+        return 1
+    fi
+    return 0
+}
+
+# Quita un paquete de packages, [external] o [local]. Entero 5 si no estaba.
+belka_dc_toml_rm_pkg() {
+    _belka_dc_trp_file=$1
+    _belka_dc_trp_name=$2
+    [ -f "$_belka_dc_trp_file" ] || return 1
+    _belka_dc_trp_dir=$(dirname "$_belka_dc_trp_file")
+    _belka_dc_trp_tmp=$(mktemp "$_belka_dc_trp_dir/.belka.toml.XXXXXX" 2>/dev/null) || {
+        belka_log ERROR "no se pudo crear un temporal junto a belka.toml"
+        return 1
+    }
+    awk -v name="$_belka_dc_trp_name" '
+        function trim(s) { sub(/^[ \t\r]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+        BEGIN { sec = ""; inpkg = 0; skip = 0; removed = 0; err = 0 }
+        {
+            raw = $0
+            line = trim(raw)
+            if (line ~ /^\[[^]]+\]$/) {
+                inpkg = 0
+                newsec = substr(line, 2, length(line) - 2)
+                if (skip) skip = 0
+                if (newsec == "external." name) { skip = 1; removed = 1; next }
+                sec = newsec
+                print raw
+                next
+            }
+            if (skip) next
+            if (inpkg) {
+                if (line ~ /^\]/) { inpkg = 0; print raw; next }
+                if (!removed && line ~ /^"/) {
+                    t = substr(line, 2)
+                    q = index(t, "\"")
+                    if (q > 0) {
+                        inner = substr(t, 1, q - 1)
+                        base = inner
+                        sub(/@.*/, "", base)
+                        if (base == name) { removed = 1; next }
+                    }
+                }
+                print raw
+                next
+            }
+            if (sec == "" && line ~ /^packages[ \t]*=/) {
+                if (line ~ /\]/) {
+                    if (index(line, "\"" name "\"") > 0 ||
+                        index(line, "\"" name "@") > 0) {
+                        print "belka: " name " esta en una lista de una sola linea; editalo a mano" > "/dev/stderr"
+                        err = 4
+                        exit 4
+                    }
+                } else {
+                    inpkg = 1
+                }
+                print raw
+                next
+            }
+            if ((sec == "external" || sec == "local") &&
+                match(line, /^[A-Za-z0-9._+-]+[ \t]*=/)) {
+                k = line
+                sub(/[ \t]*=.*/, "", k)
+                if (k == name) { removed = 1; next }
+            }
+            print raw
+        }
+        END {
+            if (removed) exit 0
+            if (err) exit err
+            exit 5
+        }
+    ' "$_belka_dc_trp_file" > "$_belka_dc_trp_tmp"
+    _belka_dc_trp_rc=$?
+    if [ "$_belka_dc_trp_rc" -ne 0 ]; then
+        rm -f "$_belka_dc_trp_tmp"
+        return "$_belka_dc_trp_rc"
+    fi
+    chmod 644 "$_belka_dc_trp_tmp" 2>/dev/null || :
+    if ! mv -f "$_belka_dc_trp_tmp" "$_belka_dc_trp_file"; then
+        rm -f "$_belka_dc_trp_tmp"
+        return 1
+    fi
+    return 0
+}
+
+# Separa "nombre@version" en las globales BELKA_DC_EDIT_NAME / _VER.
+belka_dc_edit_split() {
+    case $1 in
+        *@*@*) return 1 ;;
+        *@*)   BELKA_DC_EDIT_NAME=${1%%@*}; BELKA_DC_EDIT_VER=${1#*@} ;;
+        *)     BELKA_DC_EDIT_NAME=$1; BELKA_DC_EDIT_VER='' ;;
+    esac
+    belka_dc_valid_name "$BELKA_DC_EDIT_NAME" || return 1
+    if [ -n "$BELKA_DC_EDIT_VER" ] && ! belka_dc_valid_version "$BELKA_DC_EDIT_VER"; then
+        return 1
+    fi
+    return 0
+}
+
+# Comando 'add': con belka.toml edita el archivo; sin el, instala como siempre.
+belka_cmd_add() {
+    if [ ! -f "$(belka_dc_toml_path)" ]; then
+        belka_cmd_install "$@"
+        return $?
+    fi
+    _belka_add_spec=''
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -h|--help) belka_usage; return 0 ;;
+            --)
+                shift
+                while [ $# -gt 0 ]; do
+                    [ -z "$_belka_add_spec" ] || { belka_usage >&2; return $BELKA_EX_USAGE; }
+                    _belka_add_spec=$1
+                    shift
+                done
+                ;;
+            -*)
+                belka_log ERROR "en modo declarativo, add no admite la opción $1"
+                return $BELKA_EX_USAGE
+                ;;
+            *)
+                [ -z "$_belka_add_spec" ] || { belka_usage >&2; return $BELKA_EX_USAGE; }
+                _belka_add_spec=$1
+                shift
+                ;;
+        esac
+    done
+    [ -n "$_belka_add_spec" ] || { belka_usage >&2; return $BELKA_EX_USAGE; }
+    belka_dc_edit_split "$_belka_add_spec" || {
+        belka_log ERROR "paquete inválido: $_belka_add_spec"
+        return $BELKA_EX_USAGE
+    }
+    _belka_add_file=$(belka_dc_toml_path)
+    if belka_dc_toml_pkg_present "$_belka_add_file" "$BELKA_DC_EDIT_NAME"; then
+        belka_log INFO "$BELKA_DC_EDIT_NAME ya está declarado en belka.toml"
+        return 0
+    fi
+    _belka_add_entry=$BELKA_DC_EDIT_NAME
+    [ -n "$BELKA_DC_EDIT_VER" ] && _belka_add_entry="$BELKA_DC_EDIT_NAME@$BELKA_DC_EDIT_VER"
+    if ! belka_dc_toml_add_pkg "$_belka_add_file" "$_belka_add_entry"; then
+        belka_log ERROR "no se pudo editar belka.toml"
+        return $BELKA_EX_INSTALL
+    fi
+    belka_log SUCCESS "$_belka_add_entry agregado a belka.toml; aplicalo con 'belka switch'"
+    return 0
+}
+
+# Comando 'rm': con belka.toml edita el archivo; sin el, desinstala como siempre.
+belka_cmd_rm() {
+    if [ ! -f "$(belka_dc_toml_path)" ]; then
+        belka_cmd_remove "$@"
+        return $?
+    fi
+    _belka_rmd_spec=''
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -h|--help) belka_usage; return 0 ;;
+            --)
+                shift
+                while [ $# -gt 0 ]; do
+                    [ -z "$_belka_rmd_spec" ] || { belka_usage >&2; return $BELKA_EX_USAGE; }
+                    _belka_rmd_spec=$1
+                    shift
+                done
+                ;;
+            -*)
+                belka_log ERROR "en modo declarativo, rm no admite la opción $1"
+                return $BELKA_EX_USAGE
+                ;;
+            *)
+                [ -z "$_belka_rmd_spec" ] || { belka_usage >&2; return $BELKA_EX_USAGE; }
+                _belka_rmd_spec=$1
+                shift
+                ;;
+        esac
+    done
+    [ -n "$_belka_rmd_spec" ] || { belka_usage >&2; return $BELKA_EX_USAGE; }
+    belka_dc_edit_split "$_belka_rmd_spec" || {
+        belka_log ERROR "paquete inválido: $_belka_rmd_spec"
+        return $BELKA_EX_USAGE
+    }
+    _belka_rmd_file=$(belka_dc_toml_path)
+    if ! belka_dc_toml_pkg_present "$_belka_rmd_file" "$BELKA_DC_EDIT_NAME"; then
+        belka_log INFO "$BELKA_DC_EDIT_NAME no está declarado en belka.toml"
+        return 0
+    fi
+    belka_dc_toml_rm_pkg "$_belka_rmd_file" "$BELKA_DC_EDIT_NAME"
+    _belka_rmd_rc=$?
+    if [ "$_belka_rmd_rc" -eq 5 ]; then
+        belka_log INFO "$BELKA_DC_EDIT_NAME no está declarado en belka.toml"
+        return 0
+    fi
+    if [ "$_belka_rmd_rc" -ne 0 ]; then
+        belka_log ERROR "no se pudo editar belka.toml"
+        return $BELKA_EX_INSTALL
+    fi
+    belka_log SUCCESS "$BELKA_DC_EDIT_NAME quitado de belka.toml; aplicalo con 'belka switch'"
+    return 0
+}
+
+# Intenta deducir el comando expuesto por un paquete imperativo (symlink en bin/).
+belka_dc_import_exec() {
+    _belka_dc_ie_name=$1
+    for _belka_dc_ie_link in "$BELKA_PREFIX/bin"/*; do
+        [ -L "$_belka_dc_ie_link" ] || continue
+        _belka_dc_ie_t=$(readlink "$_belka_dc_ie_link" 2>/dev/null) || continue
+        case $_belka_dc_ie_t in
+            */pkg/"$_belka_dc_ie_name"/*|*/pkg/"$_belka_dc_ie_name"|*/pkg/"$_belka_dc_ie_name"/bin/*)
+                basename "$_belka_dc_ie_link"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+# Comando 'import': genera belka.toml a partir de lo que ya esta instalado.
+belka_cmd_import() {
+    _belka_imp_force=${BELKA_FORCE:-0}
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -h|--help) belka_usage; return 0 ;;
+            -f|--force) _belka_imp_force=1; shift ;;
+            -n|--dry-run) BELKA_DRY_RUN=1; shift ;;
+            -q|--quiet) BELKA_LOG_LEVEL=1; shift ;;
+            -v|--verbose) BELKA_LOG_LEVEL=3; shift ;;
+            --) shift; break ;;
+            -*) belka_log ERROR "opcion invalida: $1"; return $BELKA_EX_USAGE ;;
+            *) break ;;
+        esac
+    done
+    [ $# -eq 0 ] || { belka_usage >&2; return $BELKA_EX_USAGE; }
+
+    belka_state_init || return $BELKA_EX_DEP
+    _belka_imp_file=$(belka_dc_toml_path)
+    if [ -e "$_belka_imp_file" ] && [ "$_belka_imp_force" -ne 1 ] &&
+       [ "${BELKA_DRY_RUN:-0}" -ne 1 ]; then
+        belka_log ERROR "ya existe $_belka_imp_file; usá --force para sobrescribirlo"
+        return $BELKA_EX_USAGE
+    fi
+
+    _belka_imp_dir=$BELKA_TMPDIR/import
+    rm -rf "$_belka_imp_dir"
+    mkdir -p "$_belka_imp_dir" || return 1
+    : > "$_belka_imp_dir/repos"
+    : > "$_belka_imp_dir/pkgs"
+    : > "$_belka_imp_dir/ext"
+    : > "$_belka_imp_dir/local"
+
+    for _belka_imp_state in "$BELKA_STATE_DIR"/*; do
+        [ -d "$_belka_imp_state" ] || continue
+        _belka_imp_name=$(basename "$_belka_imp_state")
+        belka_dc_valid_name "$_belka_imp_name" || continue
+        _belka_imp_manifest=$_belka_imp_state/manifest
+        _belka_imp_origin=$_belka_imp_state/.origin
+        [ -f "$_belka_imp_manifest" ] || [ -f "$_belka_imp_origin" ] || continue
+
+        _belka_imp_kind='' _belka_imp_source='' _belka_imp_ver=''
+        _belka_imp_url='' _belka_imp_type='' _belka_imp_exec=''
+        if [ -f "$_belka_imp_origin" ]; then
+            _belka_imp_kind=$(belka_dc_origin_get "$_belka_imp_name" kind) || _belka_imp_kind=''
+            _belka_imp_source=$(belka_dc_origin_get "$_belka_imp_name" source) || _belka_imp_source=''
+            _belka_imp_ver=$(belka_dc_origin_get "$_belka_imp_name" version) || _belka_imp_ver=''
+            _belka_imp_url=$(belka_dc_origin_get "$_belka_imp_name" url) || _belka_imp_url=''
+            _belka_imp_type=$(belka_dc_origin_get "$_belka_imp_name" type) || _belka_imp_type=''
+            _belka_imp_exec=$(belka_dc_origin_get "$_belka_imp_name" exec) || _belka_imp_exec=''
+        fi
+        if [ -f "$_belka_imp_manifest" ]; then
+            belka_manifest_read "$_belka_imp_manifest" || continue
+            [ -n "$_belka_imp_ver" ] || _belka_imp_ver=$BELKA_M_VERSION
+            [ -n "$_belka_imp_url" ] || _belka_imp_url=$BELKA_M_URL
+            [ -n "$_belka_imp_type" ] || _belka_imp_type=$BELKA_M_TYPE
+        fi
+        if [ -z "$_belka_imp_exec" ] || [ "$_belka_imp_exec" = - ]; then
+            _belka_imp_exec=$(belka_dc_import_exec "$_belka_imp_name" 2>/dev/null) ||
+                _belka_imp_exec=''
+        fi
+        case $_belka_imp_ver in -|'') _belka_imp_ver='' ;; esac
+
+        case $_belka_imp_kind in
+            repo)
+                [ -n "$_belka_imp_source" ] && [ "$_belka_imp_source" != - ] &&
+                    printf '%s\n' "$_belka_imp_source" >> "$_belka_imp_dir/repos"
+                if [ -n "$_belka_imp_ver" ] &&
+                   belka_dc_valid_version "$_belka_imp_ver"; then
+                    printf '%s@%s\n' "$_belka_imp_name" "$_belka_imp_ver" \
+                        >> "$_belka_imp_dir/pkgs"
+                else
+                    printf '%s\n' "$_belka_imp_name" >> "$_belka_imp_dir/pkgs"
+                fi
+                ;;
+            local)
+                _belka_imp_path=$_belka_imp_source
+                case $_belka_imp_path in
+                    file://*) _belka_imp_path=${_belka_imp_path#file://} ;;
+                esac
+                printf '%s\t%s\n' "$_belka_imp_name" "$_belka_imp_path" \
+                    >> "$_belka_imp_dir/local"
+                ;;
+            external)
+                [ "$_belka_imp_source" = - ] && _belka_imp_source=$_belka_imp_url
+                _belka_imp_ver_out=${_belka_imp_ver:--}
+                _belka_imp_exec_out=${_belka_imp_exec:--}
+                printf '%s\t%s\t%s\t%s\n' "$_belka_imp_name" \
+                    "$_belka_imp_source" "$_belka_imp_ver_out" "$_belka_imp_exec_out" \
+                    >> "$_belka_imp_dir/ext"
+                ;;
+            *)
+                # Instalacion imperativa: se migra como external por URL exacta.
+                _belka_imp_ver_out=${_belka_imp_ver:--}
+                _belka_imp_exec_out=${_belka_imp_exec:--}
+                case $_belka_imp_url in
+                    file://*)
+                        printf '%s\t%s\n' "$_belka_imp_name" \
+                            "${_belka_imp_url#file://}" >> "$_belka_imp_dir/local"
+                        ;;
+                    '')
+                        belka_log WARN "import: se omite $_belka_imp_name (sin URL)"
+                        ;;
+                    *)
+                        printf '%s\t%s\t%s\t%s\n' "$_belka_imp_name" \
+                            "$_belka_imp_url" "$_belka_imp_ver_out" \
+                            "$_belka_imp_exec_out" >> "$_belka_imp_dir/ext"
+                        ;;
+                esac
+                ;;
+        esac
+    done
+
+    if [ ! -s "$_belka_imp_dir/repos" ]; then
+        _belka_imp_default=$BELKA_INDEX_URL
+        case $_belka_imp_default in
+            ''|*'<user>'*) _belka_imp_default=$BELKA_INDEX_URL_DEFAULT ;;
+        esac
+        printf '%s\n' "$_belka_imp_default" >> "$_belka_imp_dir/repos"
+    fi
+    LC_ALL=C sort -u "$_belka_imp_dir/repos" -o "$_belka_imp_dir/repos"
+    LC_ALL=C sort -u "$_belka_imp_dir/pkgs" -o "$_belka_imp_dir/pkgs"
+    LC_ALL=C sort -u "$_belka_imp_dir/ext" -o "$_belka_imp_dir/ext"
+    LC_ALL=C sort -u "$_belka_imp_dir/local" -o "$_belka_imp_dir/local"
+
+    _belka_imp_generate() {
+        printf '# belka.toml - configuración declarativa de Belka\n'
+        printf '# Generado por "belka import". Editalo y aplicalo con "belka switch".\n'
+        printf '\nrepos = [\n'
+        while IFS= read -r _belka_imp_l; do
+            [ -n "$_belka_imp_l" ] && printf '  "%s",\n' "$_belka_imp_l"
+        done < "$_belka_imp_dir/repos"
+        printf ']\n\npackages = [\n'
+        while IFS= read -r _belka_imp_l; do
+            [ -n "$_belka_imp_l" ] && printf '  "%s",\n' "$_belka_imp_l"
+        done < "$_belka_imp_dir/pkgs"
+        printf ']\n'
+
+        if [ -s "$_belka_imp_dir/ext" ]; then
+            printf '\n[external]\n'
+            while IFS=$BELKA_TAB read -r _belka_imp_n _belka_imp_s \
+                _belka_imp_v _belka_imp_b; do
+                [ -n "$_belka_imp_n" ] || continue
+                [ "$_belka_imp_v" = - ] && _belka_imp_v=''
+                [ "$_belka_imp_b" = - ] && _belka_imp_b=''
+                _belka_imp_detail=0
+                if [ -n "$_belka_imp_b" ] && [ "$_belka_imp_b" != "$_belka_imp_n" ]; then
+                    _belka_imp_detail=1
+                fi
+                case $_belka_imp_s in
+                    github:*|git@github.com:*|https://github.com/*|http://github.com/*)
+                        [ -n "$_belka_imp_v" ] && _belka_imp_detail=1
+                        ;;
+                esac
+                if [ "$_belka_imp_detail" -eq 0 ]; then
+                    printf '%s = "%s"\n' "$_belka_imp_n" "$_belka_imp_s"
+                    continue
+                fi
+                printf '\n[external.%s]\n' "$_belka_imp_n"
+                printf 'source = "%s"\n' "$_belka_imp_s"
+                case $_belka_imp_s in
+                    github:*|git@github.com:*|https://github.com/*|http://github.com/*)
+                        [ -n "$_belka_imp_v" ] && printf 'version = "%s"\n' "$_belka_imp_v"
+                        ;;
+                esac
+                if [ -n "$_belka_imp_b" ] && [ "$_belka_imp_b" != "$_belka_imp_n" ]; then
+                    _belka_imp_bins=$(printf '%s' "$_belka_imp_b" | awk -F, '
+                        { for (i = 1; i <= NF; i++) {
+                              if ($i == "") continue
+                              if (n++) printf ", "
+                              printf "\"%s\"", $i
+                          } }
+                    ')
+                    printf 'bin = [ %s ]\n' "$_belka_imp_bins"
+                fi
+            done < "$_belka_imp_dir/ext"
+        fi
+
+        if [ -s "$_belka_imp_dir/local" ]; then
+            printf '\n[local]\n'
+            while IFS=$BELKA_TAB read -r _belka_imp_n _belka_imp_p; do
+                [ -n "$_belka_imp_n" ] || continue
+                printf '%s = "%s"\n' "$_belka_imp_n" "$_belka_imp_p"
+            done < "$_belka_imp_dir/local"
+        fi
+    }
+
+    if [ "${BELKA_DRY_RUN:-0}" -eq 1 ]; then
+        _belka_imp_generate
+        return 0
+    fi
+    _belka_imp_generate | belka_dc_atomic_write "$_belka_imp_file" || {
+        belka_log ERROR "no se pudo escribir $_belka_imp_file"
+        return $BELKA_EX_INSTALL
+    }
+    belka_log SUCCESS "belka.toml generado en $_belka_imp_file; revisalo y aplicá con 'belka switch'"
+    return 0
+}
+
 # Comando interno: imprime la configuracion normalizada (para tests y debug).
 belka_dc_cmd_dump() {
     belka_dc_parse_flags "$@"
@@ -5785,6 +6323,9 @@ CONSULTA Y MANTENIMIENTO:
   rollback <nombre>        Revierte un paquete a su versión instalada anterior
 
 MODO DECLARATIVO (belka.toml):
+  add <nombre>             Agrega el paquete a belka.toml (sin instalar)
+  rm <nombre>              Quita el paquete de belka.toml (sin desinstalar)
+  import                   Genera belka.toml desde lo ya instalado
   diff                     Muestra qué cambiaría, sin tocar nada
   rebuild                  Descarga y prepara una generación, sin activar
   switch                   Hace rebuild y activa la configuración
@@ -5874,8 +6415,11 @@ belka_main() {
     trap 'exit 143' 15
 
     case $_belka_sub in
-        install|add)         belka_cmd_install "$@" ;;
-        remove|rm|uninstall) belka_cmd_remove "$@" ;;
+        install)             belka_cmd_install "$@" ;;
+        add)                 belka_cmd_add "$@" ;;
+        remove|uninstall)    belka_cmd_remove "$@" ;;
+        rm)                  belka_cmd_rm "$@" ;;
+        import)              belka_cmd_import "$@" ;;
         update)              belka_cmd_update "$@" ;;
         upgrade)             belka_cmd_upgrade "$@" ;;
         rebuild)             belka_cmd_rebuild "$@" ;;
