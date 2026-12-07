@@ -1583,6 +1583,54 @@ test_switch_desktop() {
     [ "$(readlink "$T/prefix/bin/foo")" = ../current/bin/foo ]
 }
 
+test_switch_keeps_previous_desktop() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build/foo-1.0/bin" \
+        "$T/build/foo-1.0/share/applications" \
+        "$T/build/foo-1.0/share/icons/hicolor/512x512/apps"
+    printf '#!/bin/sh\nexit 0\n' > "$T/build/foo-1.0/bin/foo" || return 1
+    chmod +x "$T/build/foo-1.0/bin/foo" || return 1
+    printf '[Desktop Entry]\nType=Application\nName=Foo App\nExec=foo\nIcon=foo\n' \
+        > "$T/build/foo-1.0/share/applications/foo.desktop" || return 1
+    printf '\211PNG\r\n\032\n' \
+        > "$T/build/foo-1.0/share/icons/hicolor/512x512/apps/foo.png" || return 1
+    tar -czf "$T/dist/foo1.tar.gz" -C "$T/build" foo-1.0 || return 1
+    _sha1=$(t_sha "$T/dist/foo1.tar.gz")
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo1.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_sha1")"
+    t_url 'https://dl.test/foo1.tar.gz' "$T/dist/foo1.tar.gz"
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "foo",\n]\n'
+    } | t_toml || return 1
+
+    t_belka switch > /dev/null 2>&1 || return 1
+    _d1=$T/prefix/generations/1/applications/belka-foo.desktop
+    [ -f "$_d1" ] || return 1
+    [ -L "$T/xdgdata/applications/belka-foo.desktop" ] || return 1
+
+    # La version nueva tiene el binario pero no trae .desktop ni icono.
+    mkdir -p "$T/build/foo-2.0/bin"
+    printf '#!/bin/sh\nexit 0\n' > "$T/build/foo-2.0/bin/foo" || return 1
+    chmod +x "$T/build/foo-2.0/bin/foo" || return 1
+    tar -czf "$T/dist/foo2.tar.gz" -C "$T/build" foo-2.0 || return 1
+    _sha2=$(t_sha "$T/dist/foo2.tar.gz")
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t2.0\thttps://dl.test/foo2.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_sha2")"
+    t_url 'https://dl.test/foo2.tar.gz' "$T/dist/foo2.tar.gz"
+
+    t_belka update foo > "$T/upd" 2>&1 || return 1
+    t_belka switch > "$T/out" 2> "$T/err" || return 1
+    _cur=$(readlink "$T/prefix/current") || return 1
+    _d2=$T/prefix/$_cur/applications/belka-foo.desktop
+    [ -f "$_d2" ] || return 1
+    [ -f "$T/prefix/$_cur/applications/icons/foo.png" ] || return 1
+    t_line "$_d2" "Exec=$T/prefix/bin/foo" || return 1
+    t_line "$_d2" "Icon=$T/prefix/current/applications/icons/foo.png" || return 1
+    [ "$(readlink "$T/xdgdata/applications/belka-foo.desktop")" = "$_d2" ] || return 1
+    grep -q 'se conserva el anterior' "$T/err" || return 1
+}
+
 test_switch_migration() {
     T=$(t_sandbox)
     mkdir -p "$T/repo" "$T/dist" "$T/build"
@@ -2047,6 +2095,7 @@ t_run test_diff_no_changes
 t_run test_diff_changes
 t_run test_diff_prune
 t_run test_switch_desktop
+t_run test_switch_keeps_previous_desktop
 t_run test_switch_migration
 t_run test_switch_foreign_conflict
 t_run test_switch_prune

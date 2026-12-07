@@ -4,7 +4,7 @@
 # verify, dry-run, list/search/info (JSON), TUI fallback, resolucion de
 # fuente (local/URL/nombre), sync, TTL del cache y modo offline.
 
-BELKA_BIN=$(CDPATH= cd "$(dirname "$0")/../bin" && pwd)/belka
+BELKA_BIN=$(CDPATH='' cd "$(dirname "$0")/../bin" && pwd)/belka
 [ -f "$BELKA_BIN" ] || { echo "no se encuentra $BELKA_BIN" >&2; exit 2; }
 
 TESTS_RUN=0
@@ -202,6 +202,77 @@ test_update_and_rollback() {
     t_tm rollback foo || return 1
     t_eq "$(cat "$T/home/.local/belka/bin/foo")" 'version-1.0.0' || return 1
     t_eq "$(awk -F= '/^version=/ {print $2}' "$T/home/.local/share/belka/foo/manifest")" 1.0.0 || return 1
+}
+
+test_update_keeps_desktop() {
+    T=$(t_sandbox)
+    mkdir -p "$T/src/foo-1.0.0/bin" "$T/src/foo-1.0.0/share/applications" \
+        "$T/src/foo-1.0.0/share/icons/hicolor/512x512/apps"
+    printf '#!/bin/sh\necho v1\n' > "$T/src/foo-1.0.0/bin/foo" || return 1
+    chmod +x "$T/src/foo-1.0.0/bin/foo" || return 1
+    printf '[Desktop Entry]\nType=Application\nName=Foo App\nExec=foo\nIcon=foo\n' \
+        > "$T/src/foo-1.0.0/share/applications/foo.desktop" || return 1
+    printf '\211PNG\r\n\032\n' \
+        > "$T/src/foo-1.0.0/share/icons/hicolor/512x512/apps/foo.png" || return 1
+    tar -czf "$T/pkgs/foo-1.0.0.tar.gz" -C "$T/src" foo-1.0.0 || return 1
+    t_new_index > "$T/i1.tsv"
+    t_index_add "$T/i1.tsv" foo 1.0.0 "$T/pkgs/foo-1.0.0.tar.gz" 'Foo'
+    t_tm --index "$T/i1.tsv" install foo || return 1
+
+    _desk=$T/home/.local/share/applications/belka-foo.desktop
+    _icon=$T/home/.local/share/icons/hicolor/512x512/apps/foo.png
+    [ -f "$_desk" ] || return 1
+    [ -f "$_icon" ] || return 1
+    grep -qx 'Icon=foo' "$_desk" || return 1
+
+    # La version nueva trae el binario pero ningun .desktop ni icono.
+    mkdir -p "$T/src/foo-2.0.0/bin"
+    printf '#!/bin/sh\necho v2\n' > "$T/src/foo-2.0.0/bin/foo" || return 1
+    chmod +x "$T/src/foo-2.0.0/bin/foo" || return 1
+    tar -czf "$T/pkgs/foo-2.0.0.tar.gz" -C "$T/src" foo-2.0.0 || return 1
+    t_new_index > "$T/i2.tsv"
+    t_index_add "$T/i2.tsv" foo 2.0.0 "$T/pkgs/foo-2.0.0.tar.gz" 'Foo'
+
+    t_tm --index "$T/i2.tsv" update foo || return 1
+    t_eq "$(sed -n 's/^version=//p' "$T/home/.local/share/belka/foo/manifest")" 2.0.0 || return 1
+    [ -f "$_desk" ] || return 1
+    [ -f "$_icon" ] || return 1
+    t_eq "$(sed -n 's/^Exec=//p' "$_desk" | head -n 1 | tr -d '"')" \
+        "$T/home/.local/belka/bin/foo" || return 1
+    grep -qx 'Icon=foo' "$_desk" || return 1
+}
+
+test_update_rejects_noexec() {
+    T=$(t_sandbox)
+    mkdir -p "$T/src/foo-1.0.0/bin" "$T/src/foo-1.0.0/share/applications"
+    printf '#!/bin/sh\necho v1\n' > "$T/src/foo-1.0.0/bin/foo" || return 1
+    chmod +x "$T/src/foo-1.0.0/bin/foo" || return 1
+    printf '[Desktop Entry]\nType=Application\nName=Foo App\nExec=foo\nIcon=foo\n' \
+        > "$T/src/foo-1.0.0/share/applications/foo.desktop" || return 1
+    tar -czf "$T/pkgs/foo-1.0.0.tar.gz" -C "$T/src" foo-1.0.0 || return 1
+    t_new_index > "$T/i1.tsv"
+    t_index_add "$T/i1.tsv" foo 1.0.0 "$T/pkgs/foo-1.0.0.tar.gz" 'Foo'
+    t_tm --index "$T/i1.tsv" install foo || return 1
+    _desk=$T/home/.local/share/applications/belka-foo.desktop
+    [ -f "$_desk" ] || return 1
+
+    # La version nueva no trae ningun ejecutable: la actualizacion debe
+    # cancelarse y dejar intacta la version que funcionaba.
+    mkdir -p "$T/src/foo-2.0.0/share/doc/foo"
+    printf 'solo datos\n' > "$T/src/foo-2.0.0/share/doc/foo/readme" || return 1
+    tar -czf "$T/pkgs/foo-2.0.0.tar.gz" -C "$T/src" foo-2.0.0 || return 1
+    t_new_index > "$T/i2.tsv"
+    t_index_add "$T/i2.tsv" foo 2.0.0 "$T/pkgs/foo-2.0.0.tar.gz" 'Foo'
+
+    if t_tm --index "$T/i2.tsv" update foo > "$T/upd" 2>&1; then
+        printf 'la actualizacion sin ejecutables deberia abortar\n' >&2
+        return 1
+    fi
+    grep -q 'no tiene ejecutables' "$T/upd" || return 1
+    t_eq "$(sed -n 's/^version=//p' "$T/home/.local/share/belka/foo/manifest")" 1.0.0 || return 1
+    [ -x "$T/home/.local/belka/bin/foo" ] || return 1
+    [ -f "$_desk" ] || return 1
+    grep -qx 'Name=Foo App' "$_desk" || return 1
 }
 
 test_update_all_summary() {
@@ -425,6 +496,8 @@ for _t in \
     test_install_rollback \
     test_remove_ok \
     test_update_and_rollback \
+    test_update_keeps_desktop \
+    test_update_rejects_noexec \
     test_update_all_summary \
     test_verify \
     test_dry_run \

@@ -3225,6 +3225,51 @@ belka_dc_gen_build_from_resolved() {
                 _belka_dc_gbr_fail=1
                 break
             }
+            # Si la version nueva no trae acceso directo, conservar el de la
+            # generacion activa para que el lanzador no desaparezca.
+            if [ "$_belka_dc_gbr_term" != "Y" ] &&
+               [ ! -f "$_belka_dc_gbr_stage/applications/belka-$_belka_dc_gbr_name.desktop" ] &&
+               _belka_dc_gbr_prev=$(belka_dc_gen_current 2>/dev/null); then
+                _belka_dc_gbr_pdesk=$BELKA_DC_GENS/$_belka_dc_gbr_prev/applications/belka-$_belka_dc_gbr_name.desktop
+                if [ -f "$_belka_dc_gbr_pdesk" ]; then
+                    _belka_dc_gbr_keep=1
+                    _belka_dc_gbr_pexec=$(sed -n 's/^Exec=//p' \
+                        "$_belka_dc_gbr_pdesk" | head -n 1 | tr -d '"')
+                    case $_belka_dc_gbr_pexec in
+                        "$BELKA_PREFIX"/bin/*)
+                            _belka_dc_gbr_cmd=${_belka_dc_gbr_pexec##*/}
+                            [ -e "$_belka_dc_gbr_stage/bin/$_belka_dc_gbr_cmd" ] ||
+                                _belka_dc_gbr_keep=0
+                            ;;
+                        /*)
+                            [ -e "$_belka_dc_gbr_pexec" ] || _belka_dc_gbr_keep=0
+                            ;;
+                        *) _belka_dc_gbr_keep=0 ;;
+                    esac
+                    if [ "$_belka_dc_gbr_keep" -eq 1 ]; then
+                        if cp -p "$_belka_dc_gbr_pdesk" \
+                            "$_belka_dc_gbr_stage/applications/belka-$_belka_dc_gbr_name.desktop"; then
+                            _belka_dc_gbr_picon=$(sed -n 's/^Icon=//p' \
+                                "$_belka_dc_gbr_pdesk" | head -n 1)
+                            case $_belka_dc_gbr_picon in
+                                "$BELKA_PREFIX"/current/applications/icons/*)
+                                    _belka_dc_gbr_iconf=${_belka_dc_gbr_picon##*/}
+                                    if [ -f "$BELKA_DC_GENS/$_belka_dc_gbr_prev/applications/icons/$_belka_dc_gbr_iconf" ] &&
+                                       [ ! -e "$_belka_dc_gbr_stage/applications/icons/$_belka_dc_gbr_iconf" ]; then
+                                        mkdir -p "$_belka_dc_gbr_stage/applications/icons"
+                                        cp -p "$BELKA_DC_GENS/$_belka_dc_gbr_prev/applications/icons/$_belka_dc_gbr_iconf" \
+                                            "$_belka_dc_gbr_stage/applications/icons/$_belka_dc_gbr_iconf" || :
+                                    fi
+                                    ;;
+                            esac
+                            belka_log WARN "$_belka_dc_gbr_name: la version $_belka_dc_gbr_ver no trae acceso directo; se conserva el anterior"
+                        else
+                            _belka_dc_gbr_fail=1
+                        fi
+                    fi
+                fi
+            fi
+            [ "$_belka_dc_gbr_fail" -eq 0 ] || break
         fi
     done < "$BELKA_DC_DIR/resolved.tsv"
 
@@ -5142,7 +5187,64 @@ belka_perform_install() {
         return 0
     fi
 
+    # Actualizacion en sitio: la version anterior puede tener un acceso directo
+    # que la nueva no sepa regenerar. Se revisa antes de borrar nada y se
+    # guarda una copia para restaurarla al final si hiciera falta.
     _belka_p_state=$BELKA_STATE_DIR/$_belka_p_name
+    _belka_p_prev_desk=0
+    _belka_p_snap_dir=''
+    _belka_p_snap_list=''
+    if [ "$BELKA_FORCE" -eq 1 ] && [ -f "$_belka_p_state/files" ]; then
+        while IFS= read -r _belka_p_snap_f; do
+            case $_belka_p_snap_f in
+                */applications/belka-*.desktop)
+                    [ -f "$_belka_p_snap_f" ] && _belka_p_prev_desk=1
+                    ;;
+            esac
+        done < "$_belka_p_state/files"
+
+        # Si antes habia acceso directo y la version nueva no trae ningun
+        # ejecutable, se cancela la actualizacion para no dejar el lanzador
+        # roto ni perder el paquete que funcionaba.
+        if [ "$_belka_p_prev_desk" -eq 1 ] && [ "$_belka_p_term" != "Y" ]; then
+            _belka_p_new_exec=0
+            while IFS= read -r _belka_p_snap_f; do
+                [ -n "$_belka_p_snap_f" ] || continue
+                if [ -x "$_belka_p_staging/$_belka_p_snap_f" ]; then
+                    _belka_p_new_exec=1
+                    break
+                fi
+            done < "$_belka_p_list"
+            if [ "$_belka_p_new_exec" -eq 0 ]; then
+                belka_log ERROR "$_belka_p_name: la version $_belka_p_version no tiene ejecutables; se conserva la version instalada"
+                rm -rf "$_belka_p_staging"
+                return $BELKA_EX_INSTALL
+            fi
+        fi
+
+        _belka_p_snap_dir=$BELKA_TMPDIR/snap.$$
+        if mkdir -p "$_belka_p_snap_dir" 2>/dev/null; then
+            _belka_p_snap_list=$BELKA_TMPDIR/snap.$$.list
+            : > "$_belka_p_snap_list"
+            _belka_p_snap_n=0
+            while IFS= read -r _belka_p_snap_f; do
+                case $_belka_p_snap_f in
+                    /*/applications/belka-*.desktop|/*/icons/hicolor/*/apps/*) ;;
+                    *) continue ;;
+                esac
+                [ -f "$_belka_p_snap_f" ] || continue
+                _belka_p_snap_n=$((_belka_p_snap_n + 1))
+                cp -p "$_belka_p_snap_f" "$_belka_p_snap_dir/$_belka_p_snap_n" \
+                    2>/dev/null || continue
+                printf '%s\t%s\n' "$_belka_p_snap_n" "$_belka_p_snap_f" \
+                    >> "$_belka_p_snap_list"
+            done < "$_belka_p_state/files"
+        else
+            _belka_p_snap_dir=''
+            _belka_p_snap_list=''
+        fi
+    fi
+
     if [ -f "$_belka_p_state/manifest" ]; then
         if [ "$BELKA_FORCE" -eq 1 ]; then
             belka_log STEP "Reinstalando $_belka_p_name (modo force)..."
@@ -5428,6 +5530,47 @@ EOF2
             fi
         fi
     fi
+
+    # Restaura accesos directos/iconos que la version nueva no regenero.
+    if [ -n "${_belka_p_snap_list:-}" ] && [ -s "$_belka_p_snap_list" ] &&
+       [ "$_belka_p_term" != "Y" ]; then
+        while IFS=$BELKA_TAB read -r _belka_p_snap_n _belka_p_snap_f; do
+            [ -n "$_belka_p_snap_f" ] || continue
+            if [ -e "$_belka_p_snap_f" ] || [ -L "$_belka_p_snap_f" ]; then
+                continue
+            fi
+            case $_belka_p_snap_f in
+                */applications/belka-*.desktop)
+                    _belka_p_snap_exec=$(sed -n 's/^Exec=//p' \
+                        "$_belka_p_snap_dir/$_belka_p_snap_n" 2>/dev/null |
+                        head -n 1 | tr -d '"')
+                    case $_belka_p_snap_exec in
+                        /*) [ -e "$_belka_p_snap_exec" ] || continue ;;
+                    esac
+                    ;;
+            esac
+            mkdir -p "$(dirname "$_belka_p_snap_f")" 2>/dev/null || :
+            if cp -p "$_belka_p_snap_dir/$_belka_p_snap_n" "$_belka_p_snap_f" \
+                2>/dev/null; then
+                printf '%s\n' "$_belka_p_snap_f" >> "$_belka_p_state/files"
+                belka_log WARN "$_belka_p_name: se conserva el acceso directo anterior"
+                case $_belka_p_snap_f in
+                    */icons/hicolor/*/apps/*)
+                        if [ -n "${_belka_desk_file:-}" ] &&
+                           [ -f "$_belka_desk_file" ] &&
+                           ! grep -q '^Icon=' "$_belka_desk_file"; then
+                            _belka_p_snap_ib=${_belka_p_snap_f##*/}
+                            _belka_p_snap_ib=${_belka_p_snap_ib%.*}
+                            printf 'Icon=%s\n' "$_belka_p_snap_ib" \
+                                >> "$_belka_desk_file"
+                        fi
+                        ;;
+                esac
+            fi
+        done < "$_belka_p_snap_list"
+    fi
+    [ -n "${_belka_p_snap_dir:-}" ] && rm -rf "$_belka_p_snap_dir"
+    [ -n "${_belka_p_snap_list:-}" ] && rm -f "$_belka_p_snap_list"
 
     belka_log SUCCESS "Paquete '$_belka_p_name' instalado y listo para usar."
     return 0
