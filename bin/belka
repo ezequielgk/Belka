@@ -1835,6 +1835,173 @@ belka_dc_asset_is_installable() {
     esac
 }
 
+# Detecta la libc del sistema. Prioriza ldd y, si no alcanza, busca el loader.
+belka_dc_system_libc() {
+    _belka_dc_sl_out=$(ldd --version 2>/dev/null | head -n 1)
+    if printf '%s\n' "$_belka_dc_sl_out" | grep -qi musl; then
+        printf 'musl\n'
+        return 0
+    fi
+    if printf '%s\n' "$_belka_dc_sl_out" | grep -qi 'gnu libc\|glibc'; then
+        printf 'glibc\n'
+        return 0
+    fi
+    for _belka_dc_sl_f in /lib/ld-musl-* /usr/lib/ld-musl-*; do
+        if [ -e "$_belka_dc_sl_f" ]; then
+            printf 'musl\n'
+            return 0
+        fi
+    done
+    printf 'glibc\n'
+}
+
+belka_dc_asset_is_tarball() {
+    case $1 in
+        *.tar.gz|*.tar.xz|*.tar.bz2|*.tar.zst|*.tgz|*.txz|*.tbz2|*.tzst)
+            return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+belka_dc_asset_is_appimage() {
+    case $1 in
+        *.appimage) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+belka_dc_asset_count() {
+    _belka_dc_ac_n=$(wc -l < "$1" 2>/dev/null | tr -d ' \t')
+    printf '%s\n' "${_belka_dc_ac_n:-0}"
+}
+
+# Desempate 1: en Linux glibc preferir gnu; en musl preferir musl.
+# Los assets que no mencionan libc se conservan para seguir desempatando.
+belka_dc_tiebreak_libc() {
+    _belka_dc_tbl_file=$1
+    _belka_dc_tbl_musl=0
+    _belka_dc_tbl_gnu=0
+    while IFS=$BELKA_TAB read -r _belka_dc_tbl_n _belka_dc_tbl_u; do
+        [ -n "$_belka_dc_tbl_n" ] || continue
+        _belka_dc_tbl_l=$(printf '%s' "$_belka_dc_tbl_n" |
+            tr '[:upper:]' '[:lower:]')
+        case $_belka_dc_tbl_l in
+            *musl*) _belka_dc_tbl_musl=1 ;;
+        esac
+        case $_belka_dc_tbl_l in
+            *gnu*) _belka_dc_tbl_gnu=1 ;;
+        esac
+    done < "$_belka_dc_tbl_file"
+    [ "$_belka_dc_tbl_musl" -eq 1 ] && [ "$_belka_dc_tbl_gnu" -eq 1 ] ||
+        return 0
+
+    _belka_dc_tbl_pref=$(belka_dc_system_libc)
+    _belka_dc_tbl_tmp=$BELKA_TMPDIR/tie-libc.$$
+    : > "$_belka_dc_tbl_tmp"
+    while IFS=$BELKA_TAB read -r _belka_dc_tbl_n _belka_dc_tbl_u; do
+        [ -n "$_belka_dc_tbl_n" ] || continue
+        _belka_dc_tbl_l=$(printf '%s' "$_belka_dc_tbl_n" |
+            tr '[:upper:]' '[:lower:]')
+        case $_belka_dc_tbl_l in
+            *musl*)
+                [ "$_belka_dc_tbl_pref" = musl ] || continue
+                ;;
+            *gnu*)
+                [ "$_belka_dc_tbl_pref" = glibc ] || continue
+                ;;
+        esac
+        printf '%s\t%s\n' "$_belka_dc_tbl_n" "$_belka_dc_tbl_u" \
+            >> "$_belka_dc_tbl_tmp"
+    done < "$_belka_dc_tbl_file"
+    mv -f "$_belka_dc_tbl_tmp" "$_belka_dc_tbl_file"
+}
+
+# Desempate 2: si hay tarball y AppImage para la misma arquitectura y SO,
+# preferimos el tarball (no depende de FUSE y se extrae igual en cualquier lado).
+belka_dc_tiebreak_format() {
+    _belka_dc_tbf_file=$1
+    _belka_dc_tbf_tar=0
+    _belka_dc_tbf_app=0
+    while IFS=$BELKA_TAB read -r _belka_dc_tbf_n _belka_dc_tbf_u; do
+        [ -n "$_belka_dc_tbf_n" ] || continue
+        _belka_dc_tbf_l=$(printf '%s' "$_belka_dc_tbf_n" |
+            tr '[:upper:]' '[:lower:]')
+        belka_dc_asset_is_tarball "$_belka_dc_tbf_l" &&
+            _belka_dc_tbf_tar=1
+        belka_dc_asset_is_appimage "$_belka_dc_tbf_l" &&
+            _belka_dc_tbf_app=1
+    done < "$_belka_dc_tbf_file"
+    [ "$_belka_dc_tbf_tar" -eq 1 ] && [ "$_belka_dc_tbf_app" -eq 1 ] ||
+        return 0
+
+    _belka_dc_tbf_tmp=$BELKA_TMPDIR/tie-format.$$
+    : > "$_belka_dc_tbf_tmp"
+    while IFS=$BELKA_TAB read -r _belka_dc_tbf_n _belka_dc_tbf_u; do
+        [ -n "$_belka_dc_tbf_n" ] || continue
+        _belka_dc_tbf_l=$(printf '%s' "$_belka_dc_tbf_n" |
+            tr '[:upper:]' '[:lower:]')
+        belka_dc_asset_is_tarball "$_belka_dc_tbf_l" || continue
+        printf '%s\t%s\n' "$_belka_dc_tbf_n" "$_belka_dc_tbf_u" \
+            >> "$_belka_dc_tbf_tmp"
+    done < "$_belka_dc_tbf_file"
+    mv -f "$_belka_dc_tbf_tmp" "$_belka_dc_tbf_file"
+}
+
+# Desempate 3: entre tarballs, preferir xz/zst sobre gz solo si queda un unico
+# candidato sin gz. Si quedan varios, se aborta en vez de elegir por azar.
+belka_dc_tiebreak_compression() {
+    _belka_dc_tbc_file=$1
+    _belka_dc_tbc_gz=0
+    _belka_dc_tbc_better=0
+    while IFS=$BELKA_TAB read -r _belka_dc_tbc_n _belka_dc_tbc_u; do
+        [ -n "$_belka_dc_tbc_n" ] || continue
+        _belka_dc_tbc_l=$(printf '%s' "$_belka_dc_tbc_n" |
+            tr '[:upper:]' '[:lower:]')
+        case $_belka_dc_tbc_l in
+            *.tar.gz|*.tgz) _belka_dc_tbc_gz=1 ;;
+        esac
+        case $_belka_dc_tbc_l in
+            *.tar.xz|*.txz|*.tar.zst|*.tzst) _belka_dc_tbc_better=1 ;;
+        esac
+    done < "$_belka_dc_tbc_file"
+    [ "$_belka_dc_tbc_gz" -eq 1 ] && [ "$_belka_dc_tbc_better" -eq 1 ] ||
+        return 0
+
+    _belka_dc_tbc_tmp=$BELKA_TMPDIR/tie-compression.$$
+    : > "$_belka_dc_tbc_tmp"
+    while IFS=$BELKA_TAB read -r _belka_dc_tbc_n _belka_dc_tbc_u; do
+        [ -n "$_belka_dc_tbc_n" ] || continue
+        _belka_dc_tbc_l=$(printf '%s' "$_belka_dc_tbc_n" |
+            tr '[:upper:]' '[:lower:]')
+        case $_belka_dc_tbc_l in
+            *.tar.gz|*.tgz) continue ;;
+        esac
+        printf '%s\t%s\n' "$_belka_dc_tbc_n" "$_belka_dc_tbc_u" \
+            >> "$_belka_dc_tbc_tmp"
+    done < "$_belka_dc_tbc_file"
+    _belka_dc_tbc_count=$(belka_dc_asset_count "$_belka_dc_tbc_tmp")
+    if [ "$_belka_dc_tbc_count" -eq 1 ]; then
+        mv -f "$_belka_dc_tbc_tmp" "$_belka_dc_tbc_file"
+    else
+        rm -f "$_belka_dc_tbc_tmp"
+    fi
+}
+
+# Aplica los desempates en orden y deja en el archivo los candidatos que
+# siguen empatados. El llamador decide si quedo uno o hay que abortar.
+belka_dc_asset_tiebreak() {
+    _belka_dc_tb_file=$1
+    _belka_dc_tb_count=$(belka_dc_asset_count "$_belka_dc_tb_file")
+    [ "$_belka_dc_tb_count" -gt 1 ] || return 0
+    belka_dc_tiebreak_libc "$_belka_dc_tb_file"
+    _belka_dc_tb_count=$(belka_dc_asset_count "$_belka_dc_tb_file")
+    [ "$_belka_dc_tb_count" -gt 1 ] || return 0
+    belka_dc_tiebreak_format "$_belka_dc_tb_file"
+    _belka_dc_tb_count=$(belka_dc_asset_count "$_belka_dc_tb_file")
+    [ "$_belka_dc_tb_count" -gt 1 ] || return 0
+    belka_dc_tiebreak_compression "$_belka_dc_tb_file"
+}
+
 # Elige el unico asset que coincide con arquitectura y SO. Si hay varios
 # candidatos igual de buenos, deja la lista en $6 y devuelve 3.
 belka_dc_asset_pick_default() {
@@ -1879,13 +2046,20 @@ belka_dc_asset_pick_default() {
             printf '%s\t%s\n' "$_belka_dc_apd_n" "$_belka_dc_apd_u" \
                 >> "$_belka_dc_apd_cand"
         done < "$_belka_dc_apd_file"
-        _belka_dc_apd_count=$(wc -l < "$_belka_dc_apd_cand" | tr -d ' \t')
-        if [ "${_belka_dc_apd_count:-0}" -gt 0 ]; then
+        _belka_dc_apd_count=$(belka_dc_asset_count "$_belka_dc_apd_cand")
+        if [ "$_belka_dc_apd_count" -gt 0 ]; then
             if [ "$_belka_dc_apd_count" -eq 1 ]; then
                 cat "$_belka_dc_apd_cand"
                 return 0
             fi
-            return 3
+            belka_dc_asset_tiebreak "$_belka_dc_apd_cand"
+            _belka_dc_apd_count=$(belka_dc_asset_count "$_belka_dc_apd_cand")
+            if [ "$_belka_dc_apd_count" -eq 1 ]; then
+                cat "$_belka_dc_apd_cand"
+                return 0
+            fi
+            [ "$_belka_dc_apd_count" -gt 1 ] && return 3
+            return 1
         fi
         _belka_dc_apd_pass=$((_belka_dc_apd_pass + 1))
     done
@@ -1918,13 +2092,20 @@ belka_dc_asset_pick() {
                     ;;
             esac
         done < "$_belka_dc_ap_file"
-        _belka_dc_ap_count=$(wc -l < "$_belka_dc_ap_cand" | tr -d ' \t')
-        [ "${_belka_dc_ap_count:-0}" -gt 0 ] || return 2
+        _belka_dc_ap_count=$(belka_dc_asset_count "$_belka_dc_ap_cand")
+        [ "$_belka_dc_ap_count" -gt 0 ] || return 2
         if [ "$_belka_dc_ap_count" -eq 1 ]; then
             cat "$_belka_dc_ap_cand"
             return 0
         fi
-        return 3
+        belka_dc_asset_tiebreak "$_belka_dc_ap_cand"
+        _belka_dc_ap_count=$(belka_dc_asset_count "$_belka_dc_ap_cand")
+        if [ "$_belka_dc_ap_count" -eq 1 ]; then
+            cat "$_belka_dc_ap_cand"
+            return 0
+        fi
+        [ "$_belka_dc_ap_count" -gt 1 ] && return 3
+        return 2
     fi
 
     belka_dc_asset_pick_default "$_belka_dc_ap_file" "$_belka_dc_ap_arch" \
@@ -2005,10 +2186,10 @@ belka_dc_external_github() {
     _belka_dc_eg_rc=$?
     if [ "$_belka_dc_eg_rc" -eq 3 ]; then
         belka_log ERROR "external.$_belka_dc_eg_name: hay varios archivos candidatos en el release $_belka_dc_eg_tag"
-        belka_log ERROR "  elegí uno con asset = \"...\" en belka.toml:"
+        belka_log ERROR "  elegí uno y agregalo a belka.toml:"
         while IFS=$BELKA_TAB read -r _belka_dc_eg_cn _belka_dc_eg_cu; do
             [ -n "$_belka_dc_eg_cn" ] || continue
-            belka_log ERROR "    $_belka_dc_eg_cn"
+            belka_log ERROR "    asset = \"$_belka_dc_eg_cn\""
         done < "$_belka_dc_eg_cand"
         return $BELKA_EX_USAGE
     fi

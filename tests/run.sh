@@ -77,8 +77,12 @@ else
     exec /usr/bin/uname "$@"
 fi
 EOF
+    cat > "$_t_dir/fakebin/ldd" <<'EOF'
+#!/bin/sh
+printf '%s\n' 'ldd (GNU libc) 2.39'
+EOF
     chmod +x "$_t_dir/fakebin/curl" "$_t_dir/fakebin/wget" \
-        "$_t_dir/fakebin/uname"
+        "$_t_dir/fakebin/uname" "$_t_dir/fakebin/ldd"
     printf '%s\n' "$_t_dir"
 }
 
@@ -1219,7 +1223,6 @@ test_asset_pick_real_release() {
     {
         printf '[external.ripgrep]\n'
         printf 'source = "github:BurntSushi/ripgrep"\n'
-        printf 'asset = "ripgrep-*-x86_64-unknown-linux-gnu.tar.gz"\n'
         printf 'bin = ["rg"]\n'
     } | t_toml || return 1
 
@@ -1232,26 +1235,28 @@ test_asset_pick_real_release() {
     [ ! -e "$T/xdg/belka/belka.lock" ]
 }
 
-test_asset_pick_real_tie_aborts() {
+test_asset_pick_real_tiebreaks() {
     T=$(t_sandbox)
-    mkdir -p "$T/repo" "$T/dist"
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    t_tar_pkg "$T/build" nvim-linux-x86_64 nvim \
+        "$T/dist/nvim.tar.gz" || return 1
+    t_tar_pkg "$T/build" obsidian-1.15.1 obsidian \
+        "$T/dist/obsidian.tar.gz" || return 1
+
     t_url 'https://api.github.com/repos/neovim/neovim/releases/latest' \
         "$ROOT/tests/fixtures/neovim-v0.12.7.json"
+    t_url 'https://github.com/neovim/neovim/releases/download/v0.12.7/nvim-linux-x86_64.tar.gz' \
+        "$T/dist/nvim.tar.gz"
     {
         printf '[external.nvim]\n'
         printf 'source = "github:neovim/neovim"\n'
         printf 'bin = ["nvim"]\n'
     } | t_toml || return 1
 
-    if t_belka __dc-resolve > "$T/out" 2> "$T/err"; then
-        printf 'neovim: se esperaba un empate de assets\n' >&2
-        return 1
-    fi
-    grep -q 'varios archivos candidatos' "$T/err" || return 1
-    grep -q 'nvim-linux-x86_64.appimage' "$T/err" || return 1
-    grep -q 'nvim-linux-x86_64.tar.gz' "$T/err" || return 1
-    if grep -qE '\.msi|\.zip|\.zsync|macos|win' "$T/err"; then
-        printf 'neovim: se listaron assets no instalables o de otro SO\n' >&2
+    t_belka __dc-resolve > "$T/out" 2> "$T/err" || return 1
+    grep -q 'nvim-linux-x86_64.tar.gz' "$T/out" || return 1
+    if grep -q 'nvim-linux-x86_64.appimage' "$T/out"; then
+        printf 'neovim: se prefirio AppImage sobre tarball\n' >&2
         return 1
     fi
     [ ! -e "$T/xdg/belka/belka.lock" ] || return 1
@@ -1259,21 +1264,149 @@ test_asset_pick_real_tie_aborts() {
     : > "$T/fakehttp/map"
     t_url 'https://api.github.com/repos/obsidianmd/obsidian-releases/releases/latest' \
         "$ROOT/tests/fixtures/obsidian-v1.15.1.json"
+    t_url 'https://github.com/obsidianmd/obsidian-releases/releases/download/v1.15.1/obsidian-1.15.1.tar.gz' \
+        "$T/dist/obsidian.tar.gz"
     {
         printf '[external.obsidian]\n'
         printf 'source = "github:obsidianmd/obsidian-releases"\n'
         printf 'bin = ["obsidian"]\n'
     } | t_toml || return 1
 
+    t_belka __dc-resolve > "$T/out" 2> "$T/err" || return 1
+    grep -q 'obsidian-1.15.1.tar.gz' "$T/out" || return 1
+    if grep -q 'AppImage' "$T/out"; then
+        printf 'obsidian: se prefirio AppImage sobre tarball\n' >&2
+        return 1
+    fi
+    [ ! -e "$T/xdg/belka/belka.lock" ]
+}
+
+test_asset_pick_musl_prefers_musl() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    cat > "$T/fakebin/ldd" <<'EOF'
+#!/bin/sh
+printf '%s\n' 'musl libc (x86_64)'
+EOF
+    chmod +x "$T/fakebin/ldd"
+    t_tar_pkg "$T/build" ripgrep-16.0.0-x86_64-unknown-linux-musl rg \
+        "$T/dist/rg-musl.tar.gz" || return 1
+    t_url 'https://api.github.com/repos/BurntSushi/ripgrep/releases/latest' \
+        "$ROOT/tests/fixtures/ripgrep-16.0.0.json"
+    t_url 'https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz' \
+        "$T/dist/rg-musl.tar.gz"
+    {
+        printf '[external.ripgrep]\n'
+        printf 'source = "github:BurntSushi/ripgrep"\n'
+        printf 'bin = ["rg"]\n'
+    } | t_toml || return 1
+
+    t_belka __dc-resolve > "$T/out" 2> "$T/err" || return 1
+    grep -q 'ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz' "$T/out" || return 1
+    if grep -q 'unknown-linux-gnu' "$T/out"; then
+        printf 'en musl se prefirio el asset gnu\n' >&2
+        return 1
+    fi
+    [ ! -e "$T/xdg/belka/belka.lock" ]
+}
+
+test_asset_pick_compression_tiebreak() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    t_tar_pkg "$T/build" tool-1.0-x86_64-linux tool \
+        "$T/dist/tool.tar.xz" || return 1
+    cat > "$T/repo/release.json" <<'EOF'
+{
+  "tag_name": "v1.0",
+  "assets": [
+    { "name": "tool-1.0-x86_64-linux.tar.gz", "browser_download_url": "https://dl.test/tool.tar.gz" },
+    { "name": "tool-1.0-x86_64-linux.tar.xz", "browser_download_url": "https://dl.test/tool.tar.xz" }
+  ]
+}
+EOF
+    t_url 'https://api.github.com/repos/acme/tool/releases/latest' \
+        "$T/repo/release.json"
+    t_url 'https://dl.test/tool.tar.xz' "$T/dist/tool.tar.xz"
+    {
+        printf '[external.tool]\n'
+        printf 'source = "github:acme/tool"\n'
+        printf 'bin = ["tool"]\n'
+    } | t_toml || return 1
+
+    t_belka __dc-resolve > "$T/out" 2> "$T/err" || return 1
+    grep -q 'tool-1.0-x86_64-linux.tar.xz' "$T/out" || return 1
+    if grep -q 'tool-1.0-x86_64-linux.tar.gz' "$T/out"; then
+        printf 'se prefirio tar.gz sobre tar.xz\n' >&2
+        return 1
+    fi
+
+    # Con mas de un tarball sin gz, el empate sigue y hay que abortar.
+    : > "$T/fakehttp/map"
+    cat > "$T/repo/release.json" <<'EOF'
+{
+  "tag_name": "v1.1",
+  "assets": [
+    { "name": "tool-1.1-x86_64-linux.tar.gz", "browser_download_url": "https://dl.test/tool11.tar.gz" },
+    { "name": "tool-1.1-x86_64-linux.tar.xz", "browser_download_url": "https://dl.test/tool11.tar.xz" },
+    { "name": "tool-1.1-x86_64-linux.tar.zst", "browser_download_url": "https://dl.test/tool11.tar.zst" }
+  ]
+}
+EOF
+    t_url 'https://api.github.com/repos/acme/tool/releases/latest' \
+        "$T/repo/release.json"
+
     if t_belka __dc-resolve > "$T/out" 2> "$T/err"; then
-        printf 'obsidian: se esperaba un empate de assets\n' >&2
+        printf 'se eligio un asset con dos tarballs sin gz empatados\n' >&2
         return 1
     fi
     grep -q 'varios archivos candidatos' "$T/err" || return 1
-    grep -q 'Obsidian-1.15.1.AppImage' "$T/err" || return 1
-    grep -q 'obsidian-1.15.1.tar.gz' "$T/err" || return 1
-    if grep -qE '\.deb|\.apk|\.dmg|\.exe|\.asar\.gz|arm64' "$T/err"; then
-        printf 'obsidian: se listaron assets no instalables o de otra arquitectura\n' >&2
+    grep -q 'tool-1.1-x86_64-linux.tar.xz' "$T/err" || return 1
+    grep -q 'tool-1.1-x86_64-linux.tar.zst' "$T/err" || return 1
+    [ ! -e "$T/xdg/belka/belka.lock" ]
+}
+
+test_asset_pick_tie_still_aborts() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    cat > "$T/repo/release.json" <<'EOF'
+{
+  "tag_name": "v1.0",
+  "assets": [
+    { "name": "tool-1.0-x86_64-linux-a.tar.gz", "browser_download_url": "https://dl.test/a.tar.gz" },
+    { "name": "tool-1.0-x86_64-linux-b.tar.gz", "browser_download_url": "https://dl.test/b.tar.gz" }
+  ]
+}
+EOF
+    t_url 'https://api.github.com/repos/acme/tool/releases/latest' \
+        "$T/repo/release.json"
+    {
+        printf '[external.tool]\n'
+        printf 'source = "github:acme/tool"\n'
+        printf 'bin = ["tool"]\n'
+    } | t_toml || return 1
+
+    if t_belka __dc-resolve > "$T/out" 2> "$T/err"; then
+        printf 'se esperaba un empate entre dos tarballs del mismo formato\n' >&2
+        return 1
+    fi
+    grep -q 'varios archivos candidatos' "$T/err" || return 1
+    grep -qF 'asset = "tool-1.0-x86_64-linux-a.tar.gz"' "$T/err" || return 1
+    grep -qF 'asset = "tool-1.0-x86_64-linux-b.tar.gz"' "$T/err" || return 1
+    [ ! -e "$T/xdg/belka/belka.lock" ] || return 1
+
+    # La linea sugerida sirve tal cual para salir del empate.
+    t_tar_pkg "$T/build" tool-a tool "$T/dist/a.tar.gz" || return 1
+    t_url 'https://dl.test/a.tar.gz' "$T/dist/a.tar.gz"
+    {
+        printf '[external.tool]\n'
+        printf 'source = "github:acme/tool"\n'
+        printf 'asset = "tool-1.0-x86_64-linux-a.tar.gz"\n'
+        printf 'bin = ["tool"]\n'
+    } | t_toml || return 1
+    t_belka __dc-resolve > "$T/out" 2> "$T/err" || return 1
+    grep -q 'tool-1.0-x86_64-linux-a.tar.gz' "$T/out" || return 1
+    if grep -q 'tool-1.0-x86_64-linux-b.tar.gz' "$T/out"; then
+        printf 'el asset explicito no se respeto\n' >&2
         return 1
     fi
     [ ! -e "$T/xdg/belka/belka.lock" ]
@@ -1905,7 +2038,10 @@ t_run test_rebuild_hash_mismatch
 t_run test_rebuild_external
 t_run test_rebuild_external_update
 t_run test_asset_pick_real_release
-t_run test_asset_pick_real_tie_aborts
+t_run test_asset_pick_real_tiebreaks
+t_run test_asset_pick_musl_prefers_musl
+t_run test_asset_pick_compression_tiebreak
+t_run test_asset_pick_tie_still_aborts
 t_run test_asset_pick_ignores_uninstallable
 t_run test_diff_no_changes
 t_run test_diff_changes
