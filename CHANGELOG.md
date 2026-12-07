@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.1.1
+
+### Correcciones
+
+- `belka update` ya no elimina el lanzador (`.desktop`) ni el icono de un
+  paquete cuando la versión nueva no los incluye: se conservan los anteriores.
+- Si la versión nueva no trae ningún ejecutable, la actualización se cancela y
+  se mantiene la versión instalada, en lugar de borrar el binario y reportar
+  éxito.
+- En modo declarativo, `belka switch` reutiliza el `.desktop` y el icono de la
+  generación activa si la versión nueva no los trae.
+
 ## 2.1.0
 
 ### Modo declarativo
