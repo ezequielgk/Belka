@@ -176,6 +176,7 @@ restic	restic/restic	restic_.*_dragonfly_amd64\.bz2	Fast, secure, efficient back
 ripgrep	BurntSushi/ripgrep	ripgrep-.*_64-unknown-linux-musl\.tar\.gz	ripgrep recursively searches directories for a regex pattern while respecting your gitignore	ripgrep	Utility	N
 rmpc	https://github.com/mierak/rmpc	rmpc-v.*_64-unknown-linux-gnu\.tar\.gz$	A modern, configurable, terminal based MPD Client with album art support via various terminal image protocols	rmpc	Utility	Y
 ruff	astral-sh/ruff	ruff-x86_64-unknown-linux-gnu\.tar\.gz	An extremely fast Python linter and code formatter, written in Rust.	ruff	Development	N
+ruffle	https://github.com/ruffle-rs/ruffle	ruffle-.*_64\.tar\.gz$	A Flash Player emulator written in Rust	ruffle	Game	N
 s5cmd	peak/s5cmd	s5cmd_.*_Linux-64bit\.tar\.gz	Parallel S3 and local filesystem execution tool.	s5cmd	Utility	N
 sad	ms-jpq/sad	x86_64-unknown-linux-gnu\.zip	CLI search and replace | Space Age seD	sad	Utility	Y
 scrcpy	Genymobile/scrcpy	scrcpy-linux-x86_64-v.*\.tar\.gz	Display and control your Android device	scrcpy	Utility	N
