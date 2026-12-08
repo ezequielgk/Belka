@@ -1994,6 +1994,107 @@ test_update_declarative() {
     [ -x "$T/prefix/current/bin/bar" ]
 }
 
+test_import_external_ordering() {
+    T=$(t_sandbox)
+    mkdir -p "$T/state/aaa-detail" "$T/state/zzz-simple"
+    printf 'kind\texternal\nsource\tgithub:acme/aaa\nversion\tv1.0\nsha256\t%s\nurl\thttps://dl.test/aaa.tar.gz\nexec\taaa\n' \
+        "$SHA_A" > "$T/state/aaa-detail/.origin" || return 1
+    printf 'name=zzz-simple\nversion=1.0\nurl=https://dl.example/zzz.tar.gz\nsha256=%s\ntarball=zzz.tar.gz\ntype=tar\n' \
+        "$SHA_B" > "$T/state/zzz-simple/manifest" || return 1
+
+    t_belka import > /dev/null 2>&1 || return 1
+    t_belka __dc-dump > "$T/out" 2>&1 || return 1
+    grep -q "^external$(printf '\t')aaa-detail$(printf '\t')" "$T/out" || return 1
+    grep -q "^external$(printf '\t')zzz-simple$(printf '\t')https://dl.example/zzz.tar.gz" "$T/out" || return 1
+    if grep -q "^external$(printf '\t')aaa-detail.zzz-simple" "$T/out"; then
+        printf 'zzz-simple quedo anidado dentro de aaa-detail\n' >&2
+        return 1
+    fi
+}
+
+test_import_local_path() {
+    T=$(t_sandbox)
+    mkdir -p "$T/state/mytool" "$T/state/filetool" "$T/dl"
+    printf '#!/bin/sh\nexit 0\n' > "$T/dl/mytool.tar.gz" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$T/dl/filetool.tar.gz" || return 1
+    _sha1=$(t_sha "$T/dl/mytool.tar.gz")
+    _sha2=$(t_sha "$T/dl/filetool.tar.gz")
+    printf 'name=mytool\nversion=local\nurl=%s\nsha256=%s\ntarball=mytool.tar.gz\ntype=tar\n' \
+        "$T/dl/mytool.tar.gz" "$_sha1" > "$T/state/mytool/manifest" || return 1
+    printf 'name=filetool\nversion=local\nurl=file://%s\nsha256=%s\ntarball=filetool.tar.gz\ntype=tar\n' \
+        "$T/dl/filetool.tar.gz" "$_sha2" > "$T/state/filetool/manifest" || return 1
+
+    t_belka import > /dev/null 2>&1 || return 1
+    _toml=$T/xdg/belka/belka.toml
+    grep -q '^\[local\]$' "$_toml" || return 1
+    t_line "$_toml" "mytool = \"$T/dl/mytool.tar.gz\"" || return 1
+    t_line "$_toml" "filetool = \"$T/dl/filetool.tar.gz\"" || return 1
+    t_belka __dc-dump > "$T/out" 2>&1 || return 1
+    grep -q "^local$(printf '\t')mytool$(printf '\t')" "$T/out" || return 1
+    grep -q "^local$(printf '\t')filetool$(printf '\t')" "$T/out" || return 1
+    if grep -q "^external$(printf '\t')mytool" "$T/out"; then
+        printf 'mytool deberia figurar en [local], no en [external]\n' >&2
+        return 1
+    fi
+}
+
+test_import_local_missing_cache() {
+    T=$(t_sandbox)
+    mkdir -p "$T/state/mytool" "$T/dl" "$T/cache/dc/blobs"
+    printf '#!/bin/sh\nexit 0\n' > "$T/dl/mytool.tar.gz" || return 1
+    _sha=$(t_sha "$T/dl/mytool.tar.gz")
+    cp "$T/dl/mytool.tar.gz" "$T/cache/dc/blobs/$_sha-mytool.tar.gz" || return 1
+    printf 'name=mytool\nversion=local\nurl=%s\nsha256=%s\ntarball=mytool.tar.gz\ntype=tar\n' \
+        "$T/dl/mytool.tar.gz" "$_sha" > "$T/state/mytool/manifest" || return 1
+    rm -f "$T/dl/mytool.tar.gz"
+
+    t_belka import > /dev/null 2>&1 || return 1
+    t_line "$T/xdg/belka/belka.toml" \
+        "mytool = \"$T/cache/dc/blobs/$_sha-mytool.tar.gz\"" || return 1
+}
+
+test_local_missing_uses_store() {
+    T=$(t_sandbox)
+    mkdir -p "$T/build/tool-1.0/bin"
+    printf '#!/bin/sh\nexit 0\n' > "$T/build/tool-1.0/bin/tool" || return 1
+    chmod +x "$T/build/tool-1.0/bin/tool" || return 1
+    tar -czf "$T/tool-1.0.tar.gz" -C "$T/build" tool-1.0 || return 1
+    {
+        printf 'packages = [\n  "tool",\n]\n'
+        printf '[local]\ntool = "%s"\n' "$T/tool-1.0.tar.gz"
+    } | t_toml || return 1
+
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -x "$T/prefix/current/bin/tool" ] || return 1
+    rm -f "$T/tool-1.0.tar.gz"
+
+    t_belka diff > "$T/out" 2> "$T/err" || return 1
+    t_line "$T/out" 'sin cambios' || return 1
+    grep -q 'se usa la copia guardada' "$T/err" || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -x "$T/prefix/current/bin/tool" ] || return 1
+}
+
+test_local_missing_uses_cache() {
+    T=$(t_sandbox)
+    mkdir -p "$T/build/tool-1.0/bin"
+    printf '#!/bin/sh\nexit 0\n' > "$T/build/tool-1.0/bin/tool" || return 1
+    chmod +x "$T/build/tool-1.0/bin/tool" || return 1
+    tar -czf "$T/tool-1.0.tar.gz" -C "$T/build" tool-1.0 || return 1
+    {
+        printf 'packages = [\n  "tool",\n]\n'
+        printf '[local]\ntool = "%s"\n' "$T/tool-1.0.tar.gz"
+    } | t_toml || return 1
+
+    t_belka switch > /dev/null 2>&1 || return 1
+    rm -f "$T/tool-1.0.tar.gz"
+    rm -rf "$T/prefix/store/tool"
+
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -x "$T/prefix/current/bin/tool" ] || return 1
+    [ -d "$T/prefix/store/tool" ] || return 1
+}
+
 test_import_generation() {
     T=$(t_sandbox)
     mkdir -p "$T/repo" "$T/state/foo" "$T/state/hello" "$T/state/localx" \
@@ -2109,6 +2210,11 @@ t_run test_add_then_switch
 t_run test_add_without_toml_is_imperative
 t_run test_update_declarative
 t_run test_import_generation
+t_run test_import_external_ordering
+t_run test_import_local_path
+t_run test_import_local_missing_cache
+t_run test_local_missing_uses_store
+t_run test_local_missing_uses_cache
 
 printf '\n%d tests, %d fallidos (%s)\n' "$TESTS_RUN" "$TESTS_FAIL" "$BELKA_SH"
 [ "$TESTS_FAIL" -eq 0 ]

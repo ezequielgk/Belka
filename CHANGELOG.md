@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.1.2
+
+### Correcciones
+
+- `belka import` ya genera un `belka.toml` válido: las claves simples de
+  `[external]` se escriben antes de las subtablas `[external.<nombre>]`. Antes,
+  un paquete como `librewolf` quedaba anidado dentro de otro (`helium`) y
+  desaparecía.
+- `belka import` clasifica como `[local]` los paquetes instalados desde
+  archivos locales (rutas absolutas, `file://` o `~`), en lugar de emitirlos
+  como `[external]`.
+- Los paquetes de `[local]` siguen funcionando aunque el archivo original ya no
+  exista: se reutiliza la versión y el checksum del `belka.lock` y, si falta el
+  store, se recupera una copia desde la caché. Si no hay copia disponible, se
+  conserva la ruta original y se avisa.
+
 ## 2.1.1
 
 ### Correcciones
