@@ -2323,6 +2323,168 @@ test_import_sanitize_name() {
     [ -x "$T/prefix/current/bin/antigravity-ide" ] || return 1
 }
 
+test_import_manifest_bin_field() {
+    T=$(t_sandbox)
+    mkdir -p "$T/build/exttool-1.0/bin" "$T/dist"
+    printf '#!/bin/sh\necho alpha\n' > "$T/build/exttool-1.0/bin/alpha" || return 1
+    printf '#!/bin/sh\necho custom\n' > "$T/build/exttool-1.0/bin/customname" || return 1
+    chmod +x "$T/build/exttool-1.0/bin/alpha" "$T/build/exttool-1.0/bin/customname" || return 1
+    tar -czf "$T/dist/exttool.tar.gz" -C "$T/build" exttool-1.0 || return 1
+    t_url 'https://dl.test/exttool.tar.gz' "$T/dist/exttool.tar.gz"
+
+    # Instala imperativamente con -e customname; manifest debe guardar bin=customname.
+    t_belka install -e customname 'https://dl.test/exttool.tar.gz' > /dev/null 2>&1 || return 1
+    t_line "$T/state/exttool/manifest" 'bin=customname' || return 1
+
+    # Aun si bin/ fue alterado/borrado, import recupera exec desde manifest (bin=).
+    rm -f "$T/prefix/bin/customname" "$T/prefix/bin/exttool"
+    t_belka import > /dev/null 2>&1 || return 1
+    t_belka __dc-dump > "$T/out" 2>&1 || return 1
+    grep -q "^external$(printf '\t')exttool$(printf '\t')https://dl.test/exttool.tar.gz$(printf '\t')-$(printf '\t')-$(printf '\t')customname$" "$T/out" || return 1
+}
+
+test_rebuild_exec_mismatch_pick_tree_bin() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build/artcraft-launcher-0.20.7/bin" "$T/build/other-1.0/bin"
+    printf '#!/bin/sh\necho craft-ok\n' > "$T/build/artcraft-launcher-0.20.7/bin/artcraft-launcher" || return 1
+    printf '#!/bin/sh\necho mcp\n' > "$T/build/artcraft-launcher-0.20.7/bin/craft-ai-mcp" || return 1
+    chmod +x "$T/build/artcraft-launcher-0.20.7/bin/artcraft-launcher" \
+        "$T/build/artcraft-launcher-0.20.7/bin/craft-ai-mcp" || return 1
+    tar -czf "$T/dist/artcraft.tar.gz" -C "$T/build" artcraft-launcher-0.20.7 || return 1
+
+    printf '#!/bin/sh\necho other-ok\n' > "$T/build/other-1.0/bin/other-bin" || return 1
+    chmod +x "$T/build/other-1.0/bin/other-bin" || return 1
+    tar -czf "$T/dist/other.tar.gz" -C "$T/build" other-1.0 || return 1
+
+    printf '#!/bin/sh\necho app-ok\n' > "$T/dist/demo.AppImage" || return 1
+    chmod +x "$T/dist/demo.AppImage" || return 1
+
+    _sha_c=$(t_sha "$T/dist/artcraft.tar.gz")
+    _sha_o=$(t_sha "$T/dist/other.tar.gz")
+    _sha_a=$(t_sha "$T/dist/demo.AppImage")
+    t_url 'https://dl.test/artcraft.tar.gz' "$T/dist/artcraft.tar.gz"
+    t_url 'https://dl.test/other.tar.gz' "$T/dist/other.tar.gz"
+    t_url 'https://dl.test/demo.AppImage' "$T/dist/demo.AppImage"
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'craft-launcher\t0.20.7\thttps://dl.test/artcraft.tar.gz\t%s\tCraft\tcraft-launcher\tUtility\tN\ttar' "$_sha_c")" \
+        "$(printf 'other\t1.0\thttps://dl.test/other.tar.gz\t%s\tOther\tother\tUtility\tN\ttar' "$_sha_o")" \
+        "$(printf 'demoapp\t1.0\thttps://dl.test/demo.AppImage\t%s\tDemo\tdemoapp\tUtility\tN\tappimage' "$_sha_a")"
+
+    T_INDEX_URL="file://$T/repo/packages.tsv"
+    export T_INDEX_URL
+    t_belka install craft-launcher > /dev/null 2>&1 || { unset T_INDEX_URL; return 1; }
+    t_belka install -e other-bin other > /dev/null 2>&1 || { unset T_INDEX_URL; return 1; }
+    t_belka install demoapp > /dev/null 2>&1 || { unset T_INDEX_URL; return 1; }
+
+    # import -> diff -> rebuild -> switch sin errores pese a exec != binario real.
+    t_belka import > /dev/null 2>&1 || { unset T_INDEX_URL; return 1; }
+    unset T_INDEX_URL
+
+    t_belka diff > /dev/null 2>&1 || return 1
+    t_belka rebuild > /dev/null 2> "$T/err" || return 1
+    grep -q 'artcraft-launcher' "$T/err" || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+
+    [ "$("$T/prefix/bin/craft-launcher")" = "craft-ok" ] || return 1
+    [ "$("$T/prefix/bin/demoapp")" = "app-ok" ] || return 1
+}
+
+test_rebuild_broken_pkg_continues_and_uses_ui_err() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build/good-1.0/bin" "$T/build/broken-1.0/share"
+    printf '#!/bin/sh\necho good\n' > "$T/build/good-1.0/bin/goodpkg" || return 1
+    chmod +x "$T/build/good-1.0/bin/goodpkg" || return 1
+    tar -czf "$T/dist/good.tar.gz" -C "$T/build" good-1.0 || return 1
+
+    # brokenpkg no tiene ningun ejecutable.
+    printf 'solo datos\n' > "$T/build/broken-1.0/share/readme.txt" || return 1
+    tar -czf "$T/dist/broken.tar.gz" -C "$T/build" broken-1.0 || return 1
+
+    _sg=$(t_sha "$T/dist/good.tar.gz")
+    _sb=$(t_sha "$T/dist/broken.tar.gz")
+    t_url 'https://dl.test/good.tar.gz' "$T/dist/good.tar.gz"
+    t_url 'https://dl.test/broken.tar.gz' "$T/dist/broken.tar.gz"
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'brokenpkg\t1.0\thttps://dl.test/broken.tar.gz\t%s\tBroken\tbrokenpkg\tUtility\tN\ttar' "$_sb")" \
+        "$(printf 'goodpkg\t1.0\thttps://dl.test/good.tar.gz\t%s\tGood\tgoodpkg\tUtility\tN\ttar' "$_sg")"
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "brokenpkg",\n  "goodpkg",\n]\n'
+    } | t_toml || return 1
+
+    if t_belka rebuild > "$T/out" 2> "$T/err"; then
+        printf 'rebuild con un paquete roto debe devolver error\n' >&2
+        return 1
+    fi
+    # Formato ui_err de belka-ui.sh (" * ...") y conteo final.
+    grep -q ' \* brokenpkg: no se encontro el comando brokenpkg ni ningun ejecutable en el store' "$T/err" || return 1
+    grep -q ' \* no se pudieron preparar 1 paquete(s): brokenpkg (generacion incompleta)' "$T/err" || return 1
+    # El paquete sano si se preparo en la generacion.
+    [ -x "$T/prefix/generations/1/bin/goodpkg" ] || return 1
+    t_line "$T/prefix/generations/1/meta/packages.tsv" \
+        "$(printf 'goodpkg\t1.0\t%s\thttps://dl.test/good.tar.gz' "$_sg")" || return 1
+    if grep -q "^brokenpkg$(printf '\t')" "$T/prefix/generations/1/meta/packages.tsv"; then
+        printf 'brokenpkg no deberia quedar en meta/packages.tsv\n' >&2
+        return 1
+    fi
+}
+
+test_update_lock_only_no_downloads_and_repin() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    t_tar_pkg "$T/build" foo-1.0 foo "$T/dist/foo1.tar.gz" || return 1
+    t_tar_pkg "$T/build" foo-2.0 foo "$T/dist/foo2.tar.gz" || return 1
+    t_tar_pkg "$T/build" ext-1.0 exttool "$T/dist/ext1.tar.gz" || return 1
+    _f1=$(t_sha "$T/dist/foo1.tar.gz")
+    _f2=$(t_sha "$T/dist/foo2.tar.gz")
+    _e1=$(t_sha "$T/dist/ext1.tar.gz")
+    t_url 'https://dl.test/foo1.tar.gz' "$T/dist/foo1.tar.gz"
+    t_url 'https://dl.test/foo2.tar.gz' "$T/dist/foo2.tar.gz"
+    t_url 'https://dl.test/exttool.tar.gz' "$T/dist/ext1.tar.gz"
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo1.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_f1")"
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "foo",\n]\n'
+        printf '[external]\nexttool = "https://dl.test/exttool.tar.gz"\n'
+    } | t_toml || return 1
+
+    t_belka switch > /dev/null 2>&1 || return 1
+    _cur=$(readlink "$T/prefix/current") || return 1
+
+    # Limpia blobs y publica foo 2.0: update solo debe refrescar belka.lock sin descargar nada.
+    rm -rf "$T/cache/dc/blobs"
+    mkdir -p "$T/cache/dc/blobs"
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo1.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_f1")" \
+        "$(printf 'foo\t2.0\thttps://dl.test/foo2.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_f2")"
+
+    t_belka update > "$T/upd.out" 2>&1 || return 1
+    grep -q "^foo$(printf '\t')2.0$(printf '\t')$_f2" "$T/xdg/belka/belka.lock" || return 1
+    grep -q "^exttool$(printf '\t')direct$(printf '\t')$_e1" "$T/xdg/belka/belka.lock" || return 1
+    [ "$(readlink "$T/prefix/current")" = "$_cur" ] || return 1
+    [ ! -e "$T/prefix/generations/2" ] || return 1
+    if find "$T/cache/dc/blobs" -type f | grep -q .; then
+        printf 'belka update no deberia descargar blobs en cache\n' >&2
+        return 1
+    fi
+
+    # Cambio de hash upstream para exttool (misma URL y version): update <nombre> lo re-fija.
+    t_tar_pkg "$T/build" ext-1.0-new exttool "$T/dist/ext2.tar.gz" || return 1
+    printf '#!/bin/sh\necho changed\n' > "$T/build/ext-1.0-new/bin/exttool" || return 1
+    chmod +x "$T/build/ext-1.0-new/bin/exttool" || return 1
+    tar -czf "$T/dist/ext2.tar.gz" -C "$T/build" ext-1.0-new || return 1
+    _e2=$(t_sha "$T/dist/ext2.tar.gz")
+    cat > "$T/fakehttp/map" <<EOF
+https://dl.test/foo1.tar.gz	$T/dist/foo1.tar.gz
+https://dl.test/foo2.tar.gz	$T/dist/foo2.tar.gz
+https://dl.test/exttool.tar.gz	$T/dist/ext2.tar.gz
+EOF
+
+    t_belka update exttool > /dev/null 2>&1 || return 1
+    grep -q "^exttool$(printf '\t')direct$(printf '\t')$_e2" "$T/xdg/belka/belka.lock" || return 1
+}
+
 # --------------------------------------------------------------------------
 
 t_run test_parser_template
@@ -2404,6 +2566,10 @@ t_run test_import_local_dir_tree
 t_run test_import_sanitize_name
 t_run test_local_missing_uses_store
 t_run test_local_missing_uses_cache
+t_run test_import_manifest_bin_field
+t_run test_rebuild_exec_mismatch_pick_tree_bin
+t_run test_rebuild_broken_pkg_continues_and_uses_ui_err
+t_run test_update_lock_only_no_downloads_and_repin
 
 printf '\n%d tests, %d fallidos (%s)\n' "$TESTS_RUN" "$TESTS_FAIL" "$BELKA_SH"
 [ "$TESTS_FAIL" -eq 0 ]
