@@ -1135,6 +1135,13 @@ belka_dc_lock_reuse() {
     return 0
 }
 
+# Devuelve 0 si el paquete fue marcado para re-fijar su hash (belka update <pkg>).
+belka_dc_is_repin() {
+    [ -n "${BELKA_DC_REPIN_FILE:-}" ] &&
+        [ -f "$BELKA_DC_REPIN_FILE" ] &&
+        grep -qxF -- "$1" "$BELKA_DC_REPIN_FILE"
+}
+
 # Compara las resoluciones nuevas contra el lock y prepara el candidato.
 #
 # Casos:
@@ -1187,11 +1194,7 @@ EOF
                belka_dc_version_eq "$BELKA_DC_LK_VERSION" "$_belka_dc_lc_ver" &&
                [ "$BELKA_DC_LK_SHA" != "$_belka_dc_lc_sha" ]; then
                 _belka_dc_lc_repin=0
-                if [ -n "${BELKA_DC_REPIN_FILE:-}" ] &&
-                   [ -f "$BELKA_DC_REPIN_FILE" ] &&
-                   grep -qxF -- "$_belka_dc_lc_name" "$BELKA_DC_REPIN_FILE"; then
-                    _belka_dc_lc_repin=1
-                fi
+                belka_dc_is_repin "$_belka_dc_lc_name" && _belka_dc_lc_repin=1
                 if [ "$_belka_dc_lc_repin" -eq 0 ]; then
                     _belka_dc_lc_old=$(printf '%s' "$BELKA_DC_LK_SHA" | cut -c1-12)
                     _belka_dc_lc_new=$(printf '%s' "$_belka_dc_lc_sha" | cut -c1-12)
@@ -2472,9 +2475,19 @@ belka_dc_external_github() {
     case $_belka_dc_eg_aname in
         *.AppImage|*.appimage) _belka_dc_eg_type=appimage ;;
     esac
-    belka_dc_blob_fetch "$_belka_dc_eg_aurl" || return $?
+    # Lock vigente con mismo asset y version: reusar el sha, no re-descargar
+    # (salvo que se haya pedido re-fijar con belka update <nombre>).
+    if ! belka_dc_is_repin "$_belka_dc_eg_name" &&
+       belka_dc_lock_lookup "$_belka_dc_eg_name" &&
+       [ "$BELKA_DC_LK_URL" = "$_belka_dc_eg_aurl" ] &&
+       belka_dc_version_eq "$BELKA_DC_LK_VERSION" "$_belka_dc_eg_tag"; then
+        _belka_dc_eg_sha=$BELKA_DC_LK_SHA
+    else
+        belka_dc_blob_fetch "$_belka_dc_eg_aurl" || return $?
+        _belka_dc_eg_sha=$BELKA_DC_BLOB_SHA
+    fi
     belka_dc_resolved_add "$_belka_dc_eg_name" "$_belka_dc_eg_tag" \
-        "$BELKA_DC_BLOB_SHA" "$_belka_dc_eg_aurl" external \
+        "$_belka_dc_eg_sha" "$_belka_dc_eg_aurl" external \
         "$_belka_dc_eg_source" "$_belka_dc_eg_exec" Utility N \
         "$_belka_dc_eg_type" "$_belka_dc_eg_aname" -
 }
@@ -2516,9 +2529,19 @@ belka_dc_resolve_external() {
     case $_belka_dc_rex_source in
         *.AppImage|*.appimage) _belka_dc_rex_type=appimage ;;
     esac
-    belka_dc_blob_fetch "$_belka_dc_rex_source" || return $?
+    _belka_dc_rex_ver_out=${_belka_dc_rex_ver:-direct}
+    if ! belka_dc_is_repin "$_belka_dc_rex_name" &&
+       belka_dc_lock_lookup "$_belka_dc_rex_name" &&
+       [ "$BELKA_DC_LK_URL" = "$_belka_dc_rex_source" ] &&
+       { [ -z "$_belka_dc_rex_ver" ] ||
+         belka_dc_version_eq "$BELKA_DC_LK_VERSION" "$_belka_dc_rex_ver_out"; }; then
+        _belka_dc_rex_sha=$BELKA_DC_LK_SHA
+    else
+        belka_dc_blob_fetch "$_belka_dc_rex_source" || return $?
+        _belka_dc_rex_sha=$BELKA_DC_BLOB_SHA
+    fi
     belka_dc_resolved_add "$_belka_dc_rex_name" \
-        "${_belka_dc_rex_ver:-direct}" "$BELKA_DC_BLOB_SHA" \
+        "$_belka_dc_rex_ver_out" "$_belka_dc_rex_sha" \
         "$_belka_dc_rex_source" external "$_belka_dc_rex_source" \
         "$_belka_dc_rex_exec" Utility N "$_belka_dc_rex_type" - -
 }
@@ -6663,9 +6686,10 @@ belka_update_one() {
 #   BELKA_JSON
 # Retorna:
 #   0
-# Update en modo declarativo: re-resuelve (todo o un paquete) sin activar.
+# Update en modo declarativo: refresca belka.lock sin descargar ni activar.
 belka_dc_update_declarative() {
     _belka_dc_upd_only=${1:-}
+    _belka_dc_upd_repin=''
     if [ -n "$_belka_dc_upd_only" ]; then
         BELKA_DC_UPDATE_ONLY=$_belka_dc_upd_only
         belka_dc_load || return 1
@@ -6677,12 +6701,49 @@ belka_dc_update_declarative() {
             belka_log ERROR "no declarado en belka.toml: $_belka_dc_upd_only"
             return $BELKA_EX_USAGE
         fi
+        _belka_dc_upd_repin=$BELKA_TMPDIR/repin.$$
+        printf '%s\n' "$_belka_dc_upd_only" > "$_belka_dc_upd_repin"
+        BELKA_DC_REPIN_FILE=$_belka_dc_upd_repin
     else
         BELKA_DC_FLAG_UPDATE=1
     fi
-    _belka_dc_upd_gen=$(belka_dc_rebuild) || return $?
-    [ -n "$_belka_dc_upd_gen" ] &&
-        belka_log SUCCESS "generación $_belka_dc_upd_gen preparada (sin activar)"
+    # update = refrescar belka.lock (versiones + hashes). No prepara store
+    # ni generaciones y no descarga paquetes: el sha viene del indice o se
+    # reusa del lock. Las descargas de verdad quedan en rebuild/switch.
+    if ! belka_dc_resolve; then
+        _belka_dc_upd_rc=$?
+        rm -f "$_belka_dc_upd_repin"; BELKA_DC_REPIN_FILE=''
+        return "$_belka_dc_upd_rc"
+    fi
+    if ! belka_dc_lock_check "$BELKA_DC_DIR/lock.tsv"; then
+        _belka_dc_upd_rc=$?
+        rm -f "$_belka_dc_upd_repin"; BELKA_DC_REPIN_FILE=''
+        return "$_belka_dc_upd_rc"
+    fi
+    rm -f "$_belka_dc_upd_repin"
+    BELKA_DC_REPIN_FILE=''
+    while IFS=$BELKA_TAB read -r _belka_dc_upd_n _belka_dc_upd_v \
+        _belka_dc_upd_s _belka_dc_upd_u; do
+        [ -n "$_belka_dc_upd_n" ] || continue
+        _belka_dc_upd_old=$(awk -F'\t' -v n="$_belka_dc_upd_n" \
+            '$1 == n { print; exit }' "$BELKA_DC_LOCK_DIR/table")
+        if [ -z "$_belka_dc_upd_old" ]; then
+            belka_log INFO "nuevo: $_belka_dc_upd_n $_belka_dc_upd_v"
+            continue
+        fi
+        IFS=$BELKA_TAB read -r _belka_dc_upd_on _belka_dc_upd_ov \
+            _belka_dc_upd_os _belka_dc_upd_ou <<EOF
+$_belka_dc_upd_old
+EOF
+        belka_dc_version_eq "$_belka_dc_upd_ov" "$_belka_dc_upd_v" ||
+            belka_log INFO "actualiza: $_belka_dc_upd_n $_belka_dc_upd_ov -> $_belka_dc_upd_v"
+    done < "$BELKA_DC_DIR/lock.tsv"
+    if [ "${BELKA_DRY_RUN:-0}" -eq 1 ]; then
+        belka_log INFO "[dry-run] belka.lock sin modificar"
+        return 0
+    fi
+    belka_dc_lock_commit || return 1
+    belka_log SUCCESS "belka.lock actualizado; aplicá los cambios con 'belka switch'"
     return 0
 }
 
