@@ -4388,6 +4388,7 @@ belka_cmd_import() {
             _belka_imp_exec=$(belka_dc_origin_get "$_belka_imp_raw" exec) || _belka_imp_exec=''
             _belka_imp_sha=$(belka_dc_origin_get "$_belka_imp_raw" sha256) || _belka_imp_sha=''
         fi
+        BELKA_M_BIN=''
         if [ -f "$_belka_imp_manifest" ]; then
             belka_manifest_read "$_belka_imp_manifest" || continue
             [ -n "$_belka_imp_ver" ] || _belka_imp_ver=$BELKA_M_VERSION
@@ -4395,6 +4396,11 @@ belka_cmd_import() {
             [ -n "$_belka_imp_type" ] || _belka_imp_type=$BELKA_M_TYPE
             [ -n "$_belka_imp_sha" ] || _belka_imp_sha=$BELKA_M_SHA
             _belka_imp_tarball=$BELKA_M_TARBALL
+        fi
+        # El manifest (campo bin=) es mas fiable que el symlink si bin/ fue
+        # tocado a mano; el symlink sigue como fallback.
+        if [ -z "$_belka_imp_exec" ] || [ "$_belka_imp_exec" = - ]; then
+            _belka_imp_exec=${BELKA_M_BIN:-}
         fi
         if [ -z "$_belka_imp_exec" ] || [ "$_belka_imp_exec" = - ]; then
             _belka_imp_exec=$(belka_dc_import_exec "$_belka_imp_raw" 2>/dev/null) ||
@@ -5129,7 +5135,7 @@ EOF
 belka_manifest_read() {
     BELKA_M_NAME='' BELKA_M_VERSION='' BELKA_M_URL='' BELKA_M_SHA='' BELKA_M_PREFIX=''
     BELKA_M_TARBALL='' BELKA_M_DATE='' BELKA_M_TYPE='' BELKA_M_ZSYNC=''
-    BELKA_M_CAT='' BELKA_M_TERM=''
+    BELKA_M_BIN='' BELKA_M_CAT='' BELKA_M_TERM=''
     [ -f "$1" ] || return 1
     while IFS='=' read -r _belka_r_key _belka_r_val; do
         case $_belka_r_key in
@@ -5141,6 +5147,7 @@ belka_manifest_read() {
             tarball)      BELKA_M_TARBALL=$_belka_r_val ;;
             type)         BELKA_M_TYPE=$_belka_r_val ;;
             zsync)        BELKA_M_ZSYNC=$_belka_r_val ;;
+            bin)          BELKA_M_BIN=$_belka_r_val ;;
             cat)          BELKA_M_CAT=$_belka_r_val ;;
             term)         BELKA_M_TERM=$_belka_r_val ;;
             installed_at) BELKA_M_DATE=$_belka_r_val ;;
@@ -6143,6 +6150,10 @@ EOF2
                 belka_log INFO "enlace symlink alias creado: bin/$_belka_p_name -> $_belka_rel_target"
             fi
         fi
+        # Registrar el comando expuesto en el manifest para que import (y
+        # cualquier resolutor posterior) lo recupere sin depender de que los
+        # symlinks de bin/ sigan intactos.
+        printf 'bin=%s\n' "$_belka_sym_name" >> "$_belka_p_state/manifest"
     fi
 
     # Restaura accesos directos/iconos que la version nueva no regenero.
