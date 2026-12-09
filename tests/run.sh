@@ -1513,7 +1513,7 @@ test_diff_no_changes() {
     _lock=$(t_sha "$T/xdg/belka/belka.lock")
     _gens=$(t_belka __dc-gen list) || return 1
     t_belka diff > "$T/out" || return 1
-    t_line "$T/out" 'sin cambios' || return 1
+    t_line "$T/out" ' * Total: [K] 1' || return 1
     [ "$(t_sha "$T/xdg/belka/belka.lock")" = "$_lock" ] || return 1
     [ "$(t_belka __dc-gen list)" = "$_gens" ] || return 1
     [ "$(readlink "$T/prefix/current")" = generations/1 ]
@@ -1546,8 +1546,8 @@ test_diff_changes() {
         printf 'packages = [\n  "foo@2.0",\n  "bar",\n]\n'
     } | t_toml || return 1
     t_belka diff > "$T/out" || return 1
-    grep -qx 'actualiza foo 1.0 -> 2.0' "$T/out" || return 1
-    grep -qx 'nuevo bar 1.0' "$T/out" || return 1
+    grep -Eq '^\[U\] foo +2\.0 +1\.0 -> 2\.0$' "$T/out" || return 1
+    grep -Eq '^\[N\] bar +1\.0$' "$T/out" || return 1
     [ "$(t_sha "$T/xdg/belka/belka.lock")" = "$_lock" ] || return 1
     [ "$(t_belka __dc-gen list)" = "$_gens" ] || return 1
     if [ -e "$T/prefix/store/bar" ]; then
@@ -1579,13 +1579,13 @@ test_diff_prune() {
         printf 'packages = [\n  "foo",\n]\n'
     } | t_toml || return 1
     t_belka diff > "$T/out" || return 1
-    grep -qx 'no declarado, se conserva: bar 1.0' "$T/out" || return 1
-    grep -qx 'lock: quita bar' "$T/out" || return 1
+    grep -Eq '^\[K\] bar +1\.0 +no declarado, se conserva$' "$T/out" || return 1
+    grep -Eq '^\[R\] bar +lock$' "$T/out" || return 1
     grep -q "^bar$(printf '\t')" "$T/xdg/belka/belka.lock" || return 1
 
     t_belka diff --prune > "$T/out" || return 1
-    grep -qx 'elimina bar 1.0' "$T/out" || return 1
-    if grep -qx 'no declarado, se conserva: bar 1.0' "$T/out"; then
+    grep -Eq '^\[R\] bar +1\.0$' "$T/out" || return 1
+    if grep -q 'no declarado, se conserva' "$T/out"; then
         printf 'con --prune no deberia conservarse bar\n' >&2
         return 1
     fi
@@ -1791,7 +1791,7 @@ test_switch_dry_run() {
     } | t_toml || return 1
 
     t_belka switch --dry-run > "$T/out" 2> /dev/null || return 1
-    grep -qx 'nuevo foo 1.0' "$T/out" || return 1
+    grep -Eq '^\[N\] foo +1\.0$' "$T/out" || return 1
     if [ -e "$T/xdg/belka/belka.lock" ]; then
         printf 'switch --dry-run no deberia escribir el lock\n' >&2
         return 1
@@ -1803,7 +1803,7 @@ test_switch_dry_run() {
     fi
 
     t_belka -n switch > "$T/out" 2> /dev/null || return 1
-    grep -qx 'nuevo foo 1.0' "$T/out" || return 1
+    grep -Eq '^\[N\] foo +1\.0$' "$T/out" || return 1
     [ ! -e "$T/xdg/belka/belka.lock" ] || return 1
 }
 
@@ -2124,7 +2124,7 @@ test_local_missing_uses_store() {
     rm -f "$T/tool-1.0.tar.gz"
 
     t_belka diff > "$T/out" 2> "$T/err" || return 1
-    t_line "$T/out" 'sin cambios' || return 1
+    t_line "$T/out" ' * Total: [K] 1' || return 1
     grep -q 'se usa la copia guardada' "$T/err" || return 1
     t_belka switch > /dev/null 2>&1 || return 1
     [ -x "$T/prefix/current/bin/tool" ] || return 1
@@ -2486,6 +2486,198 @@ EOF
     grep -q "^exttool$(printf '\t')direct$(printf '\t')$_e2" "$T/xdg/belka/belka.lock" || return 1
 }
 
+test_ui_color_and_pipe() {
+    T=$(t_sandbox)
+    _esc=$(printf '\033')
+
+    # Sin escapes por pipe (BELKA_COLOR=auto en pipe aunque TERM sea color).
+    T_COLOR=auto env TERM=xterm-256color "$BELKA_SH" "$BELKA_BIN" --help | cat > "$T/pipe.out" || return 1
+    if grep -F "${_esc}[" "$T/pipe.out" >/dev/null 2>&1; then
+        printf 'no deberia haber escapes ANSI por pipe\n' >&2
+        return 1
+    fi
+
+    # Con BELKA_COLOR=always hay \033[ en stdout y stderr.
+    T_COLOR=always t_belka --help > "$T/always.out" || return 1
+    grep -F "${_esc}[" "$T/always.out" >/dev/null 2>&1 || return 1
+    T_COLOR=always t_belka h > /dev/null 2> "$T/always.err" || :
+    grep -F "${_esc}[" "$T/always.err" >/dev/null 2>&1 || return 1
+
+    # --color=always gana sobre BELKA_COLOR=never, y --color=never sobre always.
+    T_COLOR=never t_belka --color=always --help > "$T/cli_always.out" || return 1
+    grep -F "${_esc}[" "$T/cli_always.out" >/dev/null 2>&1 || return 1
+    T_COLOR=always t_belka --color=never --help > "$T/cli_never.out" || return 1
+    if grep -F "${_esc}[" "$T/cli_never.out" >/dev/null 2>&1; then
+        printf '--color=never deberia apagar el color\n' >&2
+        return 1
+    fi
+
+    # En PTY real, TERM=xterm-256color emite color y NO_COLOR / TERM=dumb lo apagan.
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$BELKA_SH" "$BELKA_BIN" "$T" <<'PY' || return 1
+import os, pty, sys
+
+sh_bin, belka_bin, tdir = sys.argv[1:4]
+
+def run_pty(extra_env):
+    env = {"PATH": os.environ["PATH"], "HOME": os.path.join(tdir, "home"),
+           "TMPDIR": os.path.join(tdir, "tmp"), "TERM": "xterm-256color"}
+    env.update(extra_env)
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvpe(sh_bin, [sh_bin, belka_bin, "--help"], env)
+    chunks = []
+    while True:
+        try:
+            data = os.read(fd, 4096)
+            if not data:
+                break
+            chunks.append(data)
+        except OSError:
+            break
+    os.close(fd)
+    os.waitpid(pid, 0)
+    return b"".join(chunks)
+
+with_color = run_pty({})
+no_color = run_pty({"NO_COLOR": "1"})
+dumb = run_pty({"TERM": "dumb"})
+assert b"\x1b[" in with_color, "PTY deberia emitir color"
+assert b"\x1b[" not in no_color, "NO_COLOR deberia apagar el color en PTY"
+assert b"\x1b[" not in dumb, "TERM=dumb deberia apagar el color en PTY"
+PY
+    fi
+}
+
+test_ui_streams_quiet_and_json() {
+    T=$(t_sandbox)
+    _esc=$(printf '\033')
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    t_tar_pkg "$T/build" foo-1.0 foo "$T/dist/foo.tar.gz" || return 1
+    _sha=$(t_sha "$T/dist/foo.tar.gz")
+    t_url 'https://dl.test/foo.tar.gz' "$T/dist/foo.tar.gz"
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo.tar.gz\t%s\tFoo desc\tfoo\tUtility\tN\ttar' "$_sha")"
+
+    T_INDEX_URL="file://$T/repo/packages.tsv"
+    export T_INDEX_URL
+
+    # ui_warn y ui_err van a stderr, no a stdout.
+    t_belka search nope > "$T/warn.out" 2> "$T/warn.err" || { unset T_INDEX_URL; return 1; }
+    [ ! -s "$T/warn.out" ] || { unset T_INDEX_URL; return 1; }
+    grep -q '^ \* ' "$T/warn.err" || { unset T_INDEX_URL; return 1; }
+    if t_belka info nope > "$T/err.out" 2> "$T/err.err"; then
+        unset T_INDEX_URL; return 1
+    fi
+    [ ! -s "$T/err.out" ] || { unset T_INDEX_URL; return 1; }
+    grep -q '^ \* ' "$T/err.err" || { unset T_INDEX_URL; return 1; }
+
+    # -q silencia ui_step y ui_info pero no los errores.
+    t_belka -q install foo > "$T/q.out" 2> "$T/q.err" || { unset T_INDEX_URL; return 1; }
+    if grep -qE '^(>>>| \* )' "$T/q.out"; then
+        printf -- '-q deberia silenciar ui_step/ui_info\n' >&2
+        unset T_INDEX_URL; return 1
+    fi
+    if t_belka -q install missingpkg > "$T/qe.out" 2> "$T/qe.err"; then
+        unset T_INDEX_URL; return 1
+    fi
+    grep -q '^ \* ' "$T/qe.err" || { unset T_INDEX_URL; return 1; }
+
+    # JSON sin escapes aunque BELKA_COLOR=always.
+    T_COLOR=always t_belka list -j > "$T/jl.out" 2> "$T/jl.err" || { unset T_INDEX_URL; return 1; }
+    T_COLOR=always t_belka search -j foo > "$T/js.out" 2> "$T/js.err" || { unset T_INDEX_URL; return 1; }
+    T_COLOR=always t_belka info -j foo > "$T/ji.out" 2> "$T/ji.err" || { unset T_INDEX_URL; return 1; }
+    unset T_INDEX_URL
+    for _jf in "$T/jl.out" "$T/js.out" "$T/ji.out"; do
+        if grep -F "${_esc}[" "$_jf" >/dev/null 2>&1; then
+            printf 'JSON no debe tener escapes ANSI: %s\n' "$_jf" >&2
+            return 1
+        fi
+    done
+    grep -q '"installed":\[' "$T/jl.out" || return 1
+    grep -q '"results":\[' "$T/js.out" || return 1
+    grep -q '"name":"foo"' "$T/ji.out" || return 1
+}
+
+test_ui_shared_column_format() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    t_tar_pkg "$T/build" foo-1.0 foo "$T/dist/foo.tar.gz" || return 1
+    t_tar_pkg "$T/build" bar-2.0 bar "$T/dist/bar.tar.gz" || return 1
+    _sf=$(t_sha "$T/dist/foo.tar.gz")
+    _sb=$(t_sha "$T/dist/bar.tar.gz")
+    t_url 'https://dl.test/foo.tar.gz' "$T/dist/foo.tar.gz"
+    t_url 'https://dl.test/bar.tar.gz' "$T/dist/bar.tar.gz"
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo.tar.gz\t%s\tFoo desc\tfoo\tUtility\tN\ttar' "$_sf")" \
+        "$(printf 'bar\t2.0\thttps://dl.test/bar.tar.gz\t%s\tBar desc\tbar\tUtility\tN\ttar' "$_sb")"
+
+    T_INDEX_URL="file://$T/repo/packages.tsv"
+    export T_INDEX_URL
+    t_belka install foo > "$T/inst.out" || { unset T_INDEX_URL; return 1; }
+    t_belka install -f foo > "$T/reinst.out" || { unset T_INDEX_URL; return 1; }
+    t_belka list > "$T/list.out" || { unset T_INDEX_URL; return 1; }
+    t_belka search desc > "$T/search.out" || { unset T_INDEX_URL; return 1; }
+    unset T_INDEX_URL
+
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "foo",\n  "bar",\n]\n'
+    } | t_toml || return 1
+    t_belka -v diff > "$T/diff.out" || return 1
+
+    # Reinstall con -f muestra [U] y "reinstalado"; search marca foo con [K] y bar vacio; -v diff trae ESTADOS.
+    grep -Eq '^\[U\] foo +1\.0 +reinstalado$' "$T/reinst.out" || return 1
+    grep -Eq '^\[K\] foo +1\.0 +Foo desc$' "$T/search.out" || return 1
+    grep -Eq '^    bar +2\.0 +Bar desc$' "$T/search.out" || return 1
+    grep -q '^ESTADOS$' "$T/diff.out" || return 1
+
+    # Las 4 salidas (install, list, search, diff) alinean nombre en col 5 (20 chars) y version en col 26.
+    for _pair in \
+        "$T/inst.out:foo:1.0" \
+        "$T/list.out:foo:1.0" \
+        "$T/search.out:foo:1.0" \
+        "$T/diff.out:bar:2.0"; do
+        _f=${_pair%%:*}
+        _r=${_pair#*:}
+        _pkg=${_r%%:*}
+        _ver=${_r#*:}
+        _line=$(grep -E "^(\[[NURK]\]|   ) $_pkg " "$_f" | head -n 1)
+        [ -n "$_line" ] || { printf 'falta linea de %s en %s\n' "$_pkg" "$_f" >&2; return 1; }
+        awk -v line="$_line" -v pkg="$_pkg" -v ver="$_ver" 'BEGIN {
+            if (substr(line, 5, length(pkg)) != pkg) exit 1
+            if (substr(line, 25, 1) != " ") exit 1
+            if (substr(line, 26, length(ver)) != ver) exit 1
+        }' || { printf 'alineacion distinta en %s: [%s]\n' "$_f" "$_line" >&2; return 1; }
+    done
+}
+
+test_unknown_subcommand_and_help() {
+    T=$(t_sandbox)
+    _rc=0
+    t_belka h > "$T/h.out" 2> "$T/h.err" || _rc=$?
+    [ "$_rc" -eq 2 ] || { printf 'belka h debio devolver 2, dio %s\n' "$_rc" >&2; return 1; }
+    [ ! -s "$T/h.out" ] || return 1
+    t_line "$T/h.err" ' * subcomando desconocido: h' || return 1
+    t_line "$T/h.err" 'Quizás quisiste: belka help' || return 1
+    t_line "$T/h.err" 'Probá: belka --help' || return 1
+    if grep -q 'PAQUETES' "$T/h.err"; then
+        printf 'subcomando desconocido no debe volcar ayuda completa\n' >&2
+        return 1
+    fi
+
+    t_belka help > "$T/help.out" || return 1
+    t_belka --help > "$T/flaghelp.out" || return 1
+    cmp -s "$T/help.out" "$T/flaghelp.out" || return 1
+    t_line "$T/help.out" 'PAQUETES' || return 1
+    t_line "$T/help.out" 'CONFIGURACIÓN DECLARATIVA (belka.toml)' || return 1
+    t_line "$T/help.out" 'OPCIONES' || return 1
+    t_line "$T/help.out" 'ENTORNO' || return 1
+    t_line "$T/help.out" 'ESTADOS' || return 1
+    [ "$(grep -c 'update \[nombre\] \[archivo\]' "$T/help.out")" -eq 1 ] || return 1
+    [ "$(grep -c 'rollback \[nombre\]' "$T/help.out")" -eq 1 ] || return 1
+}
+
 # --------------------------------------------------------------------------
 
 t_run test_parser_template
@@ -2571,6 +2763,10 @@ t_run test_import_manifest_bin_field
 t_run test_rebuild_exec_mismatch_pick_tree_bin
 t_run test_rebuild_broken_pkg_continues_and_uses_ui_err
 t_run test_update_lock_only_no_downloads_and_repin
+t_run test_ui_color_and_pipe
+t_run test_ui_streams_quiet_and_json
+t_run test_ui_shared_column_format
+t_run test_unknown_subcommand_and_help
 
 printf '\n%d tests, %d fallidos (%s)\n' "$TESTS_RUN" "$TESTS_FAIL" "$BELKA_SH"
 [ "$TESTS_FAIL" -eq 0 ]

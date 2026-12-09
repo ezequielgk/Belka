@@ -52,7 +52,7 @@ t_sandbox() {
 t_tm() {
     # t_tm [args...] — corre belka aislado. T_ENV="VAR=val ..." inyecta env.
     env -i PATH="$PATH" HOME="$T/home" XDG_CACHE_HOME="$T/xcache" \
-        TMPDIR="$T/tmp" ${T_ENV:-} sh "$BELKA_BIN" "$@"
+        TMPDIR="$T/tmp" BELKA_COLOR=never ${T_ENV:-} sh "$BELKA_BIN" "$@"
 }
 
 t_sha() {
@@ -290,9 +290,8 @@ test_update_all_summary() {
     t_index_add "$T/i2.tsv" a 2.0.0 "$T/pkgs/a-2.0.0.tar.gz" 'A'
     t_index_add "$T/i2.tsv" b 1.0.0 "$T/pkgs/b-1.0.0.tar.gz" 'B'
 
-    # el resumen va a stderr por diseño
     _t_out=$(t_tm --index "$T/i2.tsv" upgrade -y 2>&1) || return 1
-    printf '%s\n' "$_t_out" | grep -q 'Actualizacion de 1 paquetes' || return 1
+    printf '%s\n' "$_t_out" | grep -q 'Total: \[U\] 1' || return 1
     t_eq "$(cat "$T/home/.local/belka/bin/a")" 'a-2' || return 1
     t_eq "$(cat "$T/home/.local/belka/bin/b")" 'b-1' || return 1
 }
@@ -368,7 +367,7 @@ test_tui_fallback() {
 test_cli_errors() {
     T=$(t_sandbox)
     t_tm badcmd && return 1
-    t_eq "$?" 1 || return 1
+    t_eq "$?" 2 || return 1
     t_tm --help >/dev/null 2>&1 || return 1
     t_tm --version >/dev/null 2>&1 || return 1
     # install sin indice configurado -> rc 1 (el URL default contiene <user>)
@@ -458,9 +457,9 @@ test_list_available_marker() {
 
     # columna "disponible": demo esta en el indice, other no esta instalado
     _t_out=$(t_tm --index "$T/index.tsv" list) || return 1
-    _t_line=$(printf '%s\n' "$_t_out" | grep '^demo')
+    _t_line=$(printf '%s\n' "$_t_out" | grep 'demo')
     
-    t_eq "$(printf '%s\n' "$_t_line" | awk '{print $3}')" 1.0.0 || return 1
+    t_eq "$(printf '%s\n' "$_t_line" | awk '{print $2}')" 1.0.0 || return 1
 
     # en JSON aparece available_version
     _t_out=$(t_tm --index "$T/index.tsv" list --json) || return 1
