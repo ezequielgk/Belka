@@ -2801,6 +2801,34 @@ belka_dc_store_bin_rel() {
     printf '%s\n' "$_belka_dc_sbr_found"
 }
 
+# Elige el "binario principal" de un tree cuando el nombre esperado no esta
+# (indice con exec erroneo o vacio, paquete instalado con -e). Replica el
+# criterio del instalador imperativo: exacta > prefijo > primer ejecutable.
+belka_dc_pick_tree_bin() {
+    _belka_dc_ptb_tree=$1; _belka_dc_ptb_pkg=$2
+    [ -d "$_belka_dc_ptb_tree" ] || return 1
+    ( cd "$_belka_dc_ptb_tree" && find . -type f -print 2>/dev/null ) |
+        sed 's|^\./||' | while IFS= read -r _belka_dc_ptb_f; do
+            [ -n "$_belka_dc_ptb_f" ] || continue
+            [ -x "$_belka_dc_ptb_tree/$_belka_dc_ptb_f" ] || continue
+            printf '%s\n' "$_belka_dc_ptb_f"
+        done | awk -v pkg="$_belka_dc_ptb_pkg" '
+            BEGIN { norm_pkg = tolower(pkg); gsub(/[-_ ]/, "", norm_pkg) }
+            {
+                bn = $0; sub(".*/", "", bn)
+                if (bn ~ /\.so(\.|$)/ || bn == "chrome-sandbox" || bn ~ /crashpad/) next
+                norm_bn = tolower(bn); gsub(/[-_ ]/, "", norm_bn)
+                if (norm_bn == norm_pkg && !exact) exact = $0
+                else if (index(norm_bn, norm_pkg) == 1 && !starts) starts = $0
+                else if (!fallback) fallback = $0
+            }
+            END {
+                if (exact) print exact
+                else if (starts) print starts
+                else if (fallback) print fallback
+            }' | grep .
+}
+
 # ---------------------------------------------------------------------------
 # Store y generaciones.
 #
@@ -3492,9 +3520,14 @@ belka_dc_gen_build_from_resolved() {
                     break
                 fi
             else
-                if ! _belka_dc_gbr_rel=$(belka_dc_store_bin_rel \
+                if _belka_dc_gbr_rel=$(belka_dc_store_bin_rel \
                     "$_belka_dc_gbr_tree" "$_belka_dc_gbr_bin"); then
-                    belka_log ERROR "$_belka_dc_gbr_name: no se encontro el comando $_belka_dc_gbr_bin en el store"
+                    :
+                elif _belka_dc_gbr_rel=$(belka_dc_pick_tree_bin \
+                    "$_belka_dc_gbr_tree" "$_belka_dc_gbr_name"); then
+                    belka_log WARN "$_belka_dc_gbr_name: el comando '$_belka_dc_gbr_bin' no existe en el paquete; se enlaza '$_belka_dc_gbr_bin' -> '$(basename "$_belka_dc_gbr_rel")'"
+                else
+                    belka_log ERROR "$_belka_dc_gbr_name: no se encontro el comando $_belka_dc_gbr_bin ni ningun ejecutable en el store"
                     _belka_dc_gbr_fail=1
                     break
                 fi
