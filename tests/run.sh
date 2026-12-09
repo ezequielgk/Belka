@@ -1193,6 +1193,24 @@ test_rebuild_external_at_version() {
     [ -L "$T/prefix/generations/1/bin/obs" ]
 }
 
+# Un blob ya presente en el cache imperativo historico
+# ($BELKA_CACHE_DIR/<sha>-<archivo>) se reutiliza en vez de re-descargarlo.
+test_blob_reuses_legacy_cache() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/build"
+    t_tar_pkg "$T/build" tool-1.0 tool "$T/cache/pkg.tar.gz" || return 1
+    _sha=$(t_sha "$T/cache/pkg.tar.gz")
+    mv "$T/cache/pkg.tar.gz" "$T/cache/$_sha-pkg.tar.gz" || return 1
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'tool\t1.0\thttps://dl.test/pkg.tar.gz\t%s' "$_sha")" || return 1
+    printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\npackages = [\n  "tool",\n]\n' \
+        "$T" | t_toml || return 1
+
+    # Sin t_url: si intenta descargar, falla.
+    t_belka __dc-rebuild > /dev/null || return 1
+    [ -x "$T/prefix/store/tool/1.0/tree/bin/tool" ]
+}
+
 test_rebuild_external_update() {
     T=$(t_sandbox)
     mkdir -p "$T/repo" "$T/dist" "$T/build"
@@ -2351,6 +2369,7 @@ t_run test_rebuild_prune_undeclared
 t_run test_rebuild_hash_mismatch
 t_run test_rebuild_external
 t_run test_rebuild_external_at_version
+t_run test_blob_reuses_legacy_cache
 t_run test_rebuild_external_update
 t_run test_asset_pick_real_release
 t_run test_asset_pick_real_tiebreaks

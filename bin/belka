@@ -1,6 +1,6 @@
 #!/bin/sh
 
-BELKA_VERSION=2.1.3
+BELKA_VERSION=2.1.4
 PROG_NAME=belka
 
 BELKA_PREFIX=${BELKA_PREFIX:-}
@@ -2618,8 +2618,11 @@ belka_dc_blob_fetch() {
 
     if [ -n "$_belka_dc_bf_expect" ]; then
         _belka_dc_bf_expect=$(printf '%s' "$_belka_dc_bf_expect" | tr 'A-F' 'a-f')
-        _belka_dc_bf_cached=$_belka_dc_bf_dir/$_belka_dc_bf_expect-$_belka_dc_bf_base
-        if [ -f "$_belka_dc_bf_cached" ]; then
+        # Busca en el cache declarativo y en el cache imperativo historico
+        # ($BELKA_CACHE_DIR/<sha>-<archivo>) para no re-descargar paquetes que
+        # ya se habian instalado antes de migrar a belka.toml.
+        if _belka_dc_bf_cached=$(belka_dc_local_cached \
+            "$_belka_dc_bf_expect" "$_belka_dc_bf_base"); then
             if [ "${BELKA_DC_VERIFY:-1}" -eq 1 ]; then
                 _belka_dc_bf_have=$(belka_sha256 "$_belka_dc_bf_cached" \
                     2>/dev/null || printf '')

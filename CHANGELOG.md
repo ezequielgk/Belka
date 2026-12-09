@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.1.4
+
+### Correcciones
+
+- Al resolver un paquete con sha256 conocido, se busca el archivo tanto en
+  `~/.cache/belka/dc/blobs/` como en el cache imperativo histórico
+  (`~/.cache/belka/<sha>-<archivo>`). Así, al migrar de instalaciones
+  imperativas a `belka.toml`, no se vuelven a descargar los paquetes que ya
+  estaban en el cache.
+
 ## 2.1.3
 
 ### Correcciones
