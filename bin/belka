@@ -407,13 +407,30 @@ packages = [
 # Local
 #   Qué es:   archivos que ya tenés en tu máquina (AppImages o tarballs
 #             bajados a mano o sin URL)
-#   Formato:  nombre = "ruta/al/archivo"
+#
+#   Dos formas:
+#
+#   1) Por nombre (recomendado, lo genera `belka import`): Belka guarda una
+#      copia en el almacén local y la referencia por nombre.
+#        local = [
+#          "miapp",
+#          "herramienta",
+#        ]
+#
+#   2) Por ruta (para apuntar a un archivo concreto):
+#        [local]
+#        miapp       = "~/Descargas/miapp.AppImage"
+#        herramienta = "/opt/descargas/herramienta-2.0.tar.gz"
 #
 #   Notas:
 #     - Belka COPIA el archivo a su store, así que podés borrar el original
 #     - Se admite ~ para tu carpeta personal
 #     - Si reemplazás el archivo por otro, `belka diff` te avisa y lo
 #       aplicás con `belka update nombre`
+local = [
+  # "miapp",
+]
+
 [local]
 # miapp       = "~/Descargas/miapp.AppImage"
 # herramienta = "/opt/descargas/herramienta-2.0.tar.gz"
@@ -848,6 +865,26 @@ belka_dc_load() {
                     if ! belka_dc_write_once "$_belka_dc_edir/$_belka_dc_efile" "$_belka_dc_val"; then
                         return 1
                     fi
+                fi
+                ;;
+            'local[]')
+                if [ -z "$_belka_dc_val" ]; then
+                    belka_log ERROR "belka.toml: local[] tiene un elemento vacio"
+                    return 1
+                fi
+                if ! belka_dc_valid_name "$_belka_dc_val"; then
+                    belka_log ERROR "belka.toml: nombre de local invalido: $_belka_dc_val"
+                    return 1
+                fi
+                _belka_dc_lname=$_belka_dc_val
+                _belka_dc_lpath=$(belka_dc_local_store_find "$_belka_dc_lname" \
+                    2>/dev/null) || _belka_dc_lpath=''
+                if [ -z "$_belka_dc_lpath" ]; then
+                    belka_log ERROR "belka.toml: local.$_belka_dc_lname no esta en el almacen local ($BELKA_PREFIX/pkg/local); ejecutá belka import o declaralo con ruta"
+                    return 1
+                fi
+                if ! belka_dc_write_once "$BELKA_DC_DIR/local/$_belka_dc_lname" "$_belka_dc_lpath"; then
+                    return 1
                 fi
                 ;;
             local.*)
@@ -1726,6 +1763,102 @@ belka_dc_local_cache_promote() {
     return 0
 }
 
+# Normaliza un nombre para que sea valido como paquete de belka.
+belka_dc_name_sanitize() {
+    _belka_dc_ns_out=$(printf '%s' "$1" |
+        tr -c 'A-Za-z0-9._+-' '-' |
+        sed -e 's/--*/-/g' -e 's/\.\.*/./g' \
+            -e 's/^[.-]*//' -e 's/[.-]*$//')
+    [ -n "$_belka_dc_ns_out" ] || _belka_dc_ns_out=pkg
+    printf '%s\n' "$_belka_dc_ns_out"
+}
+
+# Calcula un sha256 estable para un arbol de directorios (nombre, tamano y
+# mtime de cada archivo). No recorre el contenido, asi que es barato.
+belka_dc_tree_sha() {
+    _belka_dc_ts_dir=$1
+    [ -d "$_belka_dc_ts_dir" ] || return 1
+    ( cd "$_belka_dc_ts_dir" 2>/dev/null &&
+        find . -type f -exec stat -c '%n %s %Y' {} + 2>/dev/null |
+        LC_ALL=C sort ) | sha256sum | awk '{ print $1 }'
+}
+
+# Busca un paquete en el almacen local ($BELKA_PREFIX/pkg/local). Imprime la
+# ruta del archivo (o del arbol extraido) y devuelve 1 si no existe.
+belka_dc_local_store_find() {
+    _belka_dc_lsf_name=$1
+    [ -n "$_belka_dc_lsf_name" ] || return 1
+    belka_dc_valid_name "$_belka_dc_lsf_name" || return 1
+    _belka_dc_lsf_root=$BELKA_PREFIX/pkg/local
+    for _belka_dc_lsf_type in appimage tar; do
+        _belka_dc_lsf_dir=$_belka_dc_lsf_root/$_belka_dc_lsf_type/$_belka_dc_lsf_name
+        [ -d "$_belka_dc_lsf_dir" ] || continue
+        if [ -d "$_belka_dc_lsf_dir/tree" ]; then
+            printf '%s\n' "$_belka_dc_lsf_dir/tree"
+            return 0
+        fi
+        for _belka_dc_lsf_f in "$_belka_dc_lsf_dir"/*; do
+            [ -f "$_belka_dc_lsf_f" ] || continue
+            printf '%s\n' "$_belka_dc_lsf_f"
+            return 0
+        done
+    done
+    return 1
+}
+
+# Copia un archivo o arbol local al almacen propio ($BELKA_PREFIX/pkg/local) y
+# deja la ruta guardada en BELKA_LOCAL_STORE_PATH.
+#
+# Argumentos:
+#   $1 - nombre normalizado del paquete
+#   $2 - archivo o directorio de origen
+#   $3 - tipo: tar | appimage | dir
+belka_dc_local_store_put() {
+    _belka_dc_lsp_name=$1
+    _belka_dc_lsp_src=$2
+    _belka_dc_lsp_type=$3
+    belka_dc_valid_name "$_belka_dc_lsp_name" || return 1
+    [ -n "$_belka_dc_lsp_src" ] || return 1
+    _belka_dc_lsp_root=$BELKA_PREFIX/pkg/local
+    case $_belka_dc_lsp_type in
+        appimage)
+            _belka_dc_lsp_dir=$_belka_dc_lsp_root/appimage/$_belka_dc_lsp_name
+            _belka_dc_lsp_dst=$_belka_dc_lsp_dir/$_belka_dc_lsp_name.AppImage
+            ;;
+        dir)
+            _belka_dc_lsp_dir=$_belka_dc_lsp_root/tar/$_belka_dc_lsp_name
+            _belka_dc_lsp_dst=$_belka_dc_lsp_dir/tree
+            ;;
+        *)
+            _belka_dc_lsp_dir=$_belka_dc_lsp_root/tar/$_belka_dc_lsp_name
+            _belka_dc_lsp_base=${_belka_dc_lsp_src##*/}
+            [ -n "$_belka_dc_lsp_base" ] || _belka_dc_lsp_base=source.tar
+            # Si el origen es una copia de cache (<sha>-<nombre>), se guarda
+            # con el nombre limpio para que el almacen quede legible.
+            _belka_dc_lsp_pfx=${_belka_dc_lsp_base%%-*}
+            if [ "${#_belka_dc_lsp_pfx}" -eq 64 ]; then
+                case $_belka_dc_lsp_pfx in
+                    *[!0-9a-f]*) ;;
+                    *) _belka_dc_lsp_base=${_belka_dc_lsp_base#*-} ;;
+                esac
+            fi
+            _belka_dc_lsp_dst=$_belka_dc_lsp_dir/$_belka_dc_lsp_base
+            ;;
+    esac
+    BELKA_LOCAL_STORE_PATH=$_belka_dc_lsp_dst
+    [ -e "$_belka_dc_lsp_dst" ] && return 0
+    mkdir -p "$_belka_dc_lsp_dir" || return 1
+    if [ "$_belka_dc_lsp_type" = dir ]; then
+        mkdir -p "$_belka_dc_lsp_dst" || return 1
+        cp -a "$_belka_dc_lsp_src/." "$_belka_dc_lsp_dst/" || return 1
+    else
+        cp -f "$_belka_dc_lsp_src" "$_belka_dc_lsp_dst" || return 1
+        [ "$_belka_dc_lsp_type" = appimage ] &&
+            chmod +x "$_belka_dc_lsp_dst" 2>/dev/null
+    fi
+    return 0
+}
+
 # Resuelve un paquete de [local]. Si el archivo original ya no existe, intenta
 # reutilizar la copia fijada en belka.lock o una copia en cache/store.
 belka_dc_resolve_local() {
@@ -1736,8 +1869,20 @@ belka_dc_resolve_local() {
     case $_belka_dc_rloc_path in
         *.AppImage|*.appimage) _belka_dc_rloc_type=appimage ;;
     esac
+    [ -d "$_belka_dc_rloc_path" ] && _belka_dc_rloc_type=dir
 
-    if [ -f "$_belka_dc_rloc_path" ]; then
+    if [ -d "$_belka_dc_rloc_path" ]; then
+        # Arbol ya extraido (paquete local guardado como directorio).
+        _belka_dc_rloc_sha=$(belka_dc_tree_sha "$_belka_dc_rloc_path" \
+            2>/dev/null || printf '')
+        [ -n "$_belka_dc_rloc_sha" ] || {
+            belka_log ERROR "local.$_belka_dc_rloc_name: no se pudo calcular el sha256 del arbol"
+            return $BELKA_EX_VERIFY
+        }
+        _belka_dc_rloc_short=$(printf '%s' "$_belka_dc_rloc_sha" | cut -c1-12)
+        _belka_dc_rloc_ver=local-$_belka_dc_rloc_short
+        _belka_dc_rloc_url=file://$_belka_dc_rloc_path
+    elif [ -f "$_belka_dc_rloc_path" ]; then
         _belka_dc_rloc_sha=$(belka_sha256 "$_belka_dc_rloc_path" 2>/dev/null || printf '')
         [ -n "$_belka_dc_rloc_sha" ] || {
             belka_log ERROR "local.$_belka_dc_rloc_name: no se pudo calcular el sha256"
@@ -2567,6 +2712,37 @@ belka_dc_store_ensure() {
 
     _belka_dc_se_base=$BELKA_PREFIX/store/$_belka_dc_se_name
     mkdir -p "$_belka_dc_se_base" || return 1
+
+    if [ "$_belka_dc_se_type" = dir ]; then
+        # Arbol local ya extraido: se copia directo, sin blob ni sha de archivo.
+        _belka_dc_se_src=${_belka_dc_se_url#file://}
+        [ -d "$_belka_dc_se_src" ] || {
+            belka_log ERROR "$_belka_dc_se_name: no existe el arbol $_belka_dc_se_src"
+            return $BELKA_EX_USAGE
+        }
+        _belka_dc_se_stage=$(mktemp -d "$_belka_dc_se_base/.stage.XXXXXX" 2>/dev/null)
+        if [ -z "$_belka_dc_se_stage" ]; then
+            belka_log ERROR "no se pudo crear el staging de $_belka_dc_se_name"
+            return 1
+        fi
+        if ! cp -a "$_belka_dc_se_src/." "$_belka_dc_se_stage/"; then
+            rm -rf "$_belka_dc_se_stage"
+            return 1
+        fi
+        if ! mkdir -p "$_belka_dc_se_base/$_belka_dc_se_ver"; then
+            rm -rf "$_belka_dc_se_stage"
+            return 1
+        fi
+        if [ -e "$_belka_dc_se_tree" ]; then
+            rm -rf "$_belka_dc_se_stage"
+        elif ! mv "$_belka_dc_se_stage" "$_belka_dc_se_tree"; then
+            rm -rf "$_belka_dc_se_stage"
+            belka_log ERROR "no se pudo mover el store de $_belka_dc_se_name"
+            return 1
+        fi
+        return 0
+    fi
+
     belka_dc_blob_fetch "$_belka_dc_se_url" "$_belka_dc_se_sha" || return $?
 
     _belka_dc_se_stage=$(mktemp -d "$_belka_dc_se_base/.stage.XXXXXX" 2>/dev/null)
@@ -3663,7 +3839,7 @@ belka_dc_toml_pkg_present() {
                 }
                 next
             }
-            if (sec == "" && line ~ /^packages[ \t]*=/) {
+            if (sec == "" && (line ~ /^packages[ \t]*=/ || line ~ /^local[ \t]*=/)) {
                 if (line ~ /\]/) {
                     if (index(line, "\"" name "\"") > 0 ||
                         index(line, "\"" name "@") > 0) { print "yes"; exit }
@@ -3796,7 +3972,7 @@ belka_dc_toml_rm_pkg() {
                 print raw
                 next
             }
-            if (sec == "" && line ~ /^packages[ \t]*=/) {
+            if (sec == "" && (line ~ /^packages[ \t]*=/ || line ~ /^local[ \t]*=/)) {
                 if (line ~ /\]/) {
                     if (index(line, "\"" name "\"") > 0 ||
                         index(line, "\"" name "@") > 0) {
@@ -3956,56 +4132,190 @@ belka_cmd_rm() {
 # Intenta deducir el comando expuesto por un paquete imperativo (symlink en bin/).
 belka_dc_import_exec() {
     _belka_dc_ie_name=$1
+    # Se prefiere un nombre valido para belka.toml (puede haber enlaces con
+    # espacios, como el nombre original del paquete).
+    _belka_dc_ie_fallback=''
     for _belka_dc_ie_link in "$BELKA_PREFIX/bin"/*; do
         [ -L "$_belka_dc_ie_link" ] || continue
         _belka_dc_ie_t=$(readlink "$_belka_dc_ie_link" 2>/dev/null) || continue
         case $_belka_dc_ie_t in
-            */pkg/"$_belka_dc_ie_name"/*|*/pkg/"$_belka_dc_ie_name"|*/pkg/"$_belka_dc_ie_name"/bin/*)
-                basename "$_belka_dc_ie_link"
-                return 0
+            */pkg/"$_belka_dc_ie_name"/*|*/pkg/"$_belka_dc_ie_name"|*/pkg/"$_belka_dc_ie_name"/bin/*|*/pkg/*/"$_belka_dc_ie_name"/*|*/pkg/*/"$_belka_dc_ie_name"|*/pkg/*/"$_belka_dc_ie_name"/bin/*)
+                _belka_dc_ie_b=$(basename "$_belka_dc_ie_link")
+                if belka_dc_valid_name "$_belka_dc_ie_b"; then
+                    printf '%s\n' "$_belka_dc_ie_b"
+                    return 0
+                fi
+                [ -n "$_belka_dc_ie_fallback" ] || _belka_dc_ie_fallback=$_belka_dc_ie_b
                 ;;
+        esac
+    done
+    [ -n "$_belka_dc_ie_fallback" ] || return 1
+    printf '%s\n' "$_belka_dc_ie_fallback"
+}
+
+# Devuelve 0 si una fuente (source o url) apunta a un archivo de la maquina.
+belka_dc_import_is_local() {
+    _belka_il_src=$1
+    _belka_il_url=$2
+    _belka_il_tilde='~'
+    for _belka_il_v in "$_belka_il_src" "$_belka_il_url"; do
+        case $_belka_il_v in
+            ''|-) continue ;;
+            file://*|/*|"$_belka_il_tilde"|"$_belka_il_tilde"/*) return 0 ;;
+            *://*|github:*|git@*) continue ;;
+            *) return 0 ;;
         esac
     done
     return 1
 }
 
-# Normaliza una entrada [local] para "belka import" e imprime nombre<TAB>ruta.
+# Busca el origen de un paquete local para guardarlo en el almacen propio.
 #
-# Si la ruta original ya no existe, intenta usar una copia en cache con el
-# mismo sha256. Si no hay copia, conserva la ruta original y avisa.
-belka_dc_import_local() {
-    _belka_dc_il_name=$1
-    _belka_dc_il_path=$2
-    _belka_dc_il_sha=$3
-    _belka_dc_il_tarball=$4
-    case $_belka_dc_il_path in
-        file://*) _belka_dc_il_path=${_belka_dc_il_path#file://} ;;
+# Prueba, en orden: la ruta declarada, una copia en cache por sha256 y el
+# arbol extraido que dejo el modo imperativo. Deja el resultado en
+# BELKA_IMPORT_LOCAL_PATH y BELKA_IMPORT_LOCAL_TYPE (tar | appimage | dir).
+#
+# Argumentos: nombre-original source url tipo sha tarball
+belka_dc_import_local_source() {
+    _belka_ils_raw=$1
+    _belka_ils_source=$2
+    _belka_ils_url=$3
+    _belka_ils_type=$4
+    _belka_ils_sha=$5
+    _belka_ils_tarball=$6
+    BELKA_IMPORT_LOCAL_PATH='' BELKA_IMPORT_LOCAL_TYPE=''
+
+    _belka_ils_cand=''
+    case $_belka_ils_source in
+        ''|-) _belka_ils_cand=$_belka_ils_url ;;
+        *) _belka_ils_cand=$_belka_ils_source ;;
     esac
-    _belka_dc_il_tilde='~'
-    case $_belka_dc_il_path in
-        "$_belka_dc_il_tilde") _belka_dc_il_path=$HOME ;;
-        "$_belka_dc_il_tilde"/*)
-            _belka_dc_il_path=$HOME/${_belka_dc_il_path#"$_belka_dc_il_tilde"/}
+    case $_belka_ils_cand in
+        file://*) _belka_ils_cand=${_belka_ils_cand#file://} ;;
+    esac
+    _belka_ils_tilde='~'
+    case $_belka_ils_cand in
+        "$_belka_ils_tilde") _belka_ils_cand=$HOME ;;
+        "$_belka_ils_tilde"/*)
+            _belka_ils_cand=$HOME/${_belka_ils_cand#"$_belka_ils_tilde"/}
             ;;
     esac
-    if [ -n "$_belka_dc_il_path" ] && [ ! -f "$_belka_dc_il_path" ]; then
-        _belka_dc_il_base=${_belka_dc_il_path##*/}
-        _belka_dc_il_cached=$(belka_dc_local_cached "$_belka_dc_il_sha" \
-            "$_belka_dc_il_base" 2>/dev/null) || _belka_dc_il_cached=''
-        if [ -z "$_belka_dc_il_cached" ] && [ -n "$_belka_dc_il_tarball" ] &&
-           [ "$_belka_dc_il_tarball" != "$_belka_dc_il_base" ]; then
-            _belka_dc_il_cached=$(belka_dc_local_cached "$_belka_dc_il_sha" \
-                "$_belka_dc_il_tarball" 2>/dev/null) || _belka_dc_il_cached=''
-        fi
-        if [ -n "$_belka_dc_il_cached" ]; then
-            belka_log WARN "import: $_belka_dc_il_name: no existe $_belka_dc_il_path; se usa la copia en cache $_belka_dc_il_cached"
-            _belka_dc_il_path=$_belka_dc_il_cached
-        else
-            belka_log WARN "import: $_belka_dc_il_name: no existe $_belka_dc_il_path; belka switch usara la copia del store si esta disponible"
-        fi
+    # Ruta relativa: probar el directorio actual y despues HOME.
+    case $_belka_ils_cand in
+        ''|/*) ;;
+        *)
+            if [ ! -e "$_belka_ils_cand" ] && [ -e "$HOME/$_belka_ils_cand" ]; then
+                _belka_ils_cand=$HOME/$_belka_ils_cand
+            fi
+            ;;
+    esac
+
+    _belka_ils_path=''
+    _belka_ils_hint=$_belka_ils_type
+    if [ -n "$_belka_ils_cand" ] && [ -f "$_belka_ils_cand" ]; then
+        _belka_ils_path=$_belka_ils_cand
+    elif [ -n "$_belka_ils_cand" ] && [ -d "$_belka_ils_cand" ]; then
+        _belka_ils_path=$_belka_ils_cand
+        _belka_ils_hint=dir
     fi
-    [ -n "$_belka_dc_il_path" ] || return 1
-    printf '%s\t%s\n' "$_belka_dc_il_name" "$_belka_dc_il_path"
+
+    if [ -z "$_belka_ils_path" ] && [ -n "$_belka_ils_sha" ]; then
+        _belka_ils_base=${_belka_ils_cand##*/}
+        [ -n "$_belka_ils_base" ] || _belka_ils_base=$_belka_ils_tarball
+        _belka_ils_path=$(belka_dc_local_cached "$_belka_ils_sha" \
+            "$_belka_ils_base" 2>/dev/null) || _belka_ils_path=''
+    fi
+
+    if [ -z "$_belka_ils_path" ]; then
+        for _belka_ils_pt in appimage tar; do
+            [ -d "$BELKA_PREFIX/pkg/$_belka_ils_pt/$_belka_ils_raw" ] ||
+                continue
+            if [ "$_belka_ils_pt" = appimage ]; then
+                for _belka_ils_f in "$BELKA_PREFIX/pkg/appimage/$_belka_ils_raw"/*; do
+                    [ -f "$_belka_ils_f" ] || continue
+                    _belka_ils_path=$_belka_ils_f
+                    _belka_ils_hint=appimage
+                    break
+                done
+            else
+                _belka_ils_path=$BELKA_PREFIX/pkg/tar/$_belka_ils_raw
+                _belka_ils_hint=dir
+            fi
+            [ -n "$_belka_ils_path" ] && break
+        done
+    fi
+
+    [ -n "$_belka_ils_path" ] || return 1
+
+    if [ -d "$_belka_ils_path" ]; then
+        BELKA_IMPORT_LOCAL_TYPE=dir
+    else
+        case $_belka_ils_hint in
+            appimage) BELKA_IMPORT_LOCAL_TYPE=appimage ;;
+            dir) BELKA_IMPORT_LOCAL_TYPE=dir ;;
+            *)
+                case $_belka_ils_path in
+                    *.AppImage|*.appimage)
+                        BELKA_IMPORT_LOCAL_TYPE=appimage
+                        ;;
+                    *) BELKA_IMPORT_LOCAL_TYPE=tar ;;
+                esac
+                ;;
+        esac
+    fi
+    BELKA_IMPORT_LOCAL_PATH=$_belka_ils_path
+    return 0
+}
+
+# Descarga (o usa el cache de) los indices y deja nombre<TAB>version<TAB>sha
+# en conocido-versiones, y solo los nombres en conocido-nombres.
+belka_dc_import_repo_names() {
+    _belka_irn_repos=$1
+    _belka_irn_names=$2
+    _belka_irn_vers=$3
+    : > "$_belka_irn_names"
+    : > "$_belka_irn_vers"
+    while IFS= read -r _belka_irn_repo; do
+        [ -n "$_belka_irn_repo" ] || continue
+        if belka_dc_repo_fetch "$_belka_irn_repo" 2>/dev/null; then
+            awk -F'\t' '
+                { sub(/\r$/, "") }
+                /^[ \t]*#/ || /^[ \t]*$/ { next }
+                NF >= 2 { print $1 "\t" $2 "\t" (NF >= 4 ? $4 : "") }
+            ' "$BELKA_DC_REPO_INDEX" >> "$_belka_irn_vers"
+        else
+            belka_log WARN "import: no se pudo leer el indice de $_belka_irn_repo; esos paquetes quedaran como [external]"
+        fi
+    done < "$_belka_irn_repos"
+    cut -f1 "$_belka_irn_vers" | LC_ALL=C sort -u > "$_belka_irn_names"
+}
+
+# Devuelve 0 si nombre@version existe en el listado conocido-versiones.
+belka_dc_index_has_version() {
+    _belka_ihv_vers=$1
+    _belka_ihv_name=$2
+    _belka_ihv_ver=$3
+    [ -f "$_belka_ihv_vers" ] || return 1
+    awk -F'\t' -v n="$_belka_ihv_name" -v v="$_belka_ihv_ver" '
+        function eq(a, b) { sub(/^v/, "", a); sub(/^v/, "", b); return a == b }
+        $1 == n && eq($2, v) { f = 1 }
+        END { exit f ? 0 : 1 }
+    ' "$_belka_ihv_vers"
+}
+
+# Devuelve 0 si nombre+sha256 coincide con una fila del indice.
+belka_dc_index_has_sha() {
+    _belka_ihs_vers=$1
+    _belka_ihs_name=$2
+    _belka_ihs_sha=$3
+    [ -f "$_belka_ihs_vers" ] || return 1
+    [ -n "$_belka_ihs_sha" ] || return 1
+    awk -F'\t' -v n="$_belka_ihs_name" -v s="$_belka_ihs_sha" '
+        BEGIN { s = tolower(s) }
+        { t = tolower($3) }
+        $1 == n && t != "" && t == s { f = 1 }
+        END { exit f ? 0 : 1 }
+    ' "$_belka_ihs_vers"
 }
 
 # Comando 'import': genera belka.toml a partir de lo que ya esta instalado.
@@ -4037,29 +4347,41 @@ belka_cmd_import() {
     rm -rf "$_belka_imp_dir"
     mkdir -p "$_belka_imp_dir" || return 1
     : > "$_belka_imp_dir/repos"
-    : > "$_belka_imp_dir/pkgs"
-    : > "$_belka_imp_dir/ext"
-    : > "$_belka_imp_dir/local"
+    : > "$_belka_imp_dir/records"
 
+    # 1) Recolecta un registro por paquete instalado (sin clasificar todavia).
     for _belka_imp_state in "$BELKA_STATE_DIR"/*; do
         [ -d "$_belka_imp_state" ] || continue
-        _belka_imp_name=$(basename "$_belka_imp_state")
-        belka_dc_valid_name "$_belka_imp_name" || continue
+        _belka_imp_raw=$(basename "$_belka_imp_state")
         _belka_imp_manifest=$_belka_imp_state/manifest
         _belka_imp_origin=$_belka_imp_state/.origin
         [ -f "$_belka_imp_manifest" ] || [ -f "$_belka_imp_origin" ] || continue
+
+        # Nombre valido para belka.toml (los nombres imperativos pueden traer
+        # espacios u otros caracteres no admitidos).
+        _belka_imp_name=$_belka_imp_raw
+        if ! belka_dc_valid_name "$_belka_imp_name"; then
+            _belka_imp_sug=$(belka_dc_import_exec "$_belka_imp_raw" 2>/dev/null) ||
+                _belka_imp_sug=''
+            if [ -n "$_belka_imp_sug" ] &&
+               belka_dc_valid_name "$_belka_imp_sug"; then
+                _belka_imp_name=$_belka_imp_sug
+            else
+                _belka_imp_name=$(belka_dc_name_sanitize "$_belka_imp_raw")
+            fi
+        fi
 
         _belka_imp_kind='' _belka_imp_source='' _belka_imp_ver=''
         _belka_imp_url='' _belka_imp_type='' _belka_imp_exec=''
         _belka_imp_sha='' _belka_imp_tarball=''
         if [ -f "$_belka_imp_origin" ]; then
-            _belka_imp_kind=$(belka_dc_origin_get "$_belka_imp_name" kind) || _belka_imp_kind=''
-            _belka_imp_source=$(belka_dc_origin_get "$_belka_imp_name" source) || _belka_imp_source=''
-            _belka_imp_ver=$(belka_dc_origin_get "$_belka_imp_name" version) || _belka_imp_ver=''
-            _belka_imp_url=$(belka_dc_origin_get "$_belka_imp_name" url) || _belka_imp_url=''
-            _belka_imp_type=$(belka_dc_origin_get "$_belka_imp_name" type) || _belka_imp_type=''
-            _belka_imp_exec=$(belka_dc_origin_get "$_belka_imp_name" exec) || _belka_imp_exec=''
-            _belka_imp_sha=$(belka_dc_origin_get "$_belka_imp_name" sha256) || _belka_imp_sha=''
+            _belka_imp_kind=$(belka_dc_origin_get "$_belka_imp_raw" kind) || _belka_imp_kind=''
+            _belka_imp_source=$(belka_dc_origin_get "$_belka_imp_raw" source) || _belka_imp_source=''
+            _belka_imp_ver=$(belka_dc_origin_get "$_belka_imp_raw" version) || _belka_imp_ver=''
+            _belka_imp_url=$(belka_dc_origin_get "$_belka_imp_raw" url) || _belka_imp_url=''
+            _belka_imp_type=$(belka_dc_origin_get "$_belka_imp_raw" type) || _belka_imp_type=''
+            _belka_imp_exec=$(belka_dc_origin_get "$_belka_imp_raw" exec) || _belka_imp_exec=''
+            _belka_imp_sha=$(belka_dc_origin_get "$_belka_imp_raw" sha256) || _belka_imp_sha=''
         fi
         if [ -f "$_belka_imp_manifest" ]; then
             belka_manifest_read "$_belka_imp_manifest" || continue
@@ -4070,64 +4392,35 @@ belka_cmd_import() {
             _belka_imp_tarball=$BELKA_M_TARBALL
         fi
         if [ -z "$_belka_imp_exec" ] || [ "$_belka_imp_exec" = - ]; then
-            _belka_imp_exec=$(belka_dc_import_exec "$_belka_imp_name" 2>/dev/null) ||
+            _belka_imp_exec=$(belka_dc_import_exec "$_belka_imp_raw" 2>/dev/null) ||
                 _belka_imp_exec=''
         fi
         case $_belka_imp_ver in -|'') _belka_imp_ver='' ;; esac
+        case $_belka_imp_source in -) _belka_imp_source='' ;; esac
+        case $_belka_imp_url in -) _belka_imp_url='' ;; esac
+        case $_belka_imp_type in -) _belka_imp_type='' ;; esac
+        case $_belka_imp_exec in -) _belka_imp_exec='' ;; esac
+        case $_belka_imp_sha in -) _belka_imp_sha='' ;; esac
 
-        case $_belka_imp_kind in
-            repo)
-                [ -n "$_belka_imp_source" ] && [ "$_belka_imp_source" != - ] &&
-                    printf '%s\n' "$_belka_imp_source" >> "$_belka_imp_dir/repos"
-                if [ -n "$_belka_imp_ver" ] &&
-                   belka_dc_valid_version "$_belka_imp_ver"; then
-                    printf '%s@%s\n' "$_belka_imp_name" "$_belka_imp_ver" \
-                        >> "$_belka_imp_dir/pkgs"
-                else
-                    printf '%s\n' "$_belka_imp_name" >> "$_belka_imp_dir/pkgs"
-                fi
-                ;;
-            local)
-                _belka_imp_path=$_belka_imp_source
-                case $_belka_imp_path in
-                    -|'') _belka_imp_path=$_belka_imp_url ;;
-                esac
-                belka_dc_import_local "$_belka_imp_name" "$_belka_imp_path" \
-                    "$_belka_imp_sha" "$_belka_imp_tarball" \
-                    >> "$_belka_imp_dir/local"
-                ;;
-            external)
-                [ "$_belka_imp_source" = - ] && _belka_imp_source=$_belka_imp_url
-                _belka_imp_ver_out=${_belka_imp_ver:--}
-                _belka_imp_exec_out=${_belka_imp_exec:--}
-                printf '%s\t%s\t%s\t%s\n' "$_belka_imp_name" \
-                    "$_belka_imp_source" "$_belka_imp_ver_out" "$_belka_imp_exec_out" \
-                    >> "$_belka_imp_dir/ext"
-                ;;
-            *)
-                # Instalacion imperativa: se migra como local si el origen es
-                # un archivo de la maquina; si no, como external por URL exacta.
-                _belka_imp_ver_out=${_belka_imp_ver:--}
-                _belka_imp_exec_out=${_belka_imp_exec:--}
-                _belka_imp_tilde='~'
-                case $_belka_imp_url in
-                    file://*|/*|"$_belka_imp_tilde"|"$_belka_imp_tilde"/*)
-                        belka_dc_import_local "$_belka_imp_name" \
-                            "$_belka_imp_url" "$_belka_imp_sha" \
-                            "$_belka_imp_tarball" \
-                            >> "$_belka_imp_dir/local"
-                        ;;
-                    '')
-                        belka_log WARN "import: se omite $_belka_imp_name (sin URL)"
-                        ;;
-                    *)
-                        printf '%s\t%s\t%s\t%s\n' "$_belka_imp_name" \
-                            "$_belka_imp_url" "$_belka_imp_ver_out" \
-                            "$_belka_imp_exec_out" >> "$_belka_imp_dir/ext"
-                        ;;
-                esac
-                ;;
-        esac
+        if [ "$_belka_imp_kind" = repo ] && [ -n "$_belka_imp_source" ]; then
+            printf '%s\n' "$_belka_imp_source" >> "$_belka_imp_dir/repos"
+        fi
+        # read(1) colapsa tabuladores consecutivos (son IFS blanco), por eso
+        # los campos vacios se escriben como "-".
+        _belka_imp_kind_out=${_belka_imp_kind:--}
+        _belka_imp_source_out=${_belka_imp_source:--}
+        _belka_imp_ver_out=${_belka_imp_ver:--}
+        _belka_imp_url_out=${_belka_imp_url:--}
+        _belka_imp_type_out=${_belka_imp_type:--}
+        _belka_imp_exec_out=${_belka_imp_exec:--}
+        _belka_imp_sha_out=${_belka_imp_sha:--}
+        _belka_imp_tar_out=${_belka_imp_tarball:--}
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$_belka_imp_raw" "$_belka_imp_name" "$_belka_imp_kind_out" \
+            "$_belka_imp_source_out" "$_belka_imp_ver_out" \
+            "$_belka_imp_url_out" "$_belka_imp_type_out" \
+            "$_belka_imp_exec_out" "$_belka_imp_sha_out" \
+            "$_belka_imp_tar_out" >> "$_belka_imp_dir/records"
     done
 
     if [ ! -s "$_belka_imp_dir/repos" ]; then
@@ -4138,9 +4431,131 @@ belka_cmd_import() {
         printf '%s\n' "$_belka_imp_default" >> "$_belka_imp_dir/repos"
     fi
     LC_ALL=C sort -u "$_belka_imp_dir/repos" -o "$_belka_imp_dir/repos"
+
+    # 2) Si hay paquetes sin origen declarativo (instalacion imperativa),
+    #    consulta los indices para reconocer los que son paquetes del repo.
+    _belka_imp_known=$_belka_imp_dir/known
+    _belka_imp_vers=$_belka_imp_dir/known-vers
+    : > "$_belka_imp_known"
+    : > "$_belka_imp_vers"
+    if awk -F'\t' 'NF && $3 == "-" { f = 1 } END { exit f ? 0 : 1 }' \
+        "$_belka_imp_dir/records"; then
+        BELKA_DC_UPDATE=0
+        BELKA_DC_OFFLINE=0
+        belka_dc_import_repo_names "$_belka_imp_dir/repos" \
+            "$_belka_imp_known" "$_belka_imp_vers"
+    fi
+
+    : > "$_belka_imp_dir/pkgs"
+    : > "$_belka_imp_dir/ext"
+    : > "$_belka_imp_dir/localnames"
+    : > "$_belka_imp_dir/locals"
+    : > "$_belka_imp_dir/localpaths"
+
+    # 3) Clasifica cada paquete.
+    while IFS=$BELKA_TAB read -r _belka_imp_raw _belka_imp_name \
+        _belka_imp_kind _belka_imp_source _belka_imp_ver _belka_imp_url \
+        _belka_imp_type _belka_imp_exec _belka_imp_sha _belka_imp_tarball; do
+        [ -n "$_belka_imp_raw" ] || continue
+        [ "$_belka_imp_kind" = - ] && _belka_imp_kind=''
+        [ "$_belka_imp_source" = - ] && _belka_imp_source=''
+        [ "$_belka_imp_ver" = - ] && _belka_imp_ver=''
+        [ "$_belka_imp_url" = - ] && _belka_imp_url=''
+        [ "$_belka_imp_type" = - ] && _belka_imp_type=''
+        [ "$_belka_imp_exec" = - ] && _belka_imp_exec=''
+        [ "$_belka_imp_sha" = - ] && _belka_imp_sha=''
+        [ "$_belka_imp_tarball" = - ] && _belka_imp_tarball=''
+        case $_belka_imp_kind in
+            repo)
+                if [ -n "$_belka_imp_ver" ] &&
+                   belka_dc_valid_version "$_belka_imp_ver"; then
+                    printf '%s@%s\n' "$_belka_imp_name" "$_belka_imp_ver" \
+                        >> "$_belka_imp_dir/pkgs"
+                else
+                    printf '%s\n' "$_belka_imp_name" >> "$_belka_imp_dir/pkgs"
+                fi
+                continue
+                ;;
+            external)
+                [ -n "$_belka_imp_source" ] || _belka_imp_source=$_belka_imp_url
+                printf '%s\t%s\t%s\t%s\n' "$_belka_imp_name" \
+                    "$_belka_imp_source" "${_belka_imp_ver:--}" \
+                    "${_belka_imp_exec:--}" >> "$_belka_imp_dir/ext"
+                continue
+                ;;
+        esac
+
+        # Paquete instalado por nombre desde un repo: va a packages. Para no
+        # confundir un build local con un paquete homonimo del repo, se exige
+        # que coincida la version o el sha256 con el indice.
+        if [ "$_belka_imp_kind" != local ] &&
+           grep -qxF -- "$_belka_imp_name" "$_belka_imp_known"; then
+            if { [ -n "$_belka_imp_ver" ] &&
+                 belka_dc_valid_version "$_belka_imp_ver" &&
+                 belka_dc_index_has_version "$_belka_imp_vers" \
+                     "$_belka_imp_name" "$_belka_imp_ver"; } ||
+               belka_dc_index_has_sha "$_belka_imp_vers" \
+                   "$_belka_imp_name" "$_belka_imp_sha"; then
+                printf '%s\n' "$_belka_imp_name" >> "$_belka_imp_dir/pkgs"
+                continue
+            fi
+        fi
+
+        # Archivo local: se guarda en el almacen propio y se referencia por
+        # nombre. Si no hay forma de recuperarlo, se conserva la ruta.
+        if [ "$_belka_imp_kind" = local ] ||
+           belka_dc_import_is_local "$_belka_imp_source" "$_belka_imp_url"; then
+            _belka_imp_stored=0
+            if belka_dc_import_local_source "$_belka_imp_raw" \
+                "$_belka_imp_source" "$_belka_imp_url" "$_belka_imp_type" \
+                "$_belka_imp_sha" "$_belka_imp_tarball"; then
+                if [ "${BELKA_DRY_RUN:-0}" -eq 1 ]; then
+                    _belka_imp_store_path=$BELKA_IMPORT_LOCAL_PATH
+                    _belka_imp_stored=1
+                elif belka_dc_local_store_put "$_belka_imp_name" \
+                    "$BELKA_IMPORT_LOCAL_PATH" "$BELKA_IMPORT_LOCAL_TYPE"; then
+                    _belka_imp_store_path=$BELKA_LOCAL_STORE_PATH
+                    _belka_imp_stored=1
+                fi
+            fi
+            if [ "$_belka_imp_stored" -eq 1 ]; then
+                printf '%s\n' "$_belka_imp_name" \
+                    >> "$_belka_imp_dir/localnames"
+                printf '%s\t%s\n' "$_belka_imp_name" "$_belka_imp_store_path" \
+                    >> "$_belka_imp_dir/locals"
+                continue
+            fi
+            _belka_imp_path=$_belka_imp_source
+            case $_belka_imp_path in
+                ''|-) _belka_imp_path=$_belka_imp_url ;;
+            esac
+            case $_belka_imp_path in
+                file://*) _belka_imp_path=${_belka_imp_path#file://} ;;
+            esac
+            if [ -n "$_belka_imp_path" ] && [ "$_belka_imp_path" != - ]; then
+                printf '%s\t%s\n' "$_belka_imp_name" "$_belka_imp_path" \
+                    >> "$_belka_imp_dir/localpaths"
+                belka_log WARN "import: $_belka_imp_name no se pudo guardar en el almacen local; se conserva la ruta $_belka_imp_path"
+                continue
+            fi
+        fi
+
+        # Resto: external por URL exacta.
+        _belka_imp_url_out=$_belka_imp_url
+        if [ -z "$_belka_imp_url_out" ]; then
+            belka_log WARN "import: se omite $_belka_imp_name (sin URL)"
+            continue
+        fi
+        printf '%s\t%s\t%s\t%s\n' "$_belka_imp_name" "$_belka_imp_url_out" \
+            "${_belka_imp_ver:--}" "${_belka_imp_exec:--}" \
+            >> "$_belka_imp_dir/ext"
+    done < "$_belka_imp_dir/records"
+
     LC_ALL=C sort -u "$_belka_imp_dir/pkgs" -o "$_belka_imp_dir/pkgs"
     LC_ALL=C sort -u "$_belka_imp_dir/ext" -o "$_belka_imp_dir/ext"
-    LC_ALL=C sort -u "$_belka_imp_dir/local" -o "$_belka_imp_dir/local"
+    LC_ALL=C sort -u "$_belka_imp_dir/localnames" -o "$_belka_imp_dir/localnames"
+    LC_ALL=C sort -u "$_belka_imp_dir/locals" -o "$_belka_imp_dir/locals"
+    LC_ALL=C sort -u "$_belka_imp_dir/localpaths" -o "$_belka_imp_dir/localpaths"
 
     _belka_imp_generate() {
         printf '# belka.toml - configuración declarativa de Belka\n'
@@ -4154,6 +4569,16 @@ belka_cmd_import() {
             [ -n "$_belka_imp_l" ] && printf '  "%s",\n' "$_belka_imp_l"
         done < "$_belka_imp_dir/pkgs"
         printf ']\n'
+
+        # Paquetes locales por nombre (si todos se pudieron guardar).
+        if [ ! -s "$_belka_imp_dir/localpaths" ] &&
+           [ -s "$_belka_imp_dir/localnames" ]; then
+            printf '\nlocal = [\n'
+            while IFS= read -r _belka_imp_l; do
+                [ -n "$_belka_imp_l" ] && printf '  "%s",\n' "$_belka_imp_l"
+            done < "$_belka_imp_dir/localnames"
+            printf ']\n'
+        fi
 
         if [ -s "$_belka_imp_dir/ext" ]; then
             # Primero todas las claves simples, que deben ir antes de las
@@ -4217,12 +4642,18 @@ belka_cmd_import() {
             done < "$_belka_imp_dir/ext"
         fi
 
-        if [ -s "$_belka_imp_dir/local" ]; then
+        # Si algun local no se pudo guardar, se usa la tabla [local] con rutas
+        # para no perder ninguno (no puede convivir con local = [...]).
+        if [ -s "$_belka_imp_dir/localpaths" ]; then
             printf '\n[local]\n'
             while IFS=$BELKA_TAB read -r _belka_imp_n _belka_imp_p; do
                 [ -n "$_belka_imp_n" ] || continue
                 printf '%s = "%s"\n' "$_belka_imp_n" "$_belka_imp_p"
-            done < "$_belka_imp_dir/local"
+            done < "$_belka_imp_dir/locals"
+            while IFS=$BELKA_TAB read -r _belka_imp_n _belka_imp_p; do
+                [ -n "$_belka_imp_n" ] || continue
+                printf '%s = "%s"\n' "$_belka_imp_n" "$_belka_imp_p"
+            done < "$_belka_imp_dir/localpaths"
         fi
     }
 

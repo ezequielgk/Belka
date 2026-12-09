@@ -83,13 +83,30 @@ packages = [
 # Local
 #   Qué es:   archivos que ya tenés en tu máquina (AppImages o tarballs
 #             bajados a mano o sin URL)
-#   Formato:  nombre = "ruta/al/archivo"
+#
+#   Dos formas:
+#
+#   1) Por nombre (recomendado, lo genera `belka import`): Belka guarda una
+#      copia en el almacén local y la referencia por nombre.
+#        local = [
+#          "miapp",
+#          "herramienta",
+#        ]
+#
+#   2) Por ruta (para apuntar a un archivo concreto):
+#        [local]
+#        miapp       = "~/Descargas/miapp.AppImage"
+#        herramienta = "/opt/descargas/herramienta-2.0.tar.gz"
 #
 #   Notas:
 #     - Belka COPIA el archivo a su store, así que podés borrar el original
 #     - Se admite ~ para tu carpeta personal
 #     - Si reemplazás el archivo por otro, `belka diff` te avisa y lo
 #       aplicás con `belka update nombre`
+local = [
+  # "miapp",
+]
+
 [local]
 # miapp       = "~/Descargas/miapp.AppImage"
 # herramienta = "/opt/descargas/herramienta-2.0.tar.gz"

@@ -8,13 +8,24 @@
   `[external]` se escriben antes de las subtablas `[external.<nombre>]`. Antes,
   un paquete como `librewolf` quedaba anidado dentro de otro (`helium`) y
   desaparecía.
-- `belka import` clasifica como `[local]` los paquetes instalados desde
-  archivos locales (rutas absolutas, `file://` o `~`), en lugar de emitirlos
-  como `[external]`.
-- Los paquetes de `[local]` siguen funcionando aunque el archivo original ya no
+- `belka import` clasifica como locales los paquetes instalados desde archivos
+  locales (rutas absolutas, `file://` o `~`) o desde un árbol ya extraído, en
+  lugar de emitirlos como `[external]`.
+- Nuevo formato `local = ["nombre", ...]`: los paquetes locales se guardan en
+  `~/.local/belka/pkg/local/` y se referencian por nombre, sin rutas. `belka
+  import` copia el archivo (o el árbol extraído) a ese almacén y emite la lista;
+  si no puede recuperar el archivo, usa la tabla `[local]` con ruta como
+  respaldo.
+- `belka import` consulta los índices de los repos (con respaldo si la red
+  falla) para que los paquetes instalados por nombre que existen en el repo se
+  importen como `packages`; si el índice no está disponible, se mantiene el
+  comportamiento anterior.
+- Los nombres imperativos con caracteres no admitidos (por ejemplo `Antigravity
+  IDE`) se sanean al importar, prefiriendo el nombre del ejecutable.
+- Los paquetes locales siguen funcionando aunque el archivo original ya no
   exista: se reutiliza la versión y el checksum del `belka.lock` y, si falta el
-  store, se recupera una copia desde la caché. Si no hay copia disponible, se
-  conserva la ruta original y se avisa.
+  store, se recupera una copia desde la caché o desde el almacén local. Si no
+  hay copia disponible, se conserva la ruta original y se avisa.
 
 ## 2.1.1
 

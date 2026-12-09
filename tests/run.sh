@@ -2026,9 +2026,19 @@ test_import_local_path() {
 
     t_belka import > /dev/null 2>&1 || return 1
     _toml=$T/xdg/belka/belka.toml
-    grep -q '^\[local\]$' "$_toml" || return 1
-    t_line "$_toml" "mytool = \"$T/dl/mytool.tar.gz\"" || return 1
-    t_line "$_toml" "filetool = \"$T/dl/filetool.tar.gz\"" || return 1
+    grep -q '^local = \[$' "$_toml" || return 1
+    t_line "$_toml" '  "mytool",' || return 1
+    t_line "$_toml" '  "filetool",' || return 1
+    if grep -q "^\[local\]$" "$_toml"; then
+        printf 'import no deberia usar la tabla [local] si pudo guardar los archivos\n' >&2
+        return 1
+    fi
+    if grep -q '^mytool = ' "$_toml"; then
+        printf 'import no deberia declarar rutas para mytool\n' >&2
+        return 1
+    fi
+    [ -f "$T/prefix/pkg/local/tar/mytool/mytool.tar.gz" ] || return 1
+    [ -f "$T/prefix/pkg/local/tar/filetool/filetool.tar.gz" ] || return 1
     t_belka __dc-dump > "$T/out" 2>&1 || return 1
     grep -q "^local$(printf '\t')mytool$(printf '\t')" "$T/out" || return 1
     grep -q "^local$(printf '\t')filetool$(printf '\t')" "$T/out" || return 1
@@ -2049,8 +2059,12 @@ test_import_local_missing_cache() {
     rm -f "$T/dl/mytool.tar.gz"
 
     t_belka import > /dev/null 2>&1 || return 1
-    t_line "$T/xdg/belka/belka.toml" \
-        "mytool = \"$T/cache/dc/blobs/$_sha-mytool.tar.gz\"" || return 1
+    _toml=$T/xdg/belka/belka.toml
+    grep -q '^local = \[$' "$_toml" || return 1
+    t_line "$_toml" '  "mytool",' || return 1
+    _stored=$T/prefix/pkg/local/tar/mytool/mytool.tar.gz
+    [ -f "$_stored" ] || return 1
+    [ "$(t_sha "$_stored")" = "$_sha" ] || return 1
 }
 
 test_local_missing_uses_store() {
@@ -2140,6 +2154,135 @@ test_import_generation() {
     grep -q 'foo@1.0' "$_toml"
 }
 
+# Un paquete instalado por nombre (sin .origin, solo manifest) y presente en el
+# indice del repo debe importarse como package, no como external.
+test_import_repo_membership() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/state/foo"
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$SHA_A")" || return 1
+    t_url 'https://idx.test/packages.tsv' "$T/repo/packages.tsv"
+    T_INDEX_URL='https://idx.test/packages.tsv'
+    export T_INDEX_URL
+    printf 'name=foo\nversion=1.0\nurl=https://dl.test/foo.tar.gz\nsha256=%s\ntarball=foo.tar.gz\ntype=tar\n' \
+        "$SHA_A" > "$T/state/foo/manifest" || return 1
+
+    t_belka import > /dev/null 2>&1 || {
+        unset T_INDEX_URL
+        return 1
+    }
+    unset T_INDEX_URL
+    _toml=$T/xdg/belka/belka.toml
+    t_line "$_toml" '  "foo",' || return 1
+    if grep -q '^\[external\]' "$_toml"; then
+        printf 'foo es del repo: no deberia ir a [external]\n' >&2
+        return 1
+    fi
+    if grep -q '^local = \[' "$_toml"; then
+        printf 'foo es del repo: no deberia ir a local\n' >&2
+        return 1
+    fi
+    t_belka __dc-dump > "$T/out" 2>&1 || return 1
+    grep -q "^package$(printf '\t')foo$(printf '\t')" "$T/out" || return 1
+}
+
+# Tras importar un local, se guarda en el almacen y se referencia por nombre;
+# el paquete sigue funcionando aunque se borre el archivo original.
+test_import_local_store_by_name() {
+    T=$(t_sandbox)
+    mkdir -p "$T/build/mytool/bin" "$T/state/mytool" "$T/repo"
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'otro\t9.9\thttps://dl.test/otro.tar.gz\t%s\tOtro\totro\tUtility\tN\ttar' "$SHA_B")"
+    T_INDEX_URL="file://$T/repo/packages.tsv"
+    export T_INDEX_URL
+    printf '#!/bin/sh\nexit 0\n' > "$T/build/mytool/bin/mytool" || return 1
+    chmod +x "$T/build/mytool/bin/mytool" || return 1
+    tar -czf "$T/mytool.tar.gz" -C "$T/build" mytool || return 1
+    _sha=$(t_sha "$T/mytool.tar.gz")
+    printf 'name=mytool\nversion=local\nurl=%s\nsha256=%s\ntarball=mytool.tar.gz\ntype=tar\n' \
+        "$T/mytool.tar.gz" "$_sha" > "$T/state/mytool/manifest" || return 1
+
+    t_belka import > /dev/null 2>&1 || {
+        unset T_INDEX_URL
+        return 1
+    }
+    unset T_INDEX_URL
+    _toml=$T/xdg/belka/belka.toml
+    grep -q '^local = \[$' "$_toml" || return 1
+    t_line "$_toml" '  "mytool",' || return 1
+    [ -f "$T/prefix/pkg/local/tar/mytool/mytool.tar.gz" ] || return 1
+
+    rm -f "$T/mytool.tar.gz" || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -x "$T/prefix/current/bin/mytool" ] || return 1
+}
+
+# Si solo queda el arbol extraido en pkg/<tipo>/<nombre>/, import lo copia
+# como directorio y luego switch lo instala sin el tar original.
+test_import_local_dir_tree() {
+    T=$(t_sandbox)
+    mkdir -p "$T/prefix/pkg/tar/dirtool/bin" "$T/state/dirtool" "$T/repo"
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'otro\t9.9\thttps://dl.test/otro.tar.gz\t%s\tOtro\totro\tUtility\tN\ttar' "$SHA_B")"
+    T_INDEX_URL="file://$T/repo/packages.tsv"
+    export T_INDEX_URL
+    printf '#!/bin/sh\nexit 0\n' > "$T/prefix/pkg/tar/dirtool/bin/dirtool" || return 1
+    chmod +x "$T/prefix/pkg/tar/dirtool/bin/dirtool" || return 1
+    printf 'name=dirtool\nversion=local\nurl=/noexiste/dirtool.tar.gz\nsha256=%s\ntarball=dirtool.tar.gz\ntype=tar\n' \
+        "$SHA_A" > "$T/state/dirtool/manifest" || return 1
+
+    t_belka import > /dev/null 2>&1 || {
+        unset T_INDEX_URL
+        return 1
+    }
+    unset T_INDEX_URL
+    _toml=$T/xdg/belka/belka.toml
+    grep -q '^local = \[$' "$_toml" || return 1
+    t_line "$_toml" '  "dirtool",' || return 1
+    [ -x "$T/prefix/pkg/local/tar/dirtool/tree/bin/dirtool" ] || return 1
+
+    rm -rf "$T/prefix/pkg/tar/dirtool" || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -x "$T/prefix/current/bin/dirtool" ] || return 1
+}
+
+# Los nombres imperativos con espacios se sanean al importar y se guardan con
+# un nombre valido (se prefiere el nombre del ejecutable).
+test_import_sanitize_name() {
+    T=$(t_sandbox)
+    mkdir -p "$T/prefix/pkg/tar/Antigravity IDE/bin" "$T/state/Antigravity IDE" \
+        "$T/prefix/bin" "$T/repo"
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'otro\t9.9\thttps://dl.test/otro.tar.gz\t%s\tOtro\totro\tUtility\tN\ttar' "$SHA_B")" \
+        "$(printf 'antigravity-ide\t2.9.0\thttps://dl.test/antigravity.AppImage\t%s\tAntigravity\tantigravity-ide\tDevelopment\tN\tappimage' "$SHA_B")"
+    T_INDEX_URL="file://$T/repo/packages.tsv"
+    export T_INDEX_URL
+    printf '#!/bin/sh\nexit 0\n' > "$T/prefix/pkg/tar/Antigravity IDE/bin/antigravity-ide" || return 1
+    chmod +x "$T/prefix/pkg/tar/Antigravity IDE/bin/antigravity-ide" || return 1
+    ln -s "../pkg/tar/Antigravity IDE/bin/antigravity-ide" \
+        "$T/prefix/bin/antigravity-ide" || return 1
+    printf 'name=Antigravity IDE\nversion=local\nurl=%s/Descargas/Antigravity IDE.tar.gz\nsha256=%s\n' \
+        "$T" "$SHA_A" > "$T/state/Antigravity IDE/manifest" || return 1
+
+    t_belka import > /dev/null 2>&1 || {
+        unset T_INDEX_URL
+        return 1
+    }
+    unset T_INDEX_URL
+    _toml=$T/xdg/belka/belka.toml
+    grep -q '^local = \[$' "$_toml" || return 1
+    t_line "$_toml" '  "antigravity-ide",' || return 1
+    if grep -q 'Antigravity IDE' "$_toml"; then
+        printf 'el nombre con espacios deberia sanearse\n' >&2
+        return 1
+    fi
+    [ -x "$T/prefix/pkg/local/tar/antigravity-ide/tree/bin/antigravity-ide" ] || return 1
+
+    rm -rf "$T/prefix/pkg/tar/Antigravity IDE" "$T/prefix/bin/antigravity-ide" || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -x "$T/prefix/current/bin/antigravity-ide" ] || return 1
+}
+
 # --------------------------------------------------------------------------
 
 t_run test_parser_template
@@ -2213,6 +2356,10 @@ t_run test_import_generation
 t_run test_import_external_ordering
 t_run test_import_local_path
 t_run test_import_local_missing_cache
+t_run test_import_repo_membership
+t_run test_import_local_store_by_name
+t_run test_import_local_dir_tree
+t_run test_import_sanitize_name
 t_run test_local_missing_uses_store
 t_run test_local_missing_uses_cache
 

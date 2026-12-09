@@ -89,7 +89,8 @@ belka update             # Actualiza lo no fijado, sin activar
 - **`repos`**: índices de paquetes (`.tsv` directos o repos de GitHub). Si dos repos tienen el mismo paquete, gana el primero.
 - **`packages`**: `"nombre"` (última versión) o `"nombre@version"` (fija).
 - **`[external]`**: paquetes que no están en un repo (`github:dueno/repo`, URL directa a tarball/AppImage, o una subtabla para fijar `version`, `asset` o `bin`).
-- **`[local]`**: tarballs/AppImages que ya tenés (se admite `~`).
+- **`local`**: paquetes locales por nombre (`local = ["miapp"]`). `belka import` copia el archivo a `~/.local/belka/pkg/local/` para que no dependas de la ruta original.
+- **`[local]`**: tarballs/AppImages que ya tenés, por ruta explícita (se admite `~`).
 - **`[rebuild]`** / **`[switch]`**: `update`, `jobs`, `verify`, `offline`, `prune`, `keep_generations`, `on_conflict`, `dry_run`.
 
 El archivo `belka.lock` (junto al `.toml`) guarda versión, URL y sha256. `diff` nunca lo toca; solo `rebuild`, `switch` y `update` lo reescriben. Si el servidor cambia el contenido de una misma versión, Belka se detiene y sugiere `belka update <nombre>`.
