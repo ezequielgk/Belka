@@ -57,6 +57,13 @@ belka_log() {
     printf '%s %s\n' "$_belka_l_tag" "$*" >&2
 }
 
+# Reporta un error de un paquete individual: usa belka-ui.sh (ui_err) si
+# esta disponible; si no, cae al log clasico. Nunca queda silenciado.
+belka_ui_err() {
+    if command -v ui_err >/dev/null 2>&1; then ui_err "$@"
+    else belka_log ERROR "$@"; fi
+}
+
 # Termina la ejecucion del programa tras imprimir un mensaje de error.
 #
 # Argumentos:
@@ -3481,18 +3488,15 @@ belka_dc_gen_build_from_resolved() {
     belka_dc_gen_begin || return 1
     _belka_dc_gbr_stage=$BELKA_DC_GEN_STAGE
     _belka_dc_gbr_fail=0
+    _belka_dc_gbr_failed_n=0
+    _belka_dc_gbr_failed=''
     while IFS=$BELKA_TAB read -r _belka_dc_gbr_name _belka_dc_gbr_ver \
         _belka_dc_gbr_sha _belka_dc_gbr_url _belka_dc_gbr_kind \
         _belka_dc_gbr_source _belka_dc_gbr_exec _belka_dc_gbr_cat \
         _belka_dc_gbr_term _belka_dc_gbr_type _belka_dc_gbr_asset \
         _belka_dc_gbr_local; do
         [ -n "$_belka_dc_gbr_name" ] || continue
-        if ! belka_dc_gen_add_meta "$_belka_dc_gbr_stage" \
-            "$_belka_dc_gbr_name" "$_belka_dc_gbr_ver" "$_belka_dc_gbr_sha" \
-            "$_belka_dc_gbr_url"; then
-            _belka_dc_gbr_fail=1
-            break
-        fi
+        _belka_dc_gbr_fail=0
         _belka_dc_gbr_tree=$(belka_dc_store_tree "$_belka_dc_gbr_name" \
             "$_belka_dc_gbr_ver")
         _belka_dc_gbr_bins=$_belka_dc_gbr_exec
@@ -3515,7 +3519,7 @@ belka_dc_gen_build_from_resolved() {
                     done
                 fi
                 if [ -z "$_belka_dc_gbr_target" ]; then
-                    belka_log ERROR "$_belka_dc_gbr_name: no se encontro el AppImage en el store"
+                    belka_ui_err "$_belka_dc_gbr_name: no se encontro el AppImage en el store"
                     _belka_dc_gbr_fail=1
                     break
                 fi
@@ -3527,7 +3531,7 @@ belka_dc_gen_build_from_resolved() {
                     "$_belka_dc_gbr_tree" "$_belka_dc_gbr_name"); then
                     belka_log WARN "$_belka_dc_gbr_name: el comando '$_belka_dc_gbr_bin' no existe en el paquete; se enlaza '$_belka_dc_gbr_bin' -> '$(basename "$_belka_dc_gbr_rel")'"
                 else
-                    belka_log ERROR "$_belka_dc_gbr_name: no se encontro el comando $_belka_dc_gbr_bin ni ningun ejecutable en el store"
+                    belka_ui_err "$_belka_dc_gbr_name: no se encontro el comando $_belka_dc_gbr_bin ni ningun ejecutable en el store"
                     _belka_dc_gbr_fail=1
                     break
                 fi
@@ -3540,15 +3544,21 @@ belka_dc_gen_build_from_resolved() {
             fi
         done
         IFS=$_belka_dc_gbr_oldifs
-        [ "$_belka_dc_gbr_fail" -eq 0 ] || break
+        if [ "$_belka_dc_gbr_fail" -ne 0 ]; then
+            _belka_dc_gbr_failed_n=$((_belka_dc_gbr_failed_n + 1))
+            _belka_dc_gbr_failed="$_belka_dc_gbr_failed $_belka_dc_gbr_name"
+            continue
+        fi
         if [ -n "$_belka_dc_gbr_first" ]; then
-            belka_dc_gen_add_desktop "$_belka_dc_gbr_stage" \
+            if ! belka_dc_gen_add_desktop "$_belka_dc_gbr_stage" \
                 "$_belka_dc_gbr_name" "$_belka_dc_gbr_tree" \
                 "$_belka_dc_gbr_type" "$_belka_dc_gbr_first" \
-                "$_belka_dc_gbr_cat" "$_belka_dc_gbr_term" || {
-                _belka_dc_gbr_fail=1
-                break
-            }
+                "$_belka_dc_gbr_cat" "$_belka_dc_gbr_term"; then
+                belka_ui_err "$_belka_dc_gbr_name: no se pudo generar el acceso directo"
+                _belka_dc_gbr_failed_n=$((_belka_dc_gbr_failed_n + 1))
+                _belka_dc_gbr_failed="$_belka_dc_gbr_failed $_belka_dc_gbr_name"
+                continue
+            fi
             # Si la version nueva no trae acceso directo, conservar el de la
             # generacion activa para que el lanzador no desaparezca.
             if [ "$_belka_dc_gbr_term" != "Y" ] &&
@@ -3588,21 +3598,33 @@ belka_dc_gen_build_from_resolved() {
                             esac
                             belka_log WARN "$_belka_dc_gbr_name: la version $_belka_dc_gbr_ver no trae acceso directo; se conserva el anterior"
                         else
+                            belka_ui_err "$_belka_dc_gbr_name: no se pudo conservar el acceso directo anterior"
                             _belka_dc_gbr_fail=1
                         fi
                     fi
                 fi
             fi
-            [ "$_belka_dc_gbr_fail" -eq 0 ] || break
+            if [ "$_belka_dc_gbr_fail" -ne 0 ]; then
+                _belka_dc_gbr_failed_n=$((_belka_dc_gbr_failed_n + 1))
+                _belka_dc_gbr_failed="$_belka_dc_gbr_failed $_belka_dc_gbr_name"
+                continue
+            fi
+        fi
+        if ! belka_dc_gen_add_meta "$_belka_dc_gbr_stage" \
+            "$_belka_dc_gbr_name" "$_belka_dc_gbr_ver" "$_belka_dc_gbr_sha" \
+            "$_belka_dc_gbr_url"; then
+            _belka_dc_gbr_failed_n=$((_belka_dc_gbr_failed_n + 1))
+            _belka_dc_gbr_failed="$_belka_dc_gbr_failed $_belka_dc_gbr_name"
+            continue
         fi
     done < "$BELKA_DC_DIR/resolved.tsv"
 
-    if [ "$_belka_dc_gbr_fail" -eq 1 ]; then
-        rm -rf "$_belka_dc_gbr_stage"
-        BELKA_DC_GEN_STAGE=''
-        return 1
+    if [ "$_belka_dc_gbr_failed_n" -gt 0 ]; then
+        belka_ui_err "no se pudieron preparar $_belka_dc_gbr_failed_n paquete(s):$_belka_dc_gbr_failed (generacion incompleta)"
     fi
-    belka_dc_gen_commit "$_belka_dc_gbr_stage"
+    _belka_dc_gbr_gen=$(belka_dc_gen_commit "$_belka_dc_gbr_stage") || return 1
+    printf '%s\n' "$_belka_dc_gbr_gen"
+    [ "$_belka_dc_gbr_failed_n" -eq 0 ]
 }
 
 # Rebuild declarativo: resuelve, fija el lock y prepara store y generacion.
@@ -3637,8 +3659,10 @@ belka_dc_rebuild() {
 
     # El lock solo se fija cuando todas las descargas verificaron bien.
     belka_dc_lock_commit || return 1
-    _belka_dc_rb_gen=$(belka_dc_gen_build_from_resolved) || return $?
+    _belka_dc_rb_gen=$(belka_dc_gen_build_from_resolved)
+    _belka_dc_rb_rc=$?
     BELKA_DC_REBUILD_GEN=$_belka_dc_rb_gen
+    [ "$_belka_dc_rb_rc" -eq 0 ] || return "$_belka_dc_rb_rc"
     printf '%s\n' "$_belka_dc_rb_gen"
 }
 
@@ -7531,6 +7555,9 @@ belka_main() {
             *)  break ;;
         esac
     done
+
+    _belka_ui_file=$(dirname "$_belka_self")/belka-ui.sh
+    if [ -f "$_belka_ui_file" ]; then . "$_belka_ui_file"; belka_ui_init; fi
 
     _belka_sub=${1:-help}
     [ $# -gt 0 ] && shift
