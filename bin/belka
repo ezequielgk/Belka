@@ -2498,6 +2498,25 @@ belka_dc_resolve_external() {
         return $?
     fi
 
+    if command -v belka_nix_is_source >/dev/null 2>&1 &&
+       belka_nix_is_source "$_belka_dc_rex_source"; then
+        if [ "${BELKA_DC_UPDATE:-0}" -eq 1 ] ||
+           [ "${BELKA_DC_UPDATE_ONLY:-}" = "$_belka_dc_rex_name" ]; then
+            BELKA_NIX_REFRESH=1
+        fi
+        _belka_dc_nix_tsv=$(belka_nix_resolve "$_belka_dc_rex_source" \
+            "$_belka_dc_rex_name" "$_belka_dc_rex_bins") || return $?
+        BELKA_NIX_REFRESH=0
+        IFS=$BELKA_TAB read -r _belka_dc_nix_ver _belka_dc_nix_tok \
+            _belka_dc_nix_sha _belka_dc_nix_exec <<EOF
+$_belka_dc_nix_tsv
+EOF
+        belka_dc_resolved_add "$_belka_dc_rex_name" "$_belka_dc_nix_ver" \
+            "$_belka_dc_nix_sha" "$_belka_dc_nix_tok" external \
+            "$_belka_dc_rex_source" "$_belka_dc_nix_exec" Utility Y tar - -
+        return $?
+    fi
+
     if _belka_dc_rex_repo=$(belka_dc_github_repo "$_belka_dc_rex_source"); then
         belka_dc_external_github "$_belka_dc_rex_name" "$_belka_dc_rex_source" \
             "$_belka_dc_rex_repo" "$_belka_dc_rex_ver" "$_belka_dc_rex_asset" \
@@ -3722,6 +3741,9 @@ belka_dc_switch() {
         belka_dc_gen_prune_links "$_belka_dc_sw_gen" || :
     fi
     belka_dc_gen_prune "$BELKA_DC_KEEP" || :
+    if command -v belka_nix_call >/dev/null 2>&1; then
+        belka_nix_call gc || belka_log WARN 'la limpieza de dependencias quedó pendiente: belka gc'
+    fi
     printf '%s\n' "$_belka_dc_sw_gen"
     return 0
 }
@@ -4739,6 +4761,7 @@ belka_load_config() {
             BELKA_CACHE_DIR)  BELKA_CACHE_DIR=$_belka_c_val ;;
             BELKA_INDEX_URL)  BELKA_INDEX_URL=$_belka_c_val ;;
             BELKA_INDEX_TTL)  BELKA_INDEX_TTL=$_belka_c_val ;;
+            BELKA_DEFAULT_PROVIDER) BELKA_DEFAULT_PROVIDER=$_belka_c_val ;;
         esac
     done < "$_belka_c_file"
 }
@@ -4841,6 +4864,9 @@ belka_download() {
             ;;
         file://*)
             cp "${1#file://}" "$2"
+            ;;
+        nix+json:*)
+            belka_nix_call archive "$1" "$2" || return $?
             ;;
         *)
             cp "$1" "$2"
@@ -6199,6 +6225,25 @@ EOF2
 # Retorna:
 #   0 en resolucion valida, exit 1 si el origen es inviable o no existe
 belka_resolve_pkg() {
+    if command -v belka_nix_is_source >/dev/null 2>&1; then
+        if belka_nix_is_source "$1"; then
+            belka_nix_resolve_imperative "$1"
+            return $?
+        fi
+        case $1 in
+            *:*|*/*|*.*) ;;
+            *)
+                if [ "${BELKA_DEFAULT_PROVIDER:-}" = nix ] && [ "${BELKA_EXPLICIT_INDEX:-0}" -eq 0 ]; then
+                    belka_nix_resolve_imperative "nix:$1"
+                    return $?
+                fi
+                ;;
+        esac
+    fi
+    if [ "${BELKA_NATIVE:-0}" -eq 1 ]; then
+        belka_log ERROR '--native requiere una fuente Nixpkgs compatible'
+        return "$BELKA_EX_USAGE"
+    fi
     if [ -f "$1" ]; then
         _belka_res_base=$(basename "$1")
         BELKA_R_NAME=$(printf '%s' "$_belka_res_base" | sed \
@@ -6346,7 +6391,11 @@ belka_cmd_install() {
 
     belka_perform_install "$BELKA_R_NAME" "$BELKA_R_VERSION" "$BELKA_R_URL" \
         "$BELKA_R_SHA" "$BELKA_R_SIG" "$BELKA_R_LOCAL" "${BELKA_OPT_EXEC:-$BELKA_R_EXEC}" "$BELKA_R_CAT" "$BELKA_R_TERM" "$BELKA_R_TYPE" "$BELKA_OPT_ZSYNC"
-    exit $?
+    _belka_i_rc=$?
+    if [ "$_belka_i_rc" -eq 0 ] && command -v belka_nix_call >/dev/null 2>&1; then
+        belka_nix_call gc || belka_log WARN 'la limpieza de dependencias quedó pendiente: belka gc'
+    fi
+    exit "$_belka_i_rc"
 }
 
 # Comando principal 'remove': resuelve nombres de paquete/binario e invoca borrado.
@@ -6413,6 +6462,9 @@ belka_cmd_remove() {
 
     belka_log STEP "Eliminando $_belka_rm_name..."
     if belka_remove_pkg "$_belka_rm_name"; then
+        if command -v belka_nix_call >/dev/null 2>&1; then
+            belka_nix_call gc || belka_log WARN 'la limpieza de dependencias quedó pendiente: belka gc'
+        fi
         belka_log SUCCESS "Paquete '$_belka_rm_name' eliminado completamente."
         exit $BELKA_EX_OK
     fi
@@ -6475,6 +6527,9 @@ belka_update_one() {
         BELKA_U_RESULT=failed
         return 1
     fi
+    case $BELKA_M_URL in
+        nix+json:*) belka_nix_update "$1"; return $? ;;
+    esac
     if ! belka_index_load; then
         belka_log ERROR "indice no disponible"
         BELKA_U_RESULT=failed
@@ -7365,6 +7420,7 @@ belka_normargs() {
             --terminal) _belka_na_arg=-t ;;
             --zsync)    _belka_na_arg=-z ;;
             --zsync=*)  _belka_na_arg="-z${_belka_na_arg#*=}" ;;
+            --native)   BELKA_NATIVE=1; _belka_na_arg='' ;;
             --help)     _belka_na_arg=-h ;;
         esac
         if [ -z "$BELKA_NORMED" ]; then
@@ -7387,13 +7443,15 @@ $_belka_na_arg"
 #   0, via stdout
 belka_usage() {
     cat <<EOF
-$PROG_NAME $BELKA_VERSION — Gestor de tarballs
+$PROG_NAME $BELKA_VERSION - Gestor de paquetes
 
 USO:
   $PROG_NAME [opciones] <comando> [argumentos]
 
 COMANDOS PRINCIPALES:
   install <nombre|URL|tar> Instala desde índice remoto, URL o archivo local
+  install nix:<paquete>    Usa binarios de nixos-unstable con dependencias compartidas
+  install flake:<URL>#pkg  Instala el output de un flake
   remove <nombre|bin>      Desinstala un paquete del sistema
   update                   Sincroniza repositorios y detecta actualizaciones
   upgrade [paquete...]       Instala las actualizaciones de paquetes disponibles
@@ -7404,6 +7462,7 @@ CONSULTA Y MANTENIMIENTO:
   info <nombre>            Muestra información de índice + estado local
   verify <nombre>          Verifica el checksum (sha256) de los archivos locales
   rollback <nombre>        Revierte un paquete a su versión instalada anterior
+  gc                       Limpia dependencias Nix sin referencias retenidas
 
 MODO DECLARATIVO (belka.toml):
   add <nombre>             Agrega el paquete a belka.toml (sin instalar)
@@ -7424,6 +7483,7 @@ OPCIONES GLOBALES:
   -t, --terminal           Marca el archivo .desktop para abrirse en terminal (solo install)
   -n, --dry-run            Simula la instalación sin modificar el sistema
       --offline            Usa el caché del índice aunque esté vencido
+      --native             Compila una variante de CPU (fuentes Nixpkgs compatibles)
   -q, --quiet              Silencia la salida, mostrando solo errores (global)
   -v, --verbose            Aumenta el nivel de detalle en los logs (global)
   -f, --force              Sobrescribe conflictos o reinstala si ya existe
@@ -7475,12 +7535,14 @@ belka_main() {
             -f|--force)   BELKA_FORCE=1; shift ;;
             --offline)    BELKA_OFFLINE=1; shift ;;
             --no-zsync)   BELKA_NO_ZSYNC=1; shift ;;
+            --native)     BELKA_NATIVE=1; shift ;;
             --index)
                 [ $# -ge 2 ] || belka_die $BELKA_EX_USAGE "--index requiere un valor"
                 BELKA_INDEX_URL=$2
+                BELKA_EXPLICIT_INDEX=1
                 shift 2
                 ;;
-            --index=*) BELKA_INDEX_URL=${1#--index=}; shift ;;
+            --index=*) BELKA_INDEX_URL=${1#--index=}; BELKA_EXPLICIT_INDEX=1; shift ;;
             --) shift; break ;;
             -*) belka_log ERROR "opcion desconocida: $1"; belka_usage >&2
                 exit $BELKA_EX_USAGE ;;
@@ -7493,9 +7555,29 @@ belka_main() {
 
     BELKA_TMPDIR=$(belka_mktempdir) || belka_die $BELKA_EX_DEP "no se pudo crear un directorio temporal"
     trap belka_cleanup 0
+
+    # Carga el modulo de soporte Nix si existe (sin afectar el resto).
+    if [ -z "${_BELKA_NIX_LOADED:-}" ]; then
+        _BELKA_NIX_LOADED=1
+        BELKA_NIX_MODULE_DIR=$(CDPATH='' cd "$(dirname "${_belka_self}")/../libexec" 2>/dev/null && pwd)
+        if [ ! -f "$BELKA_NIX_MODULE_DIR/belka-nix.sh" ]; then
+            BELKA_NIX_MODULE_DIR=${BELKA_MODULE_DIR:-$HOME/.local/belka/libexec}
+        fi
+        [ ! -f "$BELKA_NIX_MODULE_DIR/belka-nix.sh" ] || . "$BELKA_NIX_MODULE_DIR/belka-nix.sh"
+    fi
     trap 'exit 129' 1
     trap 'exit 130' 2
     trap 'exit 143' 15
+
+    case $_belka_sub in
+        install|remove|uninstall|update|upgrade|rebuild|switch|rollback|gc)
+            belka_state_init || return "$BELKA_EX_DEP"
+            if command -v flock >/dev/null 2>&1; then
+                exec 9>>"$BELKA_STATE_DIR/.operation.lock"
+                flock -n 9 || belka_die "$BELKA_EX_CONFLICT" 'otra operación de Belka está en ejecución'
+            fi
+            ;;
+    esac
 
     case $_belka_sub in
         install)             belka_cmd_install "$@" ;;
@@ -7513,6 +7595,7 @@ belka_main() {
         info|show)           belka_cmd_info "$@" ;;
         verify|check)        belka_cmd_verify "$@" ;;
         rollback)            belka_cmd_rollback "$@" ;;
+        gc)                  belka_nix_call gc ;;
         __dc-dump)           belka_dc_cmd_dump "$@" ;;
         __dc-lock-dump)      belka_dc_cmd_lock_dump "$@" ;;
         __dc-lock-reconcile) belka_dc_cmd_lock_reconcile "$@" ;;
