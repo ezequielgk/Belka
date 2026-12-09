@@ -1,3 +1,5 @@
 /test
 /tests
 scripts/reindex.py
+libexec/__pycache__/
+tests_nix/__pycache__/
