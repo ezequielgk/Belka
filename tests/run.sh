@@ -2678,6 +2678,49 @@ test_unknown_subcommand_and_help() {
     [ "$(grep -c 'rollback \[nombre\]' "$T/help.out")" -eq 1 ] || return 1
 }
 
+test_switch_without_prefix_env_preserves_keep_count() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    t_tar_pkg "$T/build" foo-1.0 foo "$T/dist/foo.tar.gz" || return 1
+    t_tar_pkg "$T/build" bar-1.0 bar "$T/dist/bar.tar.gz" || return 1
+    _sf=$(t_sha "$T/dist/foo.tar.gz")
+    _sb=$(t_sha "$T/dist/bar.tar.gz")
+    t_url 'https://dl.test/foo.tar.gz' "$T/dist/foo.tar.gz"
+    t_url 'https://dl.test/bar.tar.gz' "$T/dist/bar.tar.gz"
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_sf")" \
+        "$(printf 'bar\t1.0\thttps://dl.test/bar.tar.gz\t%s\tBar\tbar\tUtility\tN\ttar' "$_sb")"
+
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "foo",\n]\n'
+    } | t_toml || return 1
+
+    _run_noprefix() {
+        env -i PATH="$T/fakebin:$PATH" HOME="$T/home" \
+            XDG_CONFIG_HOME="$T/xdg" XDG_DATA_HOME="$T/xdgdata" \
+            XDG_CACHE_HOME="$T/cache" TMPDIR="$T/tmp" \
+            FAKEHTTP_DIR="$T/fakehttp" BELKA_COLOR=never \
+            "$BELKA_SH" "$BELKA_BIN" "$@"
+    }
+
+    _run_noprefix switch > "$T/s1.out" || return 1
+    grep -Eq '^\[N\] foo +1\.0$' "$T/s1.out" || return 1
+
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "foo",\n  "bar",\n]\n'
+    } | t_toml || return 1
+
+    _run_noprefix switch > "$T/s2.out" || return 1
+    grep -Eq '^\[N\] bar +1\.0$' "$T/s2.out" || return 1
+    if grep -Eq '^\[N\] foo' "$T/s2.out"; then
+        printf 'foo no deberia volver a mostrarse como [N] en el segundo switch\n' >&2
+        return 1
+    fi
+    grep -q 'Total: \[N\] 1  \[K\] 1' "$T/s2.out" || return 1
+}
+
 # --------------------------------------------------------------------------
 
 t_run test_parser_template
@@ -2767,6 +2810,7 @@ t_run test_ui_color_and_pipe
 t_run test_ui_streams_quiet_and_json
 t_run test_ui_shared_column_format
 t_run test_unknown_subcommand_and_help
+t_run test_switch_without_prefix_env_preserves_keep_count
 
 printf '\n%d tests, %d fallidos (%s)\n' "$TESTS_RUN" "$TESTS_FAIL" "$BELKA_SH"
 [ "$TESTS_FAIL" -eq 0 ]

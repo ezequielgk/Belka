@@ -4012,6 +4012,7 @@ belka_cmd_rebuild() {
         belka_die "$BELKA_EX_USAGE" "argumento inesperado: $(printf '%s' "$BELKA_DC_REST" | head -n 1)"
     fi
     BELKA_DC_REBUILD_GEN=''
+    belka_state_init || return $BELKA_EX_DEP
     belka_dc_gen_paths
     _belka_cr_prev=$(belka_dc_gen_current 2>/dev/null) || _belka_cr_prev=''
     belka_dc_rebuild || return $?
@@ -4174,6 +4175,7 @@ belka_cmd_switch() {
         belka_dc_diff || return $?
         return 0
     fi
+    belka_state_init || return $BELKA_EX_DEP
     belka_dc_gen_paths
     _belka_cs_prev=$(belka_dc_gen_current 2>/dev/null) || _belka_cs_prev=''
     _belka_cs_base=$BELKA_TMPDIR/switch.base.$$
