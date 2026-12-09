@@ -1,0 +1,144 @@
+# belka.toml - configuración declarativa de Belka
+#
+# Describís QUÉ querés instalado y Belka se encarga del CÓMO.
+# Todo lo que necesitás saber está en los comentarios de este archivo.
+#
+# Archivos:
+#   ~/.config/belka/belka.toml   este archivo
+#   ~/.config/belka/belka.lock   versiones y hashes; lo genera Belka, no lo edites
+#
+# Uso básico:
+#   1. Editá este archivo, o usá belka add / belka rm
+#   2. belka diff     ver qué cambiaría
+#   3. belka switch   aplicar y activar
+#
+# Comandos:
+#   belka add <nombre>   agregar un paquete
+#   belka rm <nombre>    quitar un paquete
+#   belka diff           ver qué cambiaría, sin tocar nada
+#   belka rebuild        descargar y preparar, sin activar
+#   belka switch         rebuild y activar
+#   belka update         actualizar paquetes sin versión fija
+#   belka rollback       volver a la generación anterior
+#   belka import         regenerar este archivo desde lo ya instalado
+#
+# Formato (TOML simplificado):
+#   # comentario     "texto"     [ "lista", "de", "textos" ]     [sección]
+#   repos y packages van antes de la primera sección.
+#   En las listas, escribí un elemento por línea.
+#   No se admiten tablas en una línea { a = 1 } ni textos de varias líneas.
+
+
+# Repos
+#   Qué es:   de dónde salen los paquetes de "packages"
+#   Formato:  lista de URLs; si dos repos tienen el mismo paquete, gana el primero
+repos = [
+  "https://github.com/ezequielgk/belka-recipes",
+  # "https://ejemplo.com/otro-repo.git",
+]
+
+
+# Packages
+#   Qué es:   paquetes que están en alguno de tus repos
+#   Formato:  "nombre" (última versión) o "nombre@versión" (versión fija)
+packages = [
+  # "jdownloader",
+  # "neovim",
+  # "obsidian@1.5",
+]
+
+
+# External
+#   Qué es:   paquetes que NO están en tus repos
+#   Formato:  nombre = "fuente"
+#             el nombre es el comando que queda en tu PATH
+#
+#   Fuentes válidas:
+#     "github:dueño/repo"              último release, elige el archivo de tu arquitectura
+#     "https://github.com/dueño/repo"  igual que la anterior
+#     "https://.../algo.AppImage"      descarga directa de un AppImage
+#     "https://.../algo.tar.gz"        tarball (.tar.xz, .tar.bz2 y .tgz también)
+#
+#   Notas:
+#     - El tipo (AppImage o tarball) se detecta por la extensión
+#     - No escribas hashes: Belka los guarda en belka.lock la primera vez
+#     - Si el archivo cambia en el servidor sin cambiar la versión,
+#       `belka switch` se detiene y te avisa
+[external]
+# helix = "github:helix-editor/helix"
+# miapp = "https://ejemplo.com/miapp-1.2.AppImage"
+
+# External con más control (todos los campos menos source son opcionales)
+#   Para configurar UN paquete en detalle, borrá su línea simple de arriba y
+#   descomentá una sección como esta:
+#
+# [external.helix]
+# source  = "github:helix-editor/helix"
+# version = "24.07"                  # fija la versión
+# asset   = "*linux-x86_64*.tar.xz"  # elige el archivo si Belka adivina mal
+# bin     = ["hx"]                   # ejecutables a exponer, si no se llaman
+#                                    # igual que el paquete
+
+
+# Local
+#   Qué es:   archivos que ya tenés en tu máquina (AppImages o tarballs
+#             bajados a mano o sin URL)
+#
+#   Dos formas:
+#
+#   1) Por nombre (recomendado, lo genera `belka import`): Belka guarda una
+#      copia en el almacén local y la referencia por nombre.
+#        local = [
+#          "miapp",
+#          "herramienta",
+#        ]
+#
+#   2) Por ruta (para apuntar a un archivo concreto):
+#        [local]
+#        miapp       = "~/Descargas/miapp.AppImage"
+#        herramienta = "/opt/descargas/herramienta-2.0.tar.gz"
+#
+#   Notas:
+#     - Belka COPIA el archivo a su store, así que podés borrar el original
+#     - Se admite ~ para tu carpeta personal
+#     - Si reemplazás el archivo por otro, `belka diff` te avisa y lo
+#       aplicás con `belka update nombre`
+local = [
+  # "miapp",
+]
+
+[local]
+# miapp       = "~/Descargas/miapp.AppImage"
+# herramienta = "/opt/descargas/herramienta-2.0.tar.gz"
+
+
+# Rebuild
+#   Qué es:   opciones de `belka rebuild` (descargar y preparar)
+#             `belka switch` también hace un rebuild, así que valen para los dos
+#   Nota:     los argumentos de la línea de comandos siempre ganan sobre este
+#             archivo. Ejemplo: belka rebuild --update --jobs 8
+[rebuild]
+# true: antes de construir, actualiza lo que no tiene versión fija (--update)
+update = false
+# Descargas en paralelo (--jobs N)
+jobs = 4
+# Comprueba los sha256 contra belka.lock (--no-verify para saltearlo)
+verify = true
+# true: no usa internet, solo lo ya descargado (--offline)
+offline = false
+
+
+# Switch
+#   Qué es:   opciones de `belka switch` (activar la configuración)
+#   Nota:     cada switch crea una generación; si algo sale mal,
+#             `belka rollback` vuelve a la anterior
+[switch]
+# true: desinstala lo que ya no esté declarado en este archivo (--prune)
+prune = false
+# Cuántas generaciones se guardan para hacer rollback (--keep N)
+keep_generations = 5
+# Si ya existe en tu PATH un comando con ese nombre que no es de Belka:
+#   "ask" pregunta, "skip" deja el que existe, "replace" lo reemplaza
+on_conflict = "ask"
+# true: muestra qué haría y no toca nada (--dry-run)
+dry_run = false

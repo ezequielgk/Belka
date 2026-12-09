@@ -1,0 +1,125 @@
+# Changelog
+
+## 2.1.4
+
+### Correcciones
+
+- Al resolver un paquete con sha256 conocido, se busca el archivo tanto en
+  `~/.cache/belka/dc/blobs/` como en el cache imperativo histórico
+  (`~/.cache/belka/<sha>-<archivo>`). Así, al migrar de instalaciones
+  imperativas a `belka.toml`, no se vuelven a descargar los paquetes que ya
+  estaban en el cache.
+
+## 2.1.3
+
+### Correcciones
+
+- Se aceptan versiones con `@` (por ejemplo `1.15.1@2026-12-02_1796196361`,
+  usadas por pkgforge). Antes, un `[external]` o un paquete del índice con ese
+  formato fallaba con `version invalida` al resolver.
+- `belka import` emite los paquetes del repo sin versión fija (`"belka"` en vez
+  de `"belka@2.1.1"`). La versión exacta queda en `belka.lock`; fijarla en el
+  TOML hacía que `belka update` fallara en cuanto esa versión desaparecía del
+  índice.
+
+## 2.1.2
+
+### Correcciones
+
+- `belka import` ya genera un `belka.toml` válido: las claves simples de
+  `[external]` se escriben antes de las subtablas `[external.<nombre>]`. Antes,
+  un paquete como `librewolf` quedaba anidado dentro de otro (`helium`) y
+  desaparecía.
+- `belka import` clasifica como locales los paquetes instalados desde archivos
+  locales (rutas absolutas, `file://` o `~`) o desde un árbol ya extraído, en
+  lugar de emitirlos como `[external]`.
+- Nuevo formato `local = ["nombre", ...]`: los paquetes locales se guardan en
+  `~/.local/belka/pkg/local/` y se referencian por nombre, sin rutas. `belka
+  import` copia el archivo (o el árbol extraído) a ese almacén y emite la lista;
+  si no puede recuperar el archivo, usa la tabla `[local]` con ruta como
+  respaldo.
+- `belka import` consulta los índices de los repos (con respaldo si la red
+  falla) para que los paquetes instalados por nombre que existen en el repo se
+  importen como `packages`; si el índice no está disponible, se mantiene el
+  comportamiento anterior.
+- Los nombres imperativos con caracteres no admitidos (por ejemplo `Antigravity
+  IDE`) se sanean al importar, prefiriendo el nombre del ejecutable.
+- Los paquetes locales siguen funcionando aunque el archivo original ya no
+  exista: se reutiliza la versión y el checksum del `belka.lock` y, si falta el
+  store, se recupera una copia desde la caché o desde el almacén local. Si no
+  hay copia disponible, se conserva la ruta original y se avisa.
+
+## 2.1.1
+
+### Correcciones
+
+- `belka update` ya no elimina el lanzador (`.desktop`) ni el icono de un
+  paquete cuando la versión nueva no los incluye: se conservan los anteriores.
+- Si la versión nueva no trae ningún ejecutable, la actualización se cancela y
+  se mantiene la versión instalada, en lugar de borrar el binario y reportar
+  éxito.
+- En modo declarativo, `belka switch` reutiliza el `.desktop` y el icono de la
+  generación activa si la versión nueva no los trae.
+
+## 2.1.0
+
+### Modo declarativo
+
+- Nuevo `belka.toml` como fuente de verdad de los paquetes declarados.
+- Nuevo `belka.lock` para fijar versión, checksum y URL de cada paquete.
+- Generaciones atómicas en `~/.local/belka/generations/`, con `current` y
+  wrappers en `~/.local/belka/bin/`.
+- El store guarda cada paquete como `store/<nombre>/<versión>/tree`.
+
+### Comandos nuevos
+
+- `belka diff`: muestra qué se agregaría, actualizaría o eliminaría sin tocar
+  el sistema.
+- `belka rebuild`: resuelve y prepara una generación sin activarla.
+- `belka switch`: aplica `belka.toml` y activa la nueva generación.
+- `belka update`: actualiza el índice y vuelve a resolver los paquetes no
+  fijados.
+- `belka rollback` sin argumento: vuelve a la generación anterior.
+- `belka import`: regenera `belka.toml` a partir de lo ya instalado.
+
+### Cambios en comandos existentes
+
+- `belka add` y `belka rm` son declarativos cuando existe `belka.toml`: editan
+  el archivo y piden aplicar con `belka switch`.
+- `belka update <paquete>` actualiza solo ese paquete en modo declarativo.
+- `belka rollback <paquete>` conserva el rollback imperativo por paquete.
+
+### Selección de assets
+
+- Se descartan `.deb`, `.rpm`, `.msi`, `.zip`, `.dmg`, `.exe`, `.apk` y los
+  archivos de checksum o firma.
+- Se desempata gnu contra musl según la libc del sistema.
+- Se prefiere tarball sobre AppImage.
+- Entre tarballs, se prefiere `.tar.xz` o `.tar.zst` sobre `.tar.gz` cuando
+  queda un único candidato sin gz.
+- Si el empate persiste, se aborta y se muestra la línea `asset = "..."`
+  lista para pegar en `belka.toml`.
+
+### Instalación
+
+- `install.sh` ya no borra el store, las generaciones, la caché ni la
+  configuración.
+- `install.sh` ya no ejecuta `belka switch`.
+- El binario de arranque se instala en `~/.local/bin/belka`.
+- `belka.toml` se genera solo si no existe.
+
+### Al actualizar
+
+- Puede quedar una copia vieja de `belka` en `~/.local/belka/bin/belka` que
+  tapa a la nueva. El instalador la detecta y avisa; se borra con:
+
+  ```sh
+  rm -f ~/.local/belka/bin/belka
+  ```
+
+- Después, aplicá el modo declarativo con:
+
+  ```sh
+  belka diff
+  belka switch
+  ```

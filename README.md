@@ -12,7 +12,7 @@ Opcionales: `gpg` (verificación de firmas), `mktemp` (incluye un fallback nativ
 
 ## Instalación
 
-Belka cuenta con un script de instalación rápida (bootstrap) que descarga la última versión, la instala en un entorno aislado y configura automáticamente tu `PATH` para bash, zsh o fish.
+Belka cuenta con un script de instalación rápida (bootstrap) que descarga la última versión, deja el binario disponible y configura automáticamente tu `PATH` para bash, zsh o fish. No instala paquetes ni activa generaciones: al terminar te indica revisar `belka diff` y aplicar con `belka switch`.
 
 Ejecuta el siguiente comando en tu terminal:
 
@@ -21,7 +21,7 @@ curl -sL https://raw.githubusercontent.com/ezequielgk/Belka/main/install.sh | ba
 ```
 
 **Configuración del PATH:**
-El instalador añadirá automáticamente la ruta segura `~/.local/belka/bin` a tu configuración de terminal (ej. `~/.bashrc`, `~/.zshrc`, o `~/.config/fish/config.fish`). Una vez instalado, asegúrate de recargar tu shell o abrir una nueva sesión para que el comando `belka` quede disponible.
+El instalador deja el binario de arranque en `~/.local/bin/belka` y añade `~/.local/bin` y `~/.local/belka/bin` a tu configuración de terminal (ej. `~/.bashrc`, `~/.zshrc`, o `~/.config/fish/config.fish`). Así el comando `belka` queda disponible y, después de `belka switch`, los wrappers gestionados tienen prioridad. Una vez instalado, recargá tu shell o abrí una nueva sesión.
 
 ### Migrando desde Moss (Versiones Antiguas)
 
@@ -68,6 +68,35 @@ belka remove foo                             # Desinstalar mediante su ID de paq
 belka remove my-foo-bin                      # Desinstalar un paquete usando solo su nombre de ejecutable
 ```
 
+## Modo Declarativo (`belka.toml`)
+
+Además del modo imperativo, Belka puede administrar todo desde `~/.config/belka/belka.toml`. Describís **qué** querés tener instalado y Belka se encarga del **cómo**: resuelve versiones, verifica hashes y activa todo junto.
+
+```sh
+belka add foo            # Agrega foo a belka.toml (no instala)
+belka add foo@1.2        # Agrega foo fijado a la versión 1.2
+belka rm foo             # Quita foo de belka.toml (no desinstala)
+belka import             # Genera belka.toml desde lo ya instalado
+belka diff               # Muestra qué cambiaría, sin tocar nada
+belka rebuild            # Descarga y prepara una generación, sin activar
+belka switch             # Rebuild + activación (wrappers, .desktop y poda)
+belka rollback           # Vuelve a la generación anterior
+belka update             # Actualiza lo no fijado, sin activar
+```
+
+`belka.toml` tiene estas secciones:
+
+- **`repos`**: índices de paquetes (`.tsv` directos o repos de GitHub). Si dos repos tienen el mismo paquete, gana el primero.
+- **`packages`**: `"nombre"` (última versión) o `"nombre@version"` (fija).
+- **`[external]`**: paquetes que no están en un repo (`github:dueno/repo`, URL directa a tarball/AppImage, o una subtabla para fijar `version`, `asset` o `bin`).
+- **`local`**: paquetes locales por nombre (`local = ["miapp"]`). `belka import` copia el archivo a `~/.local/belka/pkg/local/` para que no dependas de la ruta original.
+- **`[local]`**: tarballs/AppImages que ya tenés, por ruta explícita (se admite `~`).
+- **`[rebuild]`** / **`[switch]`**: `update`, `jobs`, `verify`, `offline`, `prune`, `keep_generations`, `on_conflict`, `dry_run`.
+
+El archivo `belka.lock` (junto al `.toml`) guarda versión, URL y sha256. `diff` nunca lo toca; solo `rebuild`, `switch` y `update` lo reescriben. Si el servidor cambia el contenido de una misma versión, Belka se detiene y sugiere `belka update <nombre>`.
+
+Cada `switch` crea una generación inmutable en `$BELKA_PREFIX/generations/<N>/`; `current` apunta a la activa y `bin/` contiene wrappers estables. Eso permite rollback atómico y convive con el modo imperativo (`pkg/`, `opt/`, `manifest`), que sigue funcionando igual.
+
 ## Ecosistema de Datos y GitHub Actions
 
 El repositorio de `belka` sigue un paradigma impulsado por datos (Data-Driven):
@@ -82,6 +111,8 @@ Por paquete en `$BELKA_STATE_DIR/<nombre>/` (ej: `~/.local/share/belka/`): `mani
 
 Pipeline: descarga a caché -> verificación sha256 -> extracción a staging temporal -> aislamiento en `pkg/` u `opt/` -> creación de Symlink y .desktop inteligente -> copia con **rollback automático** y limpieza segura cuando algo falla.
 
+En modo declarativo, el store vive en `$BELKA_PREFIX/store/<nombre>/<version>/tree`, las generaciones en `$BELKA_PREFIX/generations/<N>/` (`bin`, `applications`, `meta`) y el origen de cada paquete en `$BELKA_STATE_DIR/<nombre>/.origin`. `current` es un symlink atómico a la generación activa.
+
 ## Códigos de Salida (Automatización)
 
 `0` ok · `1` uso/no encontrado · `2` descarga (incluye índice sin caché) ·
@@ -91,11 +122,16 @@ Pipeline: descarga a caché -> verificación sha256 -> extracción a staging tem
 
 ```text
 bin/belka                     # CLI principal de Belka
+belka.toml                    # Plantilla del modo declarativo (embebida en bin/belka)
+belka-toml.awk                # Parser del subconjunto de TOML (embebido en bin/belka)
+install.sh                    # Bootstrap: descarga el binario y crea belka.toml si falta
 meta/apps.list               # Semilla del repositorio de GitHub (TSV)
 scripts/build-repo.sh        # Generador del índice desde GitHub Releases
 packages.tsv                 # Índice compilado automáticamente por el Bot (en la raíz)
+examples/make_demo_repo.sh   # Repo local de prueba para el modo declarativo
 .github/workflows/update.yml # CI/CD diario de automatización
-tests/run_tests.sh           # Batería de pruebas unitarias
+tests/run_tests.sh           # Batería de pruebas del modo imperativo
+tests/run.sh                 # Batería de pruebas del modo declarativo
 README.md                    # Este archivo
 ```
 
