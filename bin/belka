@@ -7753,58 +7753,86 @@ $_belka_na_arg"
 # Retorna:
 #   0, via stdout
 belka_usage() {
-    cat <<EOF
-$PROG_NAME $BELKA_VERSION — Gestor de tarballs
+    printf '%s %s — Gestor de tarballs y AppImages\n\n' "$PROG_NAME" "$BELKA_VERSION"
+    ui_head 'USO'
+    printf '  %s [opciones] <comando> [argumentos]\n\n' "$PROG_NAME"
 
-USO:
-  $PROG_NAME [opciones] <comando> [argumentos]
+    ui_head 'PAQUETES'
+    printf '  %-28s %s\n' \
+        'install <nombre|URL|tar>'    'Instala desde índice remoto, URL o archivo local' \
+        'remove <nombre|bin>'         'Desinstala un paquete del sistema' \
+        'update [nombre] [archivo]'   'Sin argumentos sincroniza índices; con nombre y archivo actualiza desde un tarball' \
+        'upgrade [paquete...]'        'Instala las actualizaciones disponibles' \
+        'list'                        'Lista los paquetes instalados y sus versiones' \
+        'search <patron>'             'Busca paquetes en el índice remoto por nombre o descripción' \
+        'info <nombre>'               'Muestra información del índice y estado local' \
+        'verify <nombre>'             'Verifica el checksum (sha256) de los archivos locales' \
+        'rollback [nombre]'           'Con nombre: versión anterior del paquete; sin nombre: generación anterior en modo declarativo' \
+        'help'                        'Muestra esta ayuda (igual que -h)'
+    printf '\n'
 
-COMANDOS PRINCIPALES:
-  install <nombre|URL|tar> Instala desde índice remoto, URL o archivo local
-  remove <nombre|bin>      Desinstala un paquete del sistema
-  update                   Sincroniza repositorios y detecta actualizaciones
-  upgrade [paquete...]       Instala las actualizaciones de paquetes disponibles
-  update <nombre> <tar>    Actualiza un paquete usando un tarball local
-CONSULTA Y MANTENIMIENTO:
-  list                     Lista los paquetes instalados y sus versiones
-  search <patron>          Busca paquetes en el índice remoto por nombre/desc
-  info <nombre>            Muestra información de índice + estado local
-  verify <nombre>          Verifica el checksum (sha256) de los archivos locales
-  rollback <nombre>        Revierte un paquete a su versión instalada anterior
+    ui_head 'CONFIGURACIÓN DECLARATIVA (belka.toml)'
+    printf '  %-28s %s\n' \
+        'add <nombre>'                'Agrega el paquete a belka.toml (sin instalar)' \
+        'rm <nombre>'                 'Quita el paquete de belka.toml (sin desinstalar)' \
+        'import'                      'Genera belka.toml desde lo ya instalado' \
+        'diff'                        'Muestra qué cambiaría, sin tocar nada' \
+        'rebuild'                     'Descarga y prepara una generación, sin activar' \
+        'switch'                      'Hace rebuild y activa la configuración'
+    printf '\n'
 
-MODO DECLARATIVO (belka.toml):
-  add <nombre>             Agrega el paquete a belka.toml (sin instalar)
-  rm <nombre>              Quita el paquete de belka.toml (sin desinstalar)
-  import                   Genera belka.toml desde lo ya instalado
-  diff                     Muestra qué cambiaría, sin tocar nada
-  rebuild                  Descarga y prepara una generación, sin activar
-  switch                   Hace rebuild y activa la configuración
-  rollback                 Vuelve a la generación anterior
+    ui_head 'OPCIONES'
+    printf '  %-28s %s\n' \
+        '-s, --system'                'Instala a nivel sistema (/usr/local, /var/lib/belka)' \
+        '-e, --exec <bin>'            'Fuerza el nombre del ejecutable a enlazar (install)' \
+        '-z, --zsync <url>'           'Fuerza una fuente zsync para AppImages' \
+        '    --no-zsync'              'Deshabilita zsync (o BELKA_NO_ZSYNC=1)' \
+        '-T, --type <tar|appimage>'   'Fuerza la selección de formato sin preguntar (install)' \
+        '-t, --terminal'              'Marca el .desktop para abrirse en terminal (install)' \
+        '-n, --dry-run'               'Simula sin modificar el sistema (install, rebuild y switch)' \
+        '    --offline'               'Usa el caché del índice aunque esté vencido' \
+        '-q, --quiet'                 'Muestra solo errores y avisos (exporta BELKA_QUIET=1)' \
+        '-v, --verbose'               'Aumenta el detalle y muestra leyenda en diff y simulaciones' \
+        '-f, --force'                 'Sobrescribe conflictos o reinstala si ya existe' \
+        '-j, --json'                  'Formatea la salida en JSON (list, search, info, verify, upgrade)' \
+        '    --index <URL>'           'Usa un índice personalizado (file:// o https://)' \
+        '    --color <modo>'          'Color: auto, always o never (gana sobre BELKA_COLOR)' \
+        '-h, --help'                  'Muestra este menú de ayuda' \
+        '-V, --version'               'Imprime la versión actual'
+    printf '\n'
 
+    ui_head 'ENTORNO'
+    printf '  %-28s %s\n' \
+        'BELKA_INDEX_URL'             'Fuente del índice remoto (~/.config/belka/config)' \
+        'BELKA_CACHE_DIR'             'Ruta del caché (por defecto: ~/.cache/belka/)' \
+        'BELKA_COLOR'                 'Modo de color por defecto (auto, always, never)' \
+        'NO_COLOR'                    'Desactiva el color si está definida' \
+        'BELKA_REQUIRE_SHA=1'         'Exige sha256 en el índice (rechaza paquetes sin checksum)' \
+        'BELKA_REQUIRE_HTTPS=1'       'Rechaza descargas por HTTP plano'
+    printf '\n'
 
-OPCIONES GLOBALES:
-  -s, --system             Instala a nivel sistema (/usr/local, /var/lib/belka)
-  -e, --exec <bin>         Fuerza el nombre del ejecutable a enlazar (solo install)
-  -z, --zsync <url>        Fuerza una fuente zsync especifica para AppImages
-      --no-zsync           Deshabilita zsync (usado via variable BELKA_NO_ZSYNC=1)
-  -T, --type <tar|appimage> Fuerza la selección de formato sin preguntar (solo install)
-  -t, --terminal           Marca el archivo .desktop para abrirse en terminal (solo install)
-  -n, --dry-run            Simula la instalación sin modificar el sistema
-      --offline            Usa el caché del índice aunque esté vencido
-  -q, --quiet              Silencia la salida, mostrando solo errores (global)
-  -v, --verbose            Aumenta el nivel de detalle en los logs (global)
-  -f, --force              Sobrescribe conflictos o reinstala si ya existe
-  -j, --json               Formatea la salida en JSON (list, search, info, update, upgrade)
-      --index <URL>        Usa un índice personalizado (file:// o https://)
-  -h, --help               Muestra este menú de ayuda
-  -V, --version            Imprime la versión actual
+    ui_legend
+}
 
-ENTORNO Y RUTAS:
-  BELKA_INDEX_URL           Fuente del índice remoto (~/.config/belka/config)
-  BELKA_CACHE_DIR           Ruta del caché (por defecto: ~/.cache/belka/)
-  BELKA_REQUIRE_SHA=1       Exige sha256 en el índice (rechaza paquetes sin checksum)
-  BELKA_REQUIRE_HTTPS=1     Rechaza descargas por HTTP plano
-EOF
+belka_unknown_cmd() {
+    _belka_uc_arg=$1
+    belka_ui_err "subcomando desconocido: $_belka_uc_arg"
+    _belka_uc_match=''
+    _belka_uc_n=0
+    for _belka_uc_cmd in install add remove rm import update upgrade \
+        rebuild diff switch list search info verify rollback help; do
+        case $_belka_uc_cmd in
+            "$_belka_uc_arg"*)
+                _belka_uc_match=$_belka_uc_cmd
+                _belka_uc_n=$((_belka_uc_n + 1))
+                ;;
+        esac
+    done
+    if [ "$_belka_uc_n" -eq 1 ]; then
+        printf 'Quizás quisiste: belka %s\n' "$_belka_uc_match" >&2
+    fi
+    printf 'Probá: belka --help\n' >&2
+    exit 2
 }
 
 # Bucle principal del CLI: inicializa el entorno, parsea opciones y delega al subcomando.
@@ -7913,11 +7941,19 @@ belka_main() {
             exit $?
             ;;
 
-        help)                belka_usage; exit 0 ;;
+        help)
+            while [ $# -gt 0 ]; do
+                case $1 in
+                    --color)
+                        [ $# -ge 2 ] || belka_die $BELKA_EX_USAGE "--color requiere un valor"
+                        belka_set_color "$2"; shift 2 ;;
+                    --color=*) belka_set_color "${1#--color=}"; shift ;;
+                    *) shift ;;
+                esac
+            done
+            belka_usage; exit 0 ;;
         *)
-            belka_log ERROR "subcomando desconocido: $_belka_sub"
-            belka_usage >&2
-            exit $BELKA_EX_USAGE
+            belka_unknown_cmd "$_belka_sub"
             ;;
     esac
 }
