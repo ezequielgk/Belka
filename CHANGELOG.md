@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.1.3
+
+### Correcciones
+
+- Se aceptan versiones con `@` (por ejemplo `1.15.1@2026-12-02_1796196361`,
+  usadas por pkgforge). Antes, un `[external]` o un paquete del índice con ese
+  formato fallaba con `version invalida` al resolver.
+- `belka import` emite los paquetes del repo sin versión fija (`"belka"` en vez
+  de `"belka@2.1.1"`). La versión exacta queda en `belka.lock`; fijarla en el
+  TOML hacía que `belka update` fallara en cuanto esa versión desaparecía del
+  índice.
+
 ## 2.1.2
 
 ### Correcciones

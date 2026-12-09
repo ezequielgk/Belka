@@ -1,6 +1,6 @@
 #!/bin/sh
 
-BELKA_VERSION=2.1.2
+BELKA_VERSION=2.1.3
 PROG_NAME=belka
 
 BELKA_PREFIX=${BELKA_PREFIX:-}
@@ -522,9 +522,11 @@ belka_dc_valid_name() {
 }
 
 # Valida una version (texto simple, sin espacios ni separadores raros).
+# Se permite "@" porque algunos proyectos publican tags como
+# "1.15.1@2026-12-02_1796196361" (p. ej. pkgforge).
 belka_dc_valid_version() {
     case $1 in
-        ''|*[!A-Za-z0-9._+-]*) return 1 ;;
+        ''|*[!A-Za-z0-9._+@-]*) return 1 ;;
     esac
     return 0
 }
@@ -4467,13 +4469,11 @@ belka_cmd_import() {
         [ "$_belka_imp_tarball" = - ] && _belka_imp_tarball=''
         case $_belka_imp_kind in
             repo)
-                if [ -n "$_belka_imp_ver" ] &&
-                   belka_dc_valid_version "$_belka_imp_ver"; then
-                    printf '%s@%s\n' "$_belka_imp_name" "$_belka_imp_ver" \
-                        >> "$_belka_imp_dir/pkgs"
-                else
-                    printf '%s\n' "$_belka_imp_name" >> "$_belka_imp_dir/pkgs"
-                fi
+                # Se emite sin version para que "belka update" pueda seguir
+                # la version vigente del indice; la version exacta queda en
+                # belka.lock. Fijarla aca rompe update cuando esa version
+                # deja de estar en el repo.
+                printf '%s\n' "$_belka_imp_name" >> "$_belka_imp_dir/pkgs"
                 continue
                 ;;
             external)

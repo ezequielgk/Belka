@@ -1171,6 +1171,28 @@ EOF
     [ -L "$T/prefix/generations/1/bin/hx" ]
 }
 
+# Un external con "@" en la version (tags tipo pkgforge) debe resolver y
+# guardarse en el store sin rechazar la version.
+test_rebuild_external_at_version() {
+    T=$(t_sandbox)
+    mkdir -p "$T/dist" "$T/build"
+    t_tar_pkg "$T/build" obs-1.15.1 obs "$T/dist/obs.tar.gz" || return 1
+    t_url 'https://dl.test/obs.tar.gz' "$T/dist/obs.tar.gz"
+    {
+        printf '[external.obs]\n'
+        printf 'source = "https://dl.test/obs.tar.gz"\n'
+        printf 'version = "1.15.1@2026-12-02_1796196361"\n'
+        printf 'bin = ["obs"]\n'
+    } | t_toml || return 1
+
+    t_belka __dc-rebuild > /dev/null || return 1
+    _os=$(t_sha "$T/dist/obs.tar.gz")
+    t_line "$T/xdg/belka/belka.lock" \
+        "$(printf 'obs\t1.15.1@2026-12-02_1796196361\t%s\thttps://dl.test/obs.tar.gz' "$_os")" || return 1
+    [ -d "$T/prefix/store/obs/1.15.1@2026-12-02_1796196361/tree" ] || return 1
+    [ -L "$T/prefix/generations/1/bin/obs" ]
+}
+
 test_rebuild_external_update() {
     T=$(t_sandbox)
     mkdir -p "$T/repo" "$T/dist" "$T/build"
@@ -2128,12 +2150,12 @@ test_import_generation() {
         printf 'import -n no deberia escribir\n' >&2
         return 1
     fi
-    grep -q 'foo@1.0' "$T/out" || return 1
+    grep -q '"foo",' "$T/out" || return 1
 
     t_belka import > /dev/null 2>&1 || return 1
     _toml=$T/xdg/belka/belka.toml
     [ -f "$_toml" ] || return 1
-    grep -q "  \"foo@1.0\"," "$_toml" || return 1
+    grep -q '  "foo",' "$_toml" || return 1
     grep -q "file://$T/repo/packages.tsv" "$_toml" || return 1
     grep -qx '\[external.hello\]' "$_toml" || return 1
     t_line "$_toml" 'source = "github:acme/hello"' || return 1
@@ -2142,7 +2164,7 @@ test_import_generation() {
     grep -q '^localx = "/tmp/localx.tar.gz"' "$_toml" || return 1
 
     t_belka __dc-dump > "$T/out" 2>&1 || return 1
-    grep -q "^package$(printf '\t')foo$(printf '\t')1.0" "$T/out" || return 1
+    grep -q "^package$(printf '\t')foo$(printf '\t')-" "$T/out" || return 1
     grep -q "^external$(printf '\t')hello" "$T/out" || return 1
     grep -q "^local$(printf '\t')localx" "$T/out" || return 1
 
@@ -2151,7 +2173,7 @@ test_import_generation() {
         return 1
     fi
     t_belka import --force > /dev/null 2>&1 || return 1
-    grep -q 'foo@1.0' "$_toml"
+    grep -q '  "foo",' "$_toml"
 }
 
 # Un paquete instalado por nombre (sin .origin, solo manifest) y presente en el
@@ -2328,6 +2350,7 @@ t_run test_rebuild_update
 t_run test_rebuild_prune_undeclared
 t_run test_rebuild_hash_mismatch
 t_run test_rebuild_external
+t_run test_rebuild_external_at_version
 t_run test_rebuild_external_update
 t_run test_asset_pick_real_release
 t_run test_asset_pick_real_tiebreaks
