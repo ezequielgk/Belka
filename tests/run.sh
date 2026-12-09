@@ -93,6 +93,7 @@ t_belka() {
         BELKA_PREFIX="$T/prefix" BELKA_STATE_DIR="$T/state" \
         BELKA_CACHE_DIR="$T/cache" FAKEHTTP_DIR="$T/fakehttp" \
         BELKA_INDEX_URL="${T_INDEX_URL:-}" \
+        BELKA_COLOR="${T_COLOR:-never}" \
         "$BELKA_SH" "$BELKA_BIN" "$@"
 }
 
@@ -1042,7 +1043,7 @@ test_rebuild_dry_run() {
         printf 'dry-run no deberia crear store ni generaciones\n' >&2
         return 1
     fi
-    grep -q 'dry-run' "$T/err"
+    grep -q 'dry-run' "$T/out"
 }
 
 test_rebuild_update() {
