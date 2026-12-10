@@ -71,7 +71,7 @@ ffuf	ffuf/ffuf	ffuf_.*_freebsd_amd64\.tar\.gz	Fast web fuzzer written in Go	ffuf
 fish	fish-shell/fish-shell	fish-.*_64\.tar\.xz	The user-friendly command line shell.	fish	Utility	N
 flannel	flannel-io/flannel	flannel-v.*\.tar\.gz	flannel is a network fabric for containers, designed for Kubernetes	flannel	Utility	N
 flux2	fluxcd/flux2	flux_.*_linux_amd64\.tar\.gz	Open and extensible continuous delivery solution for Kubernetes. Powered by GitOps Toolkit.	flux2	Utility	N
-fluxer	https://github.com/fluxerapp/fluxer	fluxer-.*\.tar\.zst$	A free and open source instant messaging and VoIP chat app built for friends, groups, and communities.	fluxer	Utility	N
+fluxer	external/fluxer	TEMPLATE|https://github.com/fluxerapp/fluxer/releases/download/fluxer-desktop-stable%40@VERSION@/Fluxer-@VERSION@-linux-x64.tar.gz|2026.1206.41017	A free and open source instant messaging and VoIP chat app built for friends, groups, and communities.	fluxer	Utility	N
 fnm	Schniz/fnm	fnm-linux\.zip	🚀 Fast and simple Node.js version manager, built in Rust	fnm	Utility	N
 freeze	charmbracelet/freeze	freeze_.*_Freebsd_x86_64\.tar\.gz	Generate images of code and terminal output 📸	freeze	Development	Y
 frp	fatedier/frp	frp_.*_freebsd_amd64\.tar\.gz	A fast reverse proxy to help you expose a local server behind a NAT or firewall to the internet.	frp	Network	N
