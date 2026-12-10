@@ -101,7 +101,7 @@ Cada `switch` crea una generación inmutable en `$BELKA_PREFIX/generations/<N>/`
 
 El repositorio de `belka` sigue un paradigma impulsado por datos (Data-Driven):
 
-1. **`meta/apps.list`**: La fuente de la verdad. Un simple listado TSV (Nombre, Repo, Patrón, Descripción, **Exec**).
+1. **`meta/tar.list` y `meta/appimages.list`**: La fuente de la verdad. Listados TSV (Nombre, Repo, Patrón, Descripción, **Exec**, categoría, terminal) de donde se generan los índices de tarballs y AppImages.
 2. **`scripts/build-repo.sh`**: Script que consulta la API de GitHub Releases, extrae URLs de descarga dinámicas y precalcula los SHA256.
 3. **`.github/workflows/update.yml`**: Bot automático que corre una vez por semana (los domingos a las 03:00 AM UTC). Si detecta nuevas versiones, re-construye silenciosamente el `packages.tsv` y hace un commit con la nueva información del índice.
 
@@ -122,17 +122,23 @@ En modo declarativo, el store vive en `$BELKA_PREFIX/store/<nombre>/<version>/tr
 
 ```text
 bin/belka                     # CLI principal de Belka
+bin/belka-ui.sh               # UI/colores embebida en bin/belka
 belka.toml                    # Plantilla del modo declarativo (embebida en bin/belka)
 belka-toml.awk                # Parser del subconjunto de TOML (embebido en bin/belka)
+build.sh                      # Regenera los bloques embebidos de bin/belka
 install.sh                    # Bootstrap: descarga el binario y crea belka.toml si falta
-meta/apps.list               # Semilla del repositorio de GitHub (TSV)
-scripts/build-repo.sh        # Generador del índice desde GitHub Releases
-packages.tsv                 # Índice compilado automáticamente por el Bot (en la raíz)
-examples/make_demo_repo.sh   # Repo local de prueba para el modo declarativo
-.github/workflows/update.yml # CI/CD diario de automatización
-tests/run_tests.sh           # Batería de pruebas del modo imperativo
-tests/run.sh                 # Batería de pruebas del modo declarativo
-README.md                    # Este archivo
+meta/tar.list                 # Semilla de paquetes tarball (TSV)
+meta/appimages.list           # Semilla de paquetes AppImage (TSV)
+meta/next.list                # Cola de nuevos repos a importar
+scripts/build-repo.sh         # Generador del índice desde GitHub Releases
+scripts/add-app.py            # Importa repos de next.list a las listas semilla
+packages.tsv                  # Índice compilado automáticamente por el Bot (en la raíz)
+examples/make_demo_repo.sh    # Repo local de prueba para el modo declarativo
+.github/workflows/*.yml       # CI/CD (release y actualización del índice)
+tests/run_tests.sh            # Batería de pruebas del modo imperativo
+tests/run.sh                  # Batería de pruebas del modo declarativo
+CHANGELOG.md                  # Historial de versiones
+README.md                     # Este archivo
 ```
 
 ## Limitaciones Conocidas
