@@ -167,6 +167,10 @@ belka_progress() {
     _belka_tot=$2
     _belka_msg=$3
 
+    [ "${BELKA_JSON:-0}" -eq 0 ] || return 0
+    [ "${BELKA_QUIET:-0}" = 1 ] && return 0
+    [ -t 2 ] || return 0
+
     [ "$BELKA_JSON" -eq 1 ] && return 0
     [ "$BELKA_LOG_LEVEL" -ge 2 ] || return 0
     [ "$_belka_tot" -eq 0 ] && return 0
@@ -2907,7 +2911,8 @@ belka_dc_blob_fetch() {
         return $BELKA_EX_DOWNLOAD
     fi
 
-    _belka_dc_bf_tmp=$_belka_dc_bf_dir/.tmp.$$
+    _belka_dc_bf_tmp=$(mktemp "$_belka_dc_bf_dir/.tmp.XXXXXX" 2>/dev/null) ||
+        _belka_dc_bf_tmp=$_belka_dc_bf_dir/.tmp.$$
     rm -f "$_belka_dc_bf_tmp"
     if ! belka_download "$_belka_dc_bf_url" "$_belka_dc_bf_tmp"; then
         rm -f "$_belka_dc_bf_tmp"
@@ -5261,10 +5266,10 @@ belka_download() {
             fi
             ;;
         file://*)
-            cp "${1#file://}" "$2"
+            cp -- "${1#file://}" "$2"
             ;;
         *)
-            cp "$1" "$2"
+            cp -- "$1" "$2"
             ;;
     esac
 }
@@ -5769,7 +5774,8 @@ belka_check_conflicts() {
         fi
     done < "$1"
     [ "$_belka_k_n" -ge 20 ] && belka_log WARN "(mas conflictos omitidos...)"
-    return "$_belka_k_any"
+    [ "$_belka_k_any" -eq 0 ] || return $BELKA_EX_CONFLICT
+    return 0
 }
 
 # Elimina un directorio y todos sus padres recursivamente si quedan vacios.
@@ -5814,7 +5820,15 @@ belka_install_files() {
         rm -f "$BELKA_PREFIX/$_belka_if_f"
     done
 
-    if ! ( cd "$1" && tar cf - . ) | ( cd "$BELKA_PREFIX" && tar xf - 2>/dev/null ); then
+    _belka_if_tarball=$BELKA_TMPDIR/install.$$.tar
+    _belka_if_rc=0
+    ( cd "$1" && tar cf "$_belka_if_tarball" . ) || _belka_if_rc=1
+    if [ "$_belka_if_rc" -eq 0 ]; then
+        ( cd "$BELKA_PREFIX" && tar xf "$_belka_if_tarball" 2>/dev/null ) ||
+            _belka_if_rc=1
+    fi
+    rm -f "$_belka_if_tarball"
+    if [ "$_belka_if_rc" -ne 0 ]; then
         belka_log ERROR "fallo en la copia masiva; revirtiendo cambios parciales"
         ( cd "$1" && find . -type f -o -type l 2>/dev/null ) | sed 's|^\./||' | while IFS= read -r _belka_if_g; do
             [ -n "$_belka_if_g" ] || continue
@@ -6515,7 +6529,7 @@ $_belka_cand"
 [Desktop Entry]
 Type=Application
 Name=$_belka_d_name
-Exec="$BELKA_PREFIX/bin/${_belka_bin_name%.AppImage}"
+Exec=$BELKA_PREFIX/bin/${_belka_bin_name%.AppImage}
 Terminal=$_belka_term_val
 Categories=${_belka_p_cat};
 EOF2
@@ -7178,7 +7192,6 @@ belka_cmd_update() {
         
         belka_log STEP "Actualizando $1 desde tarball local..."
         [ -n "$_belka_prev_name" ] && belka_log DEBUG "nombre de escritorio preservado: $_belka_prev_name"
-        export BELKA_R_NAME="$1"
         # H-25: el re-exec de install resuelve el tarball como el paquete $1 (no como id del tarball).
         export BELKA_UPD_PKG="$1"
         # H-27: conservar categoria/terminal del manifiesto anterior a traves del re-exec.
@@ -7323,7 +7336,7 @@ EOF
             ui_total 0 "$_belka_up_tot" 0 0
         fi
 
-        if [ "${BELKA_ASSUME_YES:-0}" -ne 1 ] && [ "${BELKA_DRY_RUN:-0}" -eq 0 ]; then
+        if [ "${BELKA_ASSUME_YES:-0}" -ne 1 ] && [ "${BELKA_DRY_RUN:-0}" -eq 0 ] && [ "${BELKA_JSON:-0}" -eq 0 ]; then
             printf '¿Desea continuar con la actualización? [S/n] '
             if ! read -r _belka_ans </dev/tty; then
                 belka_log ERROR "no hay terminal interactiva; usa -y para confirmar automaticamente"
@@ -7814,6 +7827,13 @@ belka_cmd_info() {
 
 # Comando principal 'verify': verifica checksums de tarballs locales en cache.
 #
+# Alcance de la verificacion de integridad:
+#   - El tarball del paquete (cache <sha>-<archivo> o, si no existe, el que se
+#     descarga desde BELKA_M_URL) se compara contra BELKA_M_SHA.
+#   - Los archivos instalados listados en "files" solo se comprueban por
+#     existencia: rehashear cada archivo del prefijo seria caro y el manifiesto
+#     ya conserva el sha256 del tarball de origen.
+#
 # Argumentos:
 #   $@ - Argumentos del usuario CLI
 # Globales:
@@ -7849,6 +7869,10 @@ belka_cmd_verify() {
         belka_die $BELKA_EX_USAGE "no esta instalado: $_belka_v_name"
 
     _belka_v_cache=$BELKA_CACHE_DIR/$BELKA_M_TARBALL
+    if [ -n "$BELKA_M_SHA" ] &&
+       [ -f "$BELKA_CACHE_DIR/$BELKA_M_SHA-$BELKA_M_TARBALL" ]; then
+        _belka_v_cache=$BELKA_CACHE_DIR/$BELKA_M_SHA-$BELKA_M_TARBALL
+    fi
     if [ -f "$_belka_v_cache" ]; then
         _belka_v_src=$_belka_v_cache
     else
