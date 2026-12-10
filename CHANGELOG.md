@@ -1,5 +1,44 @@
 # Changelog
 
+## 2.2.0
+
+### Novedades
+
+- Nueva salida unificada para `list`, `search`, `info`, `diff`, `install`,
+  `remove` y `upgrade`: columnas alineadas y estados `[N]` nuevo, `[U]`
+  actualiza, `[R]` elimina y `[K]` sin cambios.
+- Colores estilo Portage (`bin/belka-ui.sh`): se activan solo si el stream es
+  una terminal, y respetan `NO_COLOR`, `TERM=dumb` y
+  `BELKA_COLOR=auto|always|never`. Se agrega `--color <modo>`.
+- `--json` (`-j`) unificado en `list`, `search`, `info`, `verify` y `upgrade`;
+  `-q/--quiet` silencia el progreso y la salida informativa.
+- `--help` reescrito y manejo explícito de subcomandos desconocidos.
+
+### Correcciones
+
+- `switch` y `rebuild` inicializan el estado antes de leer la generación
+  activa.
+- La barra de progreso ya no contamina stderr: se omite en JSON, en modo
+  quiet y cuando stderr no es una terminal.
+- `install` detecta el fallo del primer `tar` de la copia masiva (disco lleno,
+  archivo ilegible) y dispara el rollback en vez de dar éxito parcial.
+- `upgrade` en modo JSON nunca pide confirmación interactiva.
+- `belka_download` usa `cp --` para archivos locales cuyos nombres empiezan
+  con guion.
+- El temporal de descarga de blobs usa `mktemp` en vez de un nombre predecible
+  por PID.
+- `belka_check_conflicts` devuelve `BELKA_EX_CONFLICT` (5) en conflicto,
+  coincidiendo con su contrato documentado.
+- Se elimina un `export` muerto en `update <pkg> <tarball>`.
+- El `.desktop` generado escribe `Exec=` sin comillas en ambos caminos.
+- `belka verify` valida el sha256 del tarball cacheado (incluida la cache
+  `<sha>-<archivo>`) y falla con `BELKA_EX_VERIFY` si está corrupto.
+
+### Repositorio
+
+- Nuevo `build.sh`: regenera los bloques embebidos de `bin/belka` desde
+  `belka-toml.awk`, `belka.toml` y `bin/belka-ui.sh`.
+
 ## 2.1.4
 
 ### Correcciones
