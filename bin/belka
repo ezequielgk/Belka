@@ -1,6 +1,6 @@
 #!/bin/sh
 
-BELKA_VERSION=2.2.0
+BELKA_VERSION=2.2.1
 PROG_NAME=belka
 
 BELKA_PREFIX=${BELKA_PREFIX:-}
@@ -8085,6 +8085,7 @@ belka_main() {
     trap 'exit 130' 2
     trap 'exit 143' 15
 
+    # shellcheck source=/dev/null
     belka_dc_ensure_ui && . "$BELKA_DC_UI"
     belka_ui_refresh
 

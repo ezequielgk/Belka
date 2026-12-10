@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.2.1
+
+### Correcciones
+
+- Se agrega `# shellcheck source=/dev/null` al `source` dinámico de la UI
+  generada en runtime (`BELKA_DC_UI`), para que `shellcheck -s sh -S warning`
+  termine sin avisos. Es un comentario: no cambia el comportamiento en tiempo
+  de ejecución.
+
 ## 2.2.0
 
 ### Novedades
