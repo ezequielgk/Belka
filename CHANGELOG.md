@@ -1,6 +1,6 @@
 # Changelog
 
-## Sin publicar
+## 2.2.2
 
 ### Novedades
 
