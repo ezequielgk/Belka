@@ -1799,6 +1799,48 @@ test_switch_prune_imported_uninstalls() {
     [ -f "$T/state/foo/manifest" ] || return 1
 }
 
+test_install_remove_sync_toml() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    t_tar_pkg "$T/build" foo-1.0 foo "$T/dist/foo.tar.gz" || return 1
+    t_tar_pkg "$T/build" bar-1.0 bar "$T/dist/bar.tar.gz" || return 1
+    _sf=$(t_sha "$T/dist/foo.tar.gz")
+    _sb=$(t_sha "$T/dist/bar.tar.gz")
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_sf")" \
+        "$(printf 'bar\t1.0\thttps://dl.test/bar.tar.gz\t%s\tBar\tbar\tUtility\tN\ttar' "$_sb")"
+    t_url 'https://dl.test/foo.tar.gz' "$T/dist/foo.tar.gz"
+    t_url 'https://dl.test/bar.tar.gz' "$T/dist/bar.tar.gz"
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "foo",\n]\n'
+    } | t_toml || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+
+    # install con toml: declara y aplica.
+    t_belka install bar > /dev/null 2>&1 || return 1
+    grep -q '  "bar",' "$T/xdg/belka/belka.toml" || {
+        printf 'install deberia agregar bar a belka.toml\n' >&2
+        return 1
+    }
+    [ -L "$T/prefix/bin/bar" ] || return 1
+    [ -L "$T/prefix/bin/foo" ] || return 1
+
+    # remove con toml: quita la declaracion, desinstala y conserva el resto.
+    t_belka remove bar > /dev/null 2>&1 || return 1
+    if grep -q '  "bar",' "$T/xdg/belka/belka.toml"; then
+        printf 'remove deberia quitar bar de belka.toml\n' >&2
+        return 1
+    fi
+    [ ! -e "$T/state/bar" ] || {
+        printf 'remove deberia borrar el estado de bar\n' >&2
+        return 1
+    }
+    [ ! -e "$T/prefix/bin/bar" ] && [ ! -L "$T/prefix/bin/bar" ] || return 1
+    [ -L "$T/prefix/bin/foo" ] || return 1
+    [ -e "$T/state/foo" ] || return 1
+}
+
 test_switch_generation_prune() {
     T=$(t_sandbox)
     mkdir -p "$T/repo" "$T/dist" "$T/build"
@@ -2826,6 +2868,7 @@ t_run test_switch_migration
 t_run test_switch_foreign_conflict
 t_run test_switch_prune
 t_run test_switch_prune_imported_uninstalls
+t_run test_install_remove_sync_toml
 t_run test_switch_generation_prune
 t_run test_switch_dry_run
 t_run test_rollback_generation

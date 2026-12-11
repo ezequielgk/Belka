@@ -15,6 +15,8 @@
 # Comandos:
 #   belka add <nombre>   agregar un paquete
 #   belka rm <nombre>    quitar un paquete
+#   belka install <nombre>  declarar y aplicar (con este archivo)
+#   belka remove <nombre>   quitar y desinstalar (con este archivo)
 #   belka diff           ver qué cambiaría, sin tocar nada
 #   belka rebuild        descargar y preparar, sin activar
 #   belka switch         rebuild y activar

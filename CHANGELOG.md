@@ -2,6 +2,14 @@
 
 ## Sin publicar
 
+### Novedades
+
+- Con `belka.toml` presente, `install` y `remove` trabajan junto con el archivo:
+  `install foo` declara `foo` y aplica con `switch`; `remove foo` lo quita del
+  toml y lo desinstala (`switch --prune`). `add` y `rm` siguen editando el toml
+  sin aplicar. Las instalaciones con opciones especiales (`-e`, `-T`, `-s`, `-f`,
+  URLs o archivos) mantienen el camino imperativo y avisan que no tocan el toml.
+
 ### Correcciones
 
 - `switch --prune` ahora desinstala de verdad los paquetes que ya no están en

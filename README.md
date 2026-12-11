@@ -76,6 +76,8 @@ Además del modo imperativo, Belka puede administrar todo desde `~/.config/belka
 belka add foo            # Agrega foo a belka.toml (no instala)
 belka add foo@1.2        # Agrega foo fijado a la versión 1.2
 belka rm foo             # Quita foo de belka.toml (no desinstala)
+belka install foo        # Con belka.toml: lo declara y aplica con switch
+belka remove foo         # Con belka.toml: lo quita y lo desinstala (switch --prune)
 belka import             # Genera belka.toml desde lo ya instalado
 belka diff               # Muestra qué cambiaría, sin tocar nada
 belka rebuild            # Descarga y prepara una generación, sin activar
@@ -83,6 +85,11 @@ belka switch             # Rebuild + activación (wrappers, .desktop y poda)
 belka rollback           # Vuelve a la generación anterior
 belka update             # Actualiza lo no fijado, sin activar
 ```
+
+Si existe `belka.toml`, `install` y `remove` trabajan junto con el archivo:
+`install` declara el paquete y aplica la configuración; `remove` lo quita del
+toml y lo desinstala. `add` y `rm` siguen sirviendo para editar el toml sin
+aplicar cambios.
 
 `belka.toml` tiene estas secciones:
 

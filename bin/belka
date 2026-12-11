@@ -422,6 +422,8 @@ belka_dc_ensure_template() {
 # Comandos:
 #   belka add <nombre>   agregar un paquete
 #   belka rm <nombre>    quitar un paquete
+#   belka install <nombre>  declarar y aplicar (con este archivo)
+#   belka remove <nombre>   quitar y desinstalar (con este archivo)
 #   belka diff           ver qué cambiaría, sin tocar nada
 #   belka rebuild        descargar y preparar, sin activar
 #   belka switch         rebuild y activar
@@ -6918,6 +6920,29 @@ belka_cmd_install() {
     done
     shift $((OPTIND - 1))
     [ $# -eq 1 ] || { belka_usage >&2; exit $BELKA_EX_USAGE; }
+
+    # Con belka.toml, install y el toml trabajan juntos: se declara el paquete
+    # y se aplica con switch. Las instalaciones con opciones especiales o
+    # fuentes directas siguen el camino imperativo.
+    if [ -f "$(belka_dc_toml_path)" ]; then
+        _belka_i_decl=1
+        case $1 in
+            *://*|/*|*/*|*..*|.*|*.tar.*|*.tgz|*.txz|*.tbz2|*.tzst|*.zip|*.AppImage|*.appimage|*.gz|*.xz|*.bz2|*.zst)
+                _belka_i_decl=0 ;;
+        esac
+        if [ "$_belka_i_decl" -eq 1 ] &&
+           [ "${BELKA_SYSTEM:-0}" -eq 0 ] && [ "${BELKA_FORCE:-0}" -eq 0 ] &&
+           [ "${BELKA_DRY_RUN:-0}" -eq 0 ] && [ "${BELKA_JSON:-0}" -eq 0 ] &&
+           [ -z "${BELKA_OPT_EXEC:-}" ] && [ -z "${BELKA_OPT_TYPE:-}" ] &&
+           [ -z "${BELKA_OPT_ZSYNC:-}" ] && [ "${BELKA_OPT_TERM:-0}" -eq 0 ]; then
+            belka_cmd_add "$1" || exit $?
+            belka_cmd_switch
+            exit $?
+        fi
+        if [ "$_belka_i_decl" -eq 1 ]; then
+            belka_log WARN "install con opciones no actualiza belka.toml; usá 'belka add' + 'belka switch'"
+        fi
+    fi
     belka_state_init || exit $BELKA_EX_DEP
 
     belka_resolve_pkg "$1"
@@ -6962,6 +6987,17 @@ belka_cmd_remove() {
     done
     shift $((OPTIND - 1))
     [ $# -eq 1 ] || { belka_usage >&2; exit $BELKA_EX_USAGE; }
+
+    # Con belka.toml, remove y el toml trabajan juntos: se quita la declaración
+    # y se aplica con switch --prune para desinstalarlo de verdad.
+    if [ -f "$(belka_dc_toml_path)" ] &&
+       [ "${BELKA_SYSTEM:-0}" -eq 0 ] && [ "${BELKA_FORCE:-0}" -eq 0 ] &&
+       [ "${BELKA_JSON:-0}" -eq 0 ] && [ "${BELKA_DRY_RUN:-0}" -eq 0 ] &&
+       belka_dc_toml_pkg_present "$(belka_dc_toml_path)" "$1"; then
+        belka_cmd_rm "$1" || exit $?
+        belka_cmd_switch --prune
+        exit $?
+    fi
     belka_state_init || exit $BELKA_EX_DEP
     _belka_rm_name=$1
 
@@ -8108,8 +8144,8 @@ belka_usage() {
 
     ui_head 'PAQUETES'
     printf '  %-28s %s\n' \
-        'install <nombre|URL|tar>'    'Instala desde índice remoto, URL o archivo local' \
-        'remove <nombre|bin>'         'Desinstala un paquete del sistema' \
+        'install <nombre|URL|tar>'    'Instala desde índice remoto, URL o archivo local (con belka.toml: declara y aplica)' \
+        'remove <nombre|bin>'         'Desinstala un paquete del sistema (con belka.toml: quita y aplica)' \
         'update [nombre] [archivo]'   'Sin argumentos sincroniza índices; con nombre y archivo actualiza desde un tarball' \
         'upgrade [paquete...]'        'Instala las actualizaciones disponibles' \
         'list'                        'Lista los paquetes instalados y sus versiones' \
