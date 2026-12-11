@@ -3530,6 +3530,17 @@ belka_dc_gen_add_desktop() {
     return 0
 }
 
+# Imprime el token ejecutable de la linea Exec= de un archivo .desktop.
+belka_dc_desktop_exec_bin() {
+    _belka_ddeb_e=$(sed -n 's/^Exec=//p' "$1" 2>/dev/null | head -n 1)
+    case $_belka_ddeb_e in
+        \"*) _belka_ddeb_e=${_belka_ddeb_e#\"}; _belka_ddeb_e=${_belka_ddeb_e%%\"*} ;;
+        \'*) _belka_ddeb_e=${_belka_ddeb_e#\'}; _belka_ddeb_e=${_belka_ddeb_e%%\'*} ;;
+        *) _belka_ddeb_e=${_belka_ddeb_e%%[[:space:]]*} ;;
+    esac
+    printf '%s\n' "$_belka_ddeb_e"
+}
+
 # Activa los .desktop de una generacion en el directorio de aplicaciones.
 belka_dc_gen_activate_desktops() {
     _belka_dc_gadn_gen=$1
@@ -3556,6 +3567,44 @@ belka_dc_gen_activate_desktops() {
             "$_belka_dc_gadn_dir/${_belka_dc_gadn_f##*/}" ||
             belka_log WARN "no se pudo activar el acceso directo ${_belka_dc_gadn_f##*/}"
     done
+
+    # Quita .desktop reales (no symlinks) que dupliquen una entrada de la
+    # generacion activa: restos de instalaciones imperativas, o .desktop que la
+    # propia app copio con otro nombre para el mismo ejecutable. Evita que el
+    # mismo programa aparezca dos veces en el menu.
+    _belka_dc_gadn_managed=' '
+    for _belka_dc_gadn_f in "$_belka_dc_gadn_apps"/*.desktop; do
+        [ -f "$_belka_dc_gadn_f" ] || continue
+        _belka_dc_gadn_b=$(belka_dc_desktop_exec_bin "$_belka_dc_gadn_f")
+        _belka_dc_gadn_b=${_belka_dc_gadn_b##*/}
+        _belka_dc_gadn_b=${_belka_dc_gadn_b%.AppImage}
+        [ -n "$_belka_dc_gadn_b" ] &&
+            _belka_dc_gadn_managed="$_belka_dc_gadn_managed$_belka_dc_gadn_b "
+    done
+    for _belka_dc_gadn_f in "$_belka_dc_gadn_dir"/*.desktop; do
+        [ -f "$_belka_dc_gadn_f" ] || continue
+        [ -L "$_belka_dc_gadn_f" ] && continue
+        _belka_dc_gadn_p=$(belka_dc_desktop_exec_bin "$_belka_dc_gadn_f")
+        case $_belka_dc_gadn_p in
+            "$BELKA_PREFIX"/*) ;;
+            *) continue ;;
+        esac
+        # Acceso directo obsoleto: apunta a un binario de belka que ya no
+        # existe (paquete quitado de belka.toml y no presente en la generacion).
+        if [ ! -e "$_belka_dc_gadn_p" ]; then
+            rm -f -- "$_belka_dc_gadn_f" &&
+                belka_log DEBUG "acceso directo obsoleto eliminado: ${_belka_dc_gadn_f##*/}"
+            continue
+        fi
+        _belka_dc_gadn_b=${_belka_dc_gadn_p##*/}
+        _belka_dc_gadn_b=${_belka_dc_gadn_b%.AppImage}
+        case $_belka_dc_gadn_managed in
+            *" $_belka_dc_gadn_b "*)
+                rm -f -- "$_belka_dc_gadn_f" &&
+                    belka_log DEBUG "acceso directo duplicado eliminado: ${_belka_dc_gadn_f##*/}"
+                ;;
+        esac
+    done
     return 0
 }
 
@@ -3575,6 +3624,39 @@ belka_dc_gen_prune_links() {
         if belka_dc_gen_is_wrapper "$_belka_dc_gpl_f" ||
            belka_dc_gen_is_old_belka "$_belka_dc_gpl_f"; then
             rm -f "$_belka_dc_gpl_f"
+        fi
+    done
+    return 0
+}
+
+# Desinstala paquetes que estan en el estado pero ya no se declaran en
+# belka.toml. Solo se usa con prune activo (switch --prune). Borra sus archivos
+# (pkg/, .desktop, bin/) y su estado; el store sin uso lo limpia store_gc.
+belka_dc_prune_undeclared() {
+    _belka_dc_pu_gen=$1
+    _belka_dc_pu_decl=$BELKA_DC_DIR/resolved.names
+    if [ ! -f "$_belka_dc_pu_decl" ]; then
+        _belka_dc_pu_decl=$BELKA_DC_GENS/$_belka_dc_pu_gen/meta/packages.tsv
+        [ -f "$_belka_dc_pu_decl" ] || return 0
+    fi
+    for _belka_dc_pu_d in "$BELKA_STATE_DIR"/*; do
+        [ -d "$_belka_dc_pu_d" ] || continue
+        _belka_dc_pu_name=${_belka_dc_pu_d##*/}
+        case $_belka_dc_pu_name in
+            .*|'') continue ;;
+        esac
+        if [ "$_belka_dc_pu_decl" = "$BELKA_DC_DIR/resolved.names" ]; then
+            grep -qxF -- "$_belka_dc_pu_name" "$_belka_dc_pu_decl" && continue
+        else
+            cut -f1 "$_belka_dc_pu_decl" | grep -qxF -- "$_belka_dc_pu_name" &&
+                continue
+        fi
+        if [ -f "$_belka_dc_pu_d/manifest" ]; then
+            belka_log DEBUG "paquete no declarado desinstalado: $_belka_dc_pu_name"
+            belka_remove_pkg "$_belka_dc_pu_name" || :
+        else
+            # Resto de una instalacion anterior (solo .origin o vacio).
+            rm -rf -- "$_belka_dc_pu_d"
         fi
     done
     return 0
@@ -3603,7 +3685,41 @@ belka_dc_gen_prune() {
     return 0
 }
 
-# Escribe el origen de un paquete junto a su estado (no dentro del store).
+# Borra del store las versiones que ninguna generacion conservada referencia.
+# Se ejecuta tras podar generaciones, para no romper el rollback: solo elimina
+# lo que ya no usa ninguna generacion presente.
+belka_dc_store_gc() {
+    _belka_sg_store=$BELKA_PREFIX/store
+    [ -d "$_belka_sg_store" ] || return 0
+    _belka_sg_refs=$BELKA_TMPDIR/store.gc.refs.$$
+    : > "$_belka_sg_refs" || return 0
+    for _belka_sg_g in "$BELKA_DC_GENS"/*; do
+        [ -d "$_belka_sg_g" ] || continue
+        for _belka_sg_f in "$_belka_sg_g"/bin/* "$_belka_sg_g"/applications/icons/*; do
+            [ -e "$_belka_sg_f" ] || [ -L "$_belka_sg_f" ] || continue
+            _belka_sg_r=$(readlink -f "$_belka_sg_f" 2>/dev/null) || continue
+            case $_belka_sg_r in
+                "$_belka_sg_store"/*)
+                    printf '%s\n' "${_belka_sg_r#"$_belka_sg_store"/}"
+                    ;;
+            esac
+        done
+    done | awk -F/ 'NF >= 2 { print $1 "/" $2 }' | sort -u > "$_belka_sg_refs"
+    for _belka_sg_d in "$_belka_sg_store"/*/*; do
+        [ -d "$_belka_sg_d" ] || continue
+        _belka_sg_name=${_belka_sg_d#"$_belka_sg_store"/}
+        grep -qxF -- "$_belka_sg_name" "$_belka_sg_refs" && continue
+        rm -rf -- "$_belka_sg_d" &&
+            belka_log DEBUG "store sin uso eliminado: $_belka_sg_name"
+    done
+    for _belka_sg_p in "$_belka_sg_store"/*; do
+        [ -d "$_belka_sg_p" ] || continue
+        rmdir -- "$_belka_sg_p" 2>/dev/null || :
+    done
+    rm -f "$_belka_sg_refs"
+    return 0
+}
+
 belka_dc_origin_write() {
     _belka_dc_ow_name=$1
     _belka_dc_ow_kind=$2
@@ -4031,7 +4147,8 @@ belka_cmd_rebuild() {
            [ -f "$BELKA_DC_GENS/$_belka_cr_prev/meta/packages.tsv" ] &&
            cp "$BELKA_DC_GENS/$_belka_cr_prev/meta/packages.tsv" "$_belka_cr_base"
         belka_dc_render_diff "$_belka_cr_base" \
-            "$BELKA_DC_GENS/$BELKA_DC_REBUILD_GEN/meta/packages.tsv" 0 '' 0
+            "$BELKA_DC_GENS/$BELKA_DC_REBUILD_GEN/meta/packages.tsv" \
+            "${BELKA_DC_PRUNE:-0}" '' 0
         ui_info "generación $BELKA_DC_REBUILD_GEN preparada (sin activar)"
     fi
     return 0
@@ -4077,8 +4194,12 @@ belka_dc_switch() {
     belka_dc_gen_activate_desktops "$_belka_dc_sw_gen" || :
     if [ "${BELKA_DC_PRUNE:-0}" -eq 1 ]; then
         belka_dc_gen_prune_links "$_belka_dc_sw_gen" || :
+        belka_dc_prune_undeclared "$_belka_dc_sw_gen" || :
     fi
     belka_dc_gen_prune "$BELKA_DC_KEEP" || :
+    if [ "${BELKA_DC_PRUNE:-0}" -eq 1 ]; then
+        belka_dc_store_gc || :
+    fi
     BELKA_DC_SWITCH_GEN=$_belka_dc_sw_gen
     return 0
 }
@@ -6000,7 +6121,11 @@ belka_extract_metadata() {
     BELKA_MD_DESKTOP=""
     BELKA_MD_ICON=""
 
+    # Un solo directorio por proceso, pero vaciado en cada llamada: al procesar
+    # varios AppImages seguidos (rebuild/switch) un directorio con restos hacia
+    # que se copiara el .desktop/icono del paquete anterior.
     _belka_em_md_dir=$BELKA_TMPDIR/metadata.$$
+    rm -rf "$_belka_em_md_dir"
     mkdir -p "$_belka_em_md_dir"
 
     if [ "$_belka_em_type" = "tar" ]; then
@@ -6046,8 +6171,11 @@ belka_extract_metadata() {
                 belka_log DEBUG "metadata: via appimage-extract (unsquashfs fallo o no detecto offset)"
                 chmod +x "$_belka_em_src"
                 ( cd "$_belka_em_md_dir" && "$_belka_em_src" --appimage-extract >/dev/null 2>&1 || : )
-                
-                _belka_em_ai_root="$_belka_em_md_dir/squashfs-root"
+
+                # Algunos AppImage (p.ej. Runimage) extraen a AppDir en vez de
+                # squashfs-root; se toma el directorio raiz que haya creado.
+                _belka_em_ai_root=$(find "$_belka_em_md_dir" -mindepth 1 -maxdepth 1 \
+                    -type d 2>/dev/null | head -n 1)
             fi
         else
             _belka_em_paths=$(printf '%s

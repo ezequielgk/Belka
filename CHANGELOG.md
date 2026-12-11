@@ -1,5 +1,26 @@
 # Changelog
 
+## Sin publicar
+
+### Correcciones
+
+- `switch --prune` ahora desinstala de verdad los paquetes que ya no están en
+  `belka.toml`: elimina su estado, sus archivos (`pkg/`, `.desktop`, `bin/`) y
+  sus versiones del store que ninguna generación conservada referencia. Antes
+  solo quitaba los enlaces del `PATH` y el lock, así que el paquete seguía
+  apareciendo en `belka list`.
+- `rebuild` respeta `prune` al mostrar el diff: los paquetes no declarados
+  figuran como eliminados en vez de "se conserva" (sigue sin activar nada).
+- La metadata gráfica de los AppImage se extrae en un directorio vaciado en
+  cada llamada. Antes, al procesar varios en un mismo `rebuild`/`switch`, un
+  paquete podía heredar el `.desktop` y el icono del AppImage anterior (p. ej.
+  Steam tomaba el nombre de Obsidian).
+- `switch` limpia `.desktop` reales que dupliquen una entrada activa o que
+  apunten a un binario de Belka inexistente, para no dejar programas repetidos
+  en el menú.
+- La extracción de metadata por `--appimage-extract` reconoce también los
+  AppImage que extraen a `AppDir` en vez de `squashfs-root`.
+
 ## 2.2.1
 
 ### Correcciones
