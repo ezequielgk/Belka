@@ -9,6 +9,7 @@
 #   - comentarios con # (también al final de una línea)
 #   - secciones [nombre] y [nombre.sub]
 #   - clave = "texto" | true | false | número
+#   - claves simples con punto o + (external.heroic-games-launcher.librewolf)
 #   - clave = [ "lista", "de", "textos" ]  (en una línea o en varias)
 # No soporta: tablas en una línea { }, comillas con escapes, textos
 # de varias líneas, claves entre comillas.
@@ -70,12 +71,12 @@ function fail(msg) {
 
   if (line == "") next
 
-  if (line ~ /^\[[A-Za-z0-9_.-]+\]$/) {
+  if (line ~ /^\[[A-Za-z0-9_.+-]+\]$/) {
     section = substr(line, 2, length(line) - 2)
     next
   }
 
-  if (line ~ /^[A-Za-z0-9_-]+[ \t]*=/) {
+  if (line ~ /^[A-Za-z0-9_.+-]+[ \t]*=/) {
     key = line; sub(/[ \t]*=.*/, "", key)
     val = line; sub(/^[^=]*=[ \t]*/, "", val)
     path = (section == "") ? key : section "." key

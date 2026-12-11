@@ -178,7 +178,7 @@ test_parser_template() {
     cp "$TOML_SRC" "$T/orig.toml"
     awk -f "$AWK_SRC" "$TOML_SRC" > "$T/parsed" || return 1
     cmp "$TOML_SRC" "$T/orig.toml" >/dev/null 2>&1 || return 1
-    t_line "$T/parsed" "$(printf 'repos[]\thttps://github.com/ezequielgk/belka-recipes')" || return 1
+    t_line "$T/parsed" "$(printf 'repos[]\thttps://github.com/ezequielgk/Belka')" || return 1
     if grep -q '^packages\[\]' "$T/parsed"; then
         printf 'la plantilla no deberia emitir packages activos\n' >&2
         return 1
@@ -211,7 +211,7 @@ test_defaults() {
     t_belka __dc-dump > "$T/out" || return 1
     t_line "$T/out" "$(printf 'toml\t%s' "$T/xdg/belka/belka.toml")" || return 1
     t_line "$T/out" "$(printf 'lock\t%s' "$T/xdg/belka/belka.lock")" || return 1
-    t_line "$T/out" "$(printf 'repos[]\thttps://github.com/ezequielgk/belka-recipes')" || return 1
+    t_line "$T/out" "$(printf 'repos[]\thttps://github.com/ezequielgk/Belka')" || return 1
     t_line "$T/out" "$(printf 'rebuild.update\t0')" || return 1
     t_line "$T/out" "$(printf 'rebuild.jobs\t4')" || return 1
     t_line "$T/out" "$(printf 'rebuild.verify\t1')" || return 1
@@ -280,6 +280,15 @@ test_custom_config() {
     t_line "$T/out" "$(printf 'rebuild.jobs\t2')" || return 1
     t_line "$T/out" "$(printf 'switch.keep_generations\t3')" || return 1
     t_line "$T/out" "$(printf 'switch.on_conflict\treplace')" || return 1
+}
+
+test_parser_dotted_simple_key() {
+    T=$(t_sandbox)
+    printf 'packages = [\n]\n\n[external]\nheroic-games-launcher.librewolf = "https://dl.test/librewolf.AppImage"\nsetuptool+ = "https://dl.test/setuptool.tar.gz"\n' |
+        t_toml || return 1
+    t_belka __dc-dump > "$T/out" || return 1
+    t_line "$T/out" "$(printf 'external\theroic-games-launcher.librewolf\thttps://dl.test/librewolf.AppImage\t-\t-\t-')" || return 1
+    t_line "$T/out" "$(printf 'external\tsetuptool+\thttps://dl.test/setuptool.tar.gz\t-\t-\t-')" || return 1
 }
 
 test_precedence() {
@@ -2812,6 +2821,7 @@ t_run test_embedded_parser
 t_run test_embedded_template
 t_run test_defaults
 t_run test_custom_config
+t_run test_parser_dotted_simple_key
 t_run test_precedence
 t_run test_invalid_configs
 t_run test_missing_toml

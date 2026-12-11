@@ -12,6 +12,12 @@
 
 ### Correcciones
 
+- El lector de `belka.toml` acepta claves simples con punto o `+` (por ejemplo
+  `heroic-games-launcher.librewolf = "https://…"`). Antes `belka import` podía
+  generar ese formato y el `switch` siguiente fallaba con "línea no reconocida".
+- La plantilla de `belka.toml` apunta al índice real del repositorio
+  (`https://github.com/ezequielgk/Belka`). El antiguo `belka-recipes` devolvía
+  404 y rompía el `switch` en instalaciones nuevas.
 - `switch --prune` ahora desinstala de verdad los paquetes que ya no están en
   `belka.toml`: elimina su estado, sus archivos (`pkg/`, `.desktop`, `bin/`) y
   sus versiones del store que ninguna generación conservada referencia. Antes

@@ -35,7 +35,7 @@
 #   Qué es:   de dónde salen los paquetes de "packages"
 #   Formato:  lista de URLs; si dos repos tienen el mismo paquete, gana el primero
 repos = [
-  "https://github.com/ezequielgk/belka-recipes",
+  "https://github.com/ezequielgk/Belka",
   # "https://ejemplo.com/otro-repo.git",
 ]
 
