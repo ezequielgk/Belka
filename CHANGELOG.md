@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.2.3
+
+### Correcciones
+
+- `belka upgrade` refresca el índice antes de comparar versiones. Antes podía
+  usar un cache de hasta 24 h y responder "Todos los paquetes están
+  actualizados" aunque hubiera una release nueva; `--offline` sigue usando el
+  cache disponible.
+
 ## 2.2.2
 
 ### Novedades

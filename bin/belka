@@ -1,6 +1,6 @@
 #!/bin/sh
 
-BELKA_VERSION=2.2.2
+BELKA_VERSION=2.2.3
 PROG_NAME=belka
 
 BELKA_PREFIX=${BELKA_PREFIX:-}
@@ -7459,8 +7459,15 @@ belka_cmd_upgrade() {
     done
     shift $((OPTIND - 1))
 
+    # Refresca el indice antes de comparar versiones: si no, un cache de hasta
+    # 24 h puede ocultar una release nueva y `upgrade` parece no hacer nada.
+    # En modo offline se usa el cache disponible.
+    if [ "${BELKA_OFFLINE:-0}" -eq 0 ] && belka_index_source_is_url; then
+        BELKA_SYNC_FORCE=1
+    fi
     belka_state_init || return 1
     belka_index_load || return 1
+    BELKA_SYNC_FORCE=0
 
     _belka_up_pkgs=""
     _belka_up_rows=""

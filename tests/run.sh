@@ -1733,6 +1733,34 @@ test_switch_foreign_conflict() {
     [ "$(readlink "$T/prefix/bin/foo")" = ../current/bin/foo ]
 }
 
+test_upgrade_refreshes_index() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    t_tar_pkg "$T/build" foo-1.0 foo "$T/dist/foo-1.0.tar.gz" || return 1
+    t_tar_pkg "$T/build" foo-2.0 foo "$T/dist/foo-2.0.tar.gz" || return 1
+    _s1=$(t_sha "$T/dist/foo-1.0.tar.gz")
+    _s2=$(t_sha "$T/dist/foo-2.0.tar.gz")
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo-1.0.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_s1")"
+    t_url 'https://dl.test/index.tsv' "$T/repo/packages.tsv"
+    t_url 'https://dl.test/foo-1.0.tar.gz' "$T/dist/foo-1.0.tar.gz"
+    t_url 'https://dl.test/foo-2.0.tar.gz' "$T/dist/foo-2.0.tar.gz"
+    T_INDEX_URL='https://dl.test/index.tsv'
+    export T_INDEX_URL
+    t_belka install foo > /dev/null 2>&1 || { unset T_INDEX_URL; return 1; }
+
+    # El indice pasa a 2.0 justo despues de instalar 1.0 (cache recien creado).
+    # upgrade debe refrescarlo igual, sin esperar a que venza el TTL.
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t2.0\thttps://dl.test/foo-2.0.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_s2")"
+    t_belka upgrade -n > "$T/out" 2>&1 || { unset T_INDEX_URL; return 1; }
+    unset T_INDEX_URL
+    grep -q '\[U\] foo' "$T/out" || {
+        printf 'upgrade deberia refrescar el indice y ver foo 2.0\n' >&2
+        return 1
+    }
+}
+
 test_switch_prune() {
     T=$(t_sandbox)
     mkdir -p "$T/repo" "$T/dist" "$T/build"
@@ -2877,6 +2905,7 @@ t_run test_switch_keeps_previous_desktop
 t_run test_switch_migration
 t_run test_switch_foreign_conflict
 t_run test_switch_prune
+t_run test_upgrade_refreshes_index
 t_run test_switch_prune_imported_uninstalls
 t_run test_install_remove_sync_toml
 t_run test_switch_generation_prune
