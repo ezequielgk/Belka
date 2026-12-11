@@ -1,6 +1,6 @@
 #!/bin/sh
 
-BELKA_VERSION=2.2.3
+BELKA_VERSION=2.2.4
 PROG_NAME=belka
 
 BELKA_PREFIX=${BELKA_PREFIX:-}
@@ -7719,6 +7719,22 @@ belka_cmd_rollback() {
 #   BELKA_STATE_DIR, BELKA_JSON, BELKA_PREFIX
 # Retorna:
 #   0 siempre
+# Lee un campo del .origin de un paquete declarativo (nombre<TAB>valor).
+belka_list_origin_field() {
+    awk -F'\t' -v k="$2" '$1 == k { print $2; exit }' "$1/.origin" 2>/dev/null
+}
+
+# Fecha ISO del directorio de estado de un paquete, para belka list.
+belka_list_dir_date() {
+    case $(uname -s 2>/dev/null) in
+        Darwin|*BSD*)
+            LC_ALL=C stat -f '%Sm' -t '%Y-%m-%dT%H:%M:%SZ' "$1" 2>/dev/null ;;
+        *)
+            LC_ALL=C stat -c '%y' "$1" 2>/dev/null |
+                awk '{print $1 "T" substr($2, 1, 8) "Z"}' ;;
+    esac
+}
+
 belka_cmd_list() {
     belka_normargs "$@"
     _belka_an_saveifs=$IFS
@@ -7750,17 +7766,36 @@ belka_cmd_list() {
         _belka_ls_first=1
         for _belka_ls_d in "$BELKA_STATE_DIR"/*/; do
             [ -d "$_belka_ls_d" ] || continue
-            [ -f "$_belka_ls_d/manifest" ] || continue
-            belka_manifest_read "$_belka_ls_d/manifest"
+            _belka_ls_id=$(basename "$_belka_ls_d")
+            if [ -f "$_belka_ls_d/manifest" ]; then
+                belka_manifest_read "$_belka_ls_d/manifest"
+                _belka_ls_jname=$BELKA_M_NAME
+                _belka_ls_jver=$BELKA_M_VERSION
+                _belka_ls_jdate=$BELKA_M_DATE
+                _belka_ls_jprefix=$BELKA_M_PREFIX
+                _belka_ls_jtype=${BELKA_M_TYPE:-tar}
+            elif [ -f "$_belka_ls_d/.origin" ]; then
+                # Paquete instalado solo en modo declarativo (sin manifest).
+                _belka_ls_jname=$_belka_ls_id
+                _belka_ls_jver=$(belka_list_origin_field "$_belka_ls_d" version)
+                [ -n "$_belka_ls_jver" ] || _belka_ls_jver=desconocida
+                _belka_ls_jdate=$(belka_list_dir_date "$_belka_ls_d")
+                [ -n "$_belka_ls_jdate" ] || _belka_ls_jdate=desconocida
+                _belka_ls_jprefix=$BELKA_PREFIX
+                _belka_ls_jtype=$(belka_list_origin_field "$_belka_ls_d" type)
+                [ -n "$_belka_ls_jtype" ] || _belka_ls_jtype=tar
+            else
+                continue
+            fi
             [ "$_belka_ls_first" -eq 0 ] && printf ','
             _belka_ls_first=0
             _belka_ls_avail=''
-            if [ "$_belka_ls_idx" -eq 1 ] && belka_index_lookup "$BELKA_M_NAME" "" 1 2>/dev/null; then
+            if [ "$_belka_ls_idx" -eq 1 ] && belka_index_lookup "$_belka_ls_jname" "" 1 2>/dev/null; then
                 _belka_ls_avail=$(printf ',"available_version":"%s"' "$(belka_jesc "$BELKA_L_VERSION")")
             fi
             printf '{"name":"%s","version":"%s","installed_at":"%s","prefix":"%s","type":"%s"%s}' \
-                "$(belka_jesc "$BELKA_M_NAME")" "$(belka_jesc "$BELKA_M_VERSION")" \
-                "$(belka_jesc "$BELKA_M_DATE")" "$(belka_jesc "$BELKA_M_PREFIX")" "$(belka_jesc "${BELKA_M_TYPE:-tar}")" "$_belka_ls_avail"
+                "$(belka_jesc "$_belka_ls_jname")" "$(belka_jesc "$_belka_ls_jver")" \
+                "$(belka_jesc "$_belka_ls_jdate")" "$(belka_jesc "$_belka_ls_jprefix")" "$(belka_jesc "$_belka_ls_jtype")" "$_belka_ls_avail"
         done
         printf ']}\n'
         exit $BELKA_EX_OK
@@ -7784,15 +7819,20 @@ belka_cmd_list() {
     _belka_ls_any=0
     for _belka_ls_d in "$BELKA_STATE_DIR"/*/; do
         [ -d "$_belka_ls_d" ] || continue
-        [ -f "$_belka_ls_d/manifest" ] || continue
+        [ -f "$_belka_ls_d/manifest" ] || [ -f "$_belka_ls_d/.origin" ] || continue
         _belka_ls_any=1
-        
-        _belka_ls_id=$(basename "$_belka_ls_d")
-        
-        _belka_ls_ver=$(awk -F= '$1=="version"{print $2; exit}' "$_belka_ls_d/manifest")
-        [ -z "$_belka_ls_ver" ] && _belka_ls_ver="desconocida"
 
-        _belka_ls_type=$(awk -F= '$1=="type"{print $2; exit}' "$_belka_ls_d/manifest")
+        _belka_ls_id=$(basename "$_belka_ls_d")
+
+        if [ -f "$_belka_ls_d/manifest" ]; then
+            _belka_ls_ver=$(awk -F= '$1=="version"{print $2; exit}' "$_belka_ls_d/manifest")
+            _belka_ls_type=$(awk -F= '$1=="type"{print $2; exit}' "$_belka_ls_d/manifest")
+        else
+            # Paquete instalado solo en modo declarativo (sin manifest).
+            _belka_ls_ver=$(belka_list_origin_field "$_belka_ls_d" version)
+            _belka_ls_type=$(belka_list_origin_field "$_belka_ls_d" type)
+        fi
+        [ -z "$_belka_ls_ver" ] && _belka_ls_ver="desconocida"
         [ -z "$_belka_ls_type" ] && _belka_ls_type="tar"
 
         _belka_ls_name=""
@@ -7812,16 +7852,7 @@ belka_cmd_list() {
         
         [ -z "$_belka_ls_name" ] && _belka_ls_name="$_belka_ls_id"
 
-        _belka_ls_date=""
-        case $(uname -s 2>/dev/null) in
-            Darwin|*BSD*)
-                _belka_ls_date=$(LC_ALL=C stat -f '%Sm' -t '%Y-%m-%dT%H:%M:%SZ' "$_belka_ls_d" 2>/dev/null)
-                ;;
-            *)
-                _belka_ls_date=$(LC_ALL=C stat -c '%y' "$_belka_ls_d" 2>/dev/null |
-                    awk '{print $1 "T" substr($2, 1, 8) "Z"}')
-                ;;
-        esac
+        _belka_ls_date=$(belka_list_dir_date "$_belka_ls_d")
         if [ -z "$_belka_ls_date" ]; then
             _belka_ls_date="desconocida"
         fi

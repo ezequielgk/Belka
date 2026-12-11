@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.2.4
+
+### Correcciones
+
+- `belka list` (y `list -j`) incluye los paquetes instalados solo en modo
+  declarativo, que tienen `state/<nombre>/.origin` pero no `manifest` (por
+  ejemplo `fluxer`). Antes quedaban fuera del listado aunque estuvieran activos.
+
 ## 2.2.3
 
 ### Correcciones
