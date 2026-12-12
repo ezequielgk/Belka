@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.2.5
+
+### Correcciones
+
+- `belka info` y `belka verify` reconocen los paquetes instalados solo en modo
+  declarativo (`state/<nombre>/.origin` sin `manifest`). Antes respondían
+  "no esta instalado" o "no esta instalado: <nombre>" aunque el paquete estuviera
+  activo. `verify` valida el sha256 del tarball en cache (buscado por sha) o lo
+  descarga, y comprueba que exista el árbol `store/<nombre>/<version>/tree`.
+
 ## 2.2.4
 
 ### Correcciones

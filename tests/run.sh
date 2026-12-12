@@ -2701,6 +2701,42 @@ test_list_declarative_only() {
     }
 }
 
+test_info_verify_declarative() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    t_tar_pkg "$T/build" foo-1.0 foo "$T/dist/foo.tar.gz" || return 1
+    _sha=$(t_sha "$T/dist/foo.tar.gz")
+    t_url 'https://dl.test/foo.tar.gz' "$T/dist/foo.tar.gz"
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_sha")"
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "foo",\n]\n'
+    } | t_toml || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -f "$T/state/foo/.origin" ] || return 1
+    [ ! -f "$T/state/foo/manifest" ] || return 1
+
+    T_INDEX_URL="file://$T/repo/packages.tsv"
+    export T_INDEX_URL
+    t_belka info foo > "$T/info.out" 2>&1 || { unset T_INDEX_URL; return 1; }
+    t_belka info -j foo > "$T/info.json" 2>&1 || { unset T_INDEX_URL; return 1; }
+    t_belka verify foo > "$T/ver.out" 2>&1 || { unset T_INDEX_URL; return 1; }
+    t_belka verify -j foo > "$T/ver.json" 2>&1 || { unset T_INDEX_URL; return 1; }
+    unset T_INDEX_URL
+
+    grep -q 'instalado:.*1\.0' "$T/info.out" || {
+        printf 'info deberia leer .origin de un paquete declarativo\n' >&2
+        return 1
+    }
+    grep -q '"installed":true' "$T/info.json" || return 1
+    grep -q 'verificado' "$T/ver.out" || {
+        printf 'verify deberia verificar un paquete declarativo\n' >&2
+        return 1
+    }
+    grep -q '"ok":true' "$T/ver.json" || return 1
+}
+
 test_ui_streams_quiet_and_json() {
     T=$(t_sandbox)
     _esc=$(printf '\033')
@@ -2964,6 +3000,7 @@ t_run test_rebuild_broken_pkg_continues_and_uses_ui_err
 t_run test_update_lock_only_no_downloads_and_repin
 t_run test_ui_color_and_pipe
 t_run test_list_declarative_only
+t_run test_info_verify_declarative
 t_run test_ui_streams_quiet_and_json
 t_run test_ui_shared_column_format
 t_run test_unknown_subcommand_and_help

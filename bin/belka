@@ -1,6 +1,6 @@
 #!/bin/sh
 
-BELKA_VERSION=2.2.4
+BELKA_VERSION=2.2.5
 PROG_NAME=belka
 
 BELKA_PREFIX=${BELKA_PREFIX:-}
@@ -7986,18 +7986,38 @@ belka_cmd_info() {
     if belka_manifest_read "$BELKA_STATE_DIR/$_belka_in_name/manifest"; then
         _belka_in_inst=1
     fi
+    _belka_in_origin=0
+    if [ "$_belka_in_inst" -eq 0 ] &&
+       [ -f "$BELKA_STATE_DIR/$_belka_in_name/.origin" ]; then
+        # Paquete instalado solo en modo declarativo: poblar BELKA_M_* desde
+        # .origin para reutilizar la misma salida que un manifest.
+        _belka_in_origin=1
+        _belka_in_odir=$BELKA_STATE_DIR/$_belka_in_name
+        BELKA_M_NAME=$_belka_in_name
+        BELKA_M_VERSION=$(belka_list_origin_field "$_belka_in_odir" version)
+        BELKA_M_SHA=$(belka_list_origin_field "$_belka_in_odir" sha256)
+        BELKA_M_URL=$(belka_list_origin_field "$_belka_in_odir" url)
+        BELKA_M_TYPE=$(belka_list_origin_field "$_belka_in_odir" type)
+        BELKA_M_PREFIX=$BELKA_PREFIX
+        BELKA_M_DATE=$(belka_list_dir_date "$_belka_in_odir")
+        [ -n "$BELKA_M_VERSION" ] || BELKA_M_VERSION=desconocida
+        [ -n "$BELKA_M_TYPE" ] || BELKA_M_TYPE=tar
+        [ -n "$BELKA_M_DATE" ] || BELKA_M_DATE=desconocida
+    fi
+    _belka_in_any=$_belka_in_inst
+    [ "$_belka_in_origin" -eq 1 ] && _belka_in_any=1
     _belka_in_idx=0
     if belka_index_load && belka_index_lookup "$_belka_in_name" "" 1; then
         _belka_in_idx=1
     fi
-    if [ "$_belka_in_inst" -eq 0 ] && [ "$_belka_in_idx" -eq 0 ]; then
+    if [ "$_belka_in_any" -eq 0 ] && [ "$_belka_in_idx" -eq 0 ]; then
         belka_die $BELKA_EX_USAGE "paquete desconocido: $_belka_in_name"
     fi
 
     if [ "$BELKA_JSON" -eq 1 ]; then
         printf '{"name":"%s","installed":%s' "$(belka_jesc "$_belka_in_name")" \
-            "$([ "$_belka_in_inst" -eq 1 ] && printf true || printf false)"
-        if [ "$_belka_in_inst" -eq 1 ]; then
+            "$([ "$_belka_in_any" -eq 1 ] && printf true || printf false)"
+        if [ "$_belka_in_any" -eq 1 ]; then
             printf ',"installed_version":"%s","installed_at":"%s","prefix":"%s"' \
                 "$(belka_jesc "$BELKA_M_VERSION")" "$(belka_jesc "$BELKA_M_DATE")" \
                 "$(belka_jesc "$BELKA_M_PREFIX")"
@@ -8012,13 +8032,13 @@ belka_cmd_info() {
     fi
 
     _belka_in_st=''
-    [ "$_belka_in_inst" -eq 1 ] && _belka_in_st=K
+    [ "$_belka_in_any" -eq 1 ] && _belka_in_st=K
     ui_pkg "$_belka_in_st" "$_belka_in_name" "${BELKA_L_VERSION:-$BELKA_M_VERSION}" "${BELKA_L_DESC:-}"
     if [ "$_belka_in_idx" -eq 1 ]; then
         printf 'url:          %s\n' "$BELKA_L_URL"
         printf 'sha256:       %s\n' "$BELKA_L_SHA"
     fi
-    if [ "$_belka_in_inst" -eq 1 ]; then
+    if [ "$_belka_in_any" -eq 1 ]; then
         printf 'instalado:    %s (%s)\n' "$BELKA_M_VERSION" "$BELKA_M_DATE"
         printf 'prefijo:      %s\n' "$BELKA_M_PREFIX"
         printf 'checksum:     %s\n' "$BELKA_M_SHA"
@@ -8068,15 +8088,38 @@ belka_cmd_verify() {
     _belka_v_name=$1
     _belka_v_state=$BELKA_STATE_DIR/$_belka_v_name
 
-    belka_manifest_read "$_belka_v_state/manifest" ||
+    _belka_v_kind=''
+    if belka_manifest_read "$_belka_v_state/manifest"; then
+        _belka_v_kind=manifest
+    elif [ -f "$_belka_v_state/.origin" ]; then
+        # Paquete instalado solo en modo declarativo: tomar los datos de .origin.
+        _belka_v_kind=origin
+        BELKA_M_NAME=$_belka_v_name
+        BELKA_M_VERSION=$(belka_list_origin_field "$_belka_v_state" version)
+        BELKA_M_SHA=$(belka_list_origin_field "$_belka_v_state" sha256)
+        BELKA_M_URL=$(belka_list_origin_field "$_belka_v_state" url)
+        BELKA_M_TYPE=$(belka_list_origin_field "$_belka_v_state" type)
+        BELKA_M_PREFIX=$BELKA_PREFIX
+        BELKA_M_TARBALL=''
+        [ -n "$BELKA_M_VERSION" ] || BELKA_M_VERSION=desconocida
+    else
         belka_die $BELKA_EX_USAGE "no esta instalado: $_belka_v_name"
-
-    _belka_v_cache=$BELKA_CACHE_DIR/$BELKA_M_TARBALL
-    if [ -n "$BELKA_M_SHA" ] &&
-       [ -f "$BELKA_CACHE_DIR/$BELKA_M_SHA-$BELKA_M_TARBALL" ]; then
-        _belka_v_cache=$BELKA_CACHE_DIR/$BELKA_M_SHA-$BELKA_M_TARBALL
     fi
-    if [ -f "$_belka_v_cache" ]; then
+
+    _belka_v_cache=''
+    if [ "$_belka_v_kind" = manifest ]; then
+        [ -n "$BELKA_M_TARBALL" ] && _belka_v_cache=$BELKA_CACHE_DIR/$BELKA_M_TARBALL
+        if [ -n "$BELKA_M_SHA" ] && [ -n "$BELKA_M_TARBALL" ] &&
+           [ -f "$BELKA_CACHE_DIR/$BELKA_M_SHA-$BELKA_M_TARBALL" ]; then
+            _belka_v_cache=$BELKA_CACHE_DIR/$BELKA_M_SHA-$BELKA_M_TARBALL
+        fi
+    elif [ -n "$BELKA_M_SHA" ]; then
+        # En declarativo el tarball se cachea como <sha>-<nombre>, sin campo
+        # tarball en .origin: se busca por el sha.
+        _belka_v_cache=$(find "$BELKA_CACHE_DIR" -maxdepth 1 -type f \
+            -name "$BELKA_M_SHA-*" 2>/dev/null | head -n 1)
+    fi
+    if [ -n "$_belka_v_cache" ] && [ -f "$_belka_v_cache" ]; then
         _belka_v_src=$_belka_v_cache
     else
         _belka_v_src=$BELKA_TMPDIR/verify.$$
@@ -8088,6 +8131,12 @@ belka_cmd_verify() {
         _belka_v_got=$(belka_sha256 "$_belka_v_src" 2>/dev/null || printf '')
         [ "$_belka_v_got" = "$BELKA_M_SHA" ] ||
             belka_die $BELKA_EX_VERIFY "checksum del tarball no coincide"
+    fi
+
+    if [ "$_belka_v_kind" = origin ]; then
+        _belka_v_tree=$BELKA_PREFIX/store/$_belka_v_name/$BELKA_M_VERSION/tree
+        [ -d "$_belka_v_tree" ] ||
+            belka_die $BELKA_EX_VERIFY "falta el arbol instalado: $_belka_v_tree"
     fi
 
     if [ -f "$_belka_v_state/files" ]; then
