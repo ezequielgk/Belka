@@ -1,6 +1,6 @@
 #!/bin/sh
 
-BELKA_VERSION=2.2.5
+BELKA_VERSION=2.2.6
 PROG_NAME=belka
 
 BELKA_PREFIX=${BELKA_PREFIX:-}
@@ -3161,6 +3161,35 @@ belka_dc_gen_begin() {
     return 0
 }
 
+# Detecta un arbol de aplicacion Mozilla (Firefox, LibreWolf, etc.).
+belka_moz_is_app_dir() {
+    [ -f "$1/application.ini" ] || return 1
+    grep -q '^Vendor=Mozilla' "$1/application.ini" 2>/dev/null || return 1
+    return 0
+}
+
+# Escribe un lanzador que conserva el perfil del usuario en apps Mozilla.
+#
+# Firefox 67+ usa un perfil dedicado por directorio de instalacion. Como Belka
+# instala cada version en store/<nombre>/<version>/tree, el hash de instalacion
+# cambia en cada actualizacion y Firefox crea un perfil nuevo. Con
+# MOZ_LEGACY_PROFILES se desactivan los perfiles dedicados y se respeta el
+# perfil elegido como predeterminado.
+belka_moz_launcher_write() {
+    _belka_mlw_out=$1
+    _belka_mlw_target=$2
+    _belka_mlw_esc=$(printf '%s' "$_belka_mlw_target" |
+        sed "s/'/'\\\\''/g") || return 1
+    {
+        printf '#!/bin/sh\n'
+        printf '# belka-launcher: perfiles legacy para aplicaciones Mozilla\n'
+        printf 'MOZ_LEGACY_PROFILES=${MOZ_LEGACY_PROFILES-1}\n'
+        printf 'export MOZ_LEGACY_PROFILES\n'
+        printf "exec '%s' \"\$@\"\n" "$_belka_mlw_esc"
+    } > "$_belka_mlw_out" || return 1
+    chmod 755 "$_belka_mlw_out" || return 1
+}
+
 # Agrega un comando a una generacion en staging, apuntando al store.
 belka_dc_gen_add_link() {
     _belka_dc_gal_stage=$1
@@ -3190,7 +3219,13 @@ belka_dc_gen_add_link() {
             _belka_dc_gal_link=$_belka_dc_gal_target
             ;;
     esac
-    ln -s "$_belka_dc_gal_link" "$_belka_dc_gal_stage/bin/$_belka_dc_gal_name"
+    if belka_moz_is_app_dir "${_belka_dc_gal_target%/*}"; then
+        belka_moz_launcher_write \
+            "$_belka_dc_gal_stage/bin/$_belka_dc_gal_name" \
+            "$_belka_dc_gal_target" || return 1
+    else
+        ln -s "$_belka_dc_gal_link" "$_belka_dc_gal_stage/bin/$_belka_dc_gal_name"
+    fi
 }
 
 # Agrega una entrada de paquete a los metadatos de la generacion.
@@ -3269,14 +3304,20 @@ belka_dc_gen_is_wrapper() {
 # El primer switch tras una migracion los reemplaza sin preguntar.
 belka_dc_gen_is_old_belka() {
     _belka_dc_giob_link=$1
-    [ -L "$_belka_dc_giob_link" ] || return 1
-    _belka_dc_giob_t=$(readlink "$_belka_dc_giob_link" 2>/dev/null) || return 1
-    case $_belka_dc_giob_t in
-        ../pkg/*|pkg/*|../store/*|"$BELKA_PREFIX"/pkg/*|"$BELKA_PREFIX"/store/*)
-            return 0
-            ;;
-    esac
-    return 1
+    if [ -L "$_belka_dc_giob_link" ]; then
+        _belka_dc_giob_t=$(readlink "$_belka_dc_giob_link" 2>/dev/null) || return 1
+        case $_belka_dc_giob_t in
+            ../pkg/*|pkg/*|../store/*|"$BELKA_PREFIX"/pkg/*|"$BELKA_PREFIX"/store/*)
+                return 0
+                ;;
+        esac
+        return 1
+    fi
+    # Lanzador regular creado por el instalador imperativo (apps Mozilla).
+    [ -f "$_belka_dc_giob_link" ] || return 1
+    sed -n '2p' "$_belka_dc_giob_link" 2>/dev/null |
+        grep -q '^# belka-launcher:' || return 1
+    return 0
 }
 
 # Pregunta si reemplazar un comando ajeno. Sin terminal, conserva (skip).
@@ -6695,6 +6736,8 @@ EOF2
         mkdir -p "$BELKA_PREFIX/bin"
         _belka_rel_target="../${_belka_exec_path#"$BELKA_PREFIX/"}"
         _belka_symlink="$BELKA_PREFIX/bin/$_belka_sym_name"
+        _belka_moz=0
+        belka_moz_is_app_dir "${_belka_exec_path%/*}" && _belka_moz=1
         
         if [ "$BELKA_FORCE" -eq 0 ] && { [ -e "$_belka_symlink" ] || [ -L "$_belka_symlink" ]; }; then
             belka_log ERROR "conflicto con ejecutable existente: $_belka_symlink (usa --force)"
@@ -6702,14 +6745,27 @@ EOF2
             return $BELKA_EX_CONFLICT
         fi
         
-        ln -sf "$_belka_rel_target" "$_belka_symlink"
+        if [ "$_belka_moz" -eq 1 ]; then
+            belka_moz_launcher_write "$_belka_symlink" "$_belka_exec_path" || {
+                belka_remove_pkg "$_belka_p_name" >/dev/null 2>&1
+                return $BELKA_EX_INSTALL
+            }
+            belka_log INFO "lanzador creado: bin/$_belka_sym_name -> $_belka_exec_path"
+        else
+            ln -sf "$_belka_rel_target" "$_belka_symlink"
+            belka_log INFO "enlace symlink creado: bin/$_belka_sym_name -> $_belka_rel_target"
+        fi
         printf 'bin/%s\n' "$_belka_sym_name" >> "$_belka_p_state/files"
-        belka_log INFO "enlace symlink creado: bin/$_belka_sym_name -> $_belka_rel_target"
 
         if [ "$_belka_sym_name" != "$_belka_p_name" ]; then
             _belka_alias_symlink="$BELKA_PREFIX/bin/$_belka_p_name"
             if [ ! -e "$_belka_alias_symlink" ] && [ ! -L "$_belka_alias_symlink" ]; then
-                ln -sf "$_belka_rel_target" "$_belka_alias_symlink"
+                if [ "$_belka_moz" -eq 1 ]; then
+                    belka_moz_launcher_write "$_belka_alias_symlink" \
+                        "$_belka_exec_path" || :
+                else
+                    ln -sf "$_belka_rel_target" "$_belka_alias_symlink"
+                fi
                 printf 'bin/%s\n' "$_belka_p_name" >> "$_belka_p_state/files"
                 belka_log INFO "enlace symlink alias creado: bin/$_belka_p_name -> $_belka_rel_target"
             fi
