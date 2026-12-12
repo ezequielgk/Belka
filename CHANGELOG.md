@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.2.6
+
+### Correcciones
+
+- Los paquetes basados en Mozilla (LibreWolf, Firefox y derivados) conservan el
+  perfil del usuario al actualizar. Belka instala cada versión en una ruta
+  distinta (`store/<nombre>/<versión>/tree`), así que cambiaba el hash de
+  instalación y Firefox creaba un perfil dedicado nuevo. El lanzador ahora
+  exporta `MOZ_LEGACY_PROFILES`, que desactiva los perfiles por instalación.
+  Tras la primera ejecución hay que marcar el perfil propio como predeterminado
+  una última vez; las siguientes actualizaciones ya lo respetan.
+
 ## 2.2.5
 
 ### Correcciones

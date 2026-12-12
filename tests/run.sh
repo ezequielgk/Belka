@@ -146,6 +146,22 @@ t_tar_pkg() {
     tar -czf "$_t_tp_out" -C "$_t_tp_dir" "$_t_tp_top" || return 1
 }
 
+t_tar_moz() {
+    _t_tm_dir=$1
+    _t_tm_top=$2
+    _t_tm_cmd=$3
+    _t_tm_out=$4
+    mkdir -p "$_t_tm_dir/$_t_tm_top" || return 1
+    {
+        printf '#!/bin/sh\n'
+        printf 'printf "%%s\\n" "${MOZ_LEGACY_PROFILES-}"\n'
+    } > "$_t_tm_dir/$_t_tm_top/$_t_tm_cmd" || return 1
+    chmod +x "$_t_tm_dir/$_t_tm_top/$_t_tm_cmd" || return 1
+    printf '[App]\nVendor=Mozilla\nName=TestFox\nProfile=testfox\n' \
+        > "$_t_tm_dir/$_t_tm_top/application.ini" || return 1
+    tar -czf "$_t_tm_out" -C "$_t_tm_dir" "$_t_tm_top" || return 1
+}
+
 t_sha() {
     sha256sum "$1" | awk '{print $1}'
 }
@@ -2737,6 +2753,74 @@ test_info_verify_declarative() {
     grep -q '"ok":true' "$T/ver.json" || return 1
 }
 
+test_moz_launcher_declarative() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    t_tar_moz "$T/build" moz mozapp "$T/dist/moz.tar.gz" || return 1
+    _sha=$(t_sha "$T/dist/moz.tar.gz")
+    t_url 'https://dl.test/moz.tar.gz' "$T/dist/moz.tar.gz"
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'moz\t1.0\thttps://dl.test/moz.tar.gz\t%s\tTestFox\tmozapp\tUtility\tN\ttar' "$_sha")"
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "moz",\n]\n'
+    } | t_toml || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -L "$T/prefix/bin/mozapp" ] || return 1
+    _gen=$(readlink "$T/prefix/current")
+    [ -f "$T/prefix/$_gen/bin/mozapp" ] || return 1
+    [ ! -L "$T/prefix/$_gen/bin/mozapp" ] || {
+        printf 'el lanzador Mozilla no deberia ser un symlink\n' >&2
+        return 1
+    }
+    [ "$("$T/prefix/bin/mozapp")" = 1 ] || {
+        printf 'el lanzador deberia activar MOZ_LEGACY_PROFILES\n' >&2
+        return 1
+    }
+    [ "$(MOZ_LEGACY_PROFILES=0 "$T/prefix/bin/mozapp")" = 0 ] || {
+        printf 'el lanzador deberia respetar MOZ_LEGACY_PROFILES del usuario\n' >&2
+        return 1
+    }
+}
+
+test_moz_launcher_imperative() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    t_tar_moz "$T/build" moz mozapp "$T/dist/moz.tar.gz" || return 1
+    _sha=$(t_sha "$T/dist/moz.tar.gz")
+    t_url 'https://dl.test/moz.tar.gz' "$T/dist/moz.tar.gz"
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'moz\t1.0\thttps://dl.test/moz.tar.gz\t%s\tTestFox\tmozapp\tUtility\tN\ttar' "$_sha")"
+    T_INDEX_URL="file://$T/repo/packages.tsv"
+    export T_INDEX_URL
+    t_belka install moz > /dev/null 2>&1 || { unset T_INDEX_URL; return 1; }
+    [ -f "$T/prefix/bin/mozapp" ] && [ ! -L "$T/prefix/bin/mozapp" ] || {
+        unset T_INDEX_URL
+        printf 'install imperativo deberia crear un lanzador regular\n' >&2
+        return 1
+    }
+    [ "$("$T/prefix/bin/mozapp")" = 1 ] || { unset T_INDEX_URL; return 1; }
+
+    # Un switch posterior debe reconocer el lanzador como propio y reemplazarlo.
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "moz",\n]\n'
+    } | t_toml || { unset T_INDEX_URL; return 1; }
+    t_belka switch > /dev/null 2>&1 || { unset T_INDEX_URL; return 1; }
+    [ -L "$T/prefix/bin/mozapp" ] || {
+        unset T_INDEX_URL
+        printf 'switch deberia reemplazar el lanzador imperativo sin conflicto\n' >&2
+        return 1
+    }
+    [ "$("$T/prefix/bin/mozapp")" = 1 ] || { unset T_INDEX_URL; return 1; }
+    t_belka remove moz > /dev/null 2>&1 || { unset T_INDEX_URL; return 1; }
+    unset T_INDEX_URL
+    [ ! -e "$T/prefix/bin/mozapp" ] && [ ! -L "$T/prefix/bin/mozapp" ] || {
+        printf 'remove deberia borrar el lanzador y su enlace\n' >&2
+        return 1
+    }
+}
+
 test_ui_streams_quiet_and_json() {
     T=$(t_sandbox)
     _esc=$(printf '\033')
@@ -3001,6 +3085,8 @@ t_run test_update_lock_only_no_downloads_and_repin
 t_run test_ui_color_and_pipe
 t_run test_list_declarative_only
 t_run test_info_verify_declarative
+t_run test_moz_launcher_declarative
+t_run test_moz_launcher_imperative
 t_run test_ui_streams_quiet_and_json
 t_run test_ui_shared_column_format
 t_run test_unknown_subcommand_and_help
