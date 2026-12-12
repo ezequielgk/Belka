@@ -1,6 +1,6 @@
 #!/bin/sh
 
-BELKA_VERSION=2.2.7
+BELKA_VERSION=2.2.8
 PROG_NAME=belka
 
 BELKA_PREFIX=${BELKA_PREFIX:-}
@@ -2324,7 +2324,7 @@ belka_dc_asset_token() {
 # dmg, exe, apk y cualquier checksum o firma (.sha256, .asc, .sig, .zsync...).
 belka_dc_asset_is_installable() {
     case $1 in
-        *.tar.gz|*.tar.xz|*.tar.bz2|*.tar.zst|*.tgz|*.txz|*.tbz2|*.tzst|*.appimage)
+        *.tar.gz|*.tar.xz|*.tar.bz2|*.tar.zst|*.tgz|*.txz|*.tbz2|*.tzst|*.tar|*.appimage)
             return 0 ;;
         *) return 1 ;;
     esac
@@ -2352,7 +2352,7 @@ belka_dc_system_libc() {
 
 belka_dc_asset_is_tarball() {
     case $1 in
-        *.tar.gz|*.tar.xz|*.tar.bz2|*.tar.zst|*.tgz|*.txz|*.tbz2|*.tzst)
+        *.tar.gz|*.tar.xz|*.tar.bz2|*.tar.zst|*.tgz|*.txz|*.tbz2|*.tzst|*.tar)
             return 0 ;;
         *) return 1 ;;
     esac
@@ -5824,7 +5824,7 @@ belka_extract() {
     fi
 
     _belka_clean_bn=$(basename "$2" | sed -E 's/^[0-9a-f]{64}-//')
-    _belka_clean_name=$(printf '%s' "$_belka_clean_bn" | sed -E 's/\.(tar\.(gz|xz|bz2|zst)|tgz|txz|tbz2|tzst|zip|gz|bz2|xz|zst)$//')
+    _belka_clean_name=$(printf '%s' "$_belka_clean_bn" | sed -E 's/\.(tar\.(gz|xz|bz2|zst)|tgz|txz|tbz2|tzst|tar|zip|gz|bz2|xz|zst)$//')
     _belka_target_name="${5:-$4}"
     [ -z "$_belka_target_name" ] && _belka_target_name="$4"
     [ -z "$_belka_target_name" ] && _belka_target_name="$_belka_clean_name"
@@ -5836,6 +5836,7 @@ belka_extract() {
         *.tar.zst|*.tzst)
             tar --zstd -xf "$2" -C "$3" 2>/dev/null || (zstd -dc "$2" | tar -xf - -C "$3") || return 1
             ;;
+        *.tar)            tar -xf "$2" -C "$3" || return 1 ;;
         *.zip)            unzip -q "$2" -d "$3" || return 1 ;;
         *.gz)
             gzip -dc "$2" > "$3/$_belka_target_name" || return 1
@@ -7731,7 +7732,7 @@ belka_cmd_rollback() {
         # un temporal sin extension ("rollback.$$") siempre fallaba. Se usa el
         # basename del tarball (o de la URL) para conservar la extension.
         case $(basename "${_belka_rb_tarball:-}") in
-            *.tar.gz|*.tgz|*.tar.xz|*.txz|*.tar.bz2|*.tbz2|*.tar.zst|*.tzst|*.zip|*.gz|*.bz2|*.xz|*.zst)
+            *.tar.gz|*.tgz|*.tar.xz|*.txz|*.tar.bz2|*.tbz2|*.tar.zst|*.tzst|*.tar|*.zip|*.gz|*.bz2|*.xz|*.zst)
                 _belka_rb_src=$BELKA_TMPDIR/rollback.$$_$(basename "$_belka_rb_tarball") ;;
             *)
                 _belka_rb_src=$BELKA_TMPDIR/rollback.$$_$(basename "${_belka_rb_url%%\?*}") ;;

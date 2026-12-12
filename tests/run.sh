@@ -2841,6 +2841,36 @@ test_moz_launcher_imperative() {
     }
 }
 
+test_install_plain_tar() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build/umu"
+    {
+        printf '#!/bin/sh\n'
+        printf 'printf "umu\\n"\n'
+    } > "$T/build/umu/umu-run" || return 1
+    chmod +x "$T/build/umu/umu-run" || return 1
+    ln -s umu-run "$T/build/umu/umu_run.py" || return 1
+    tar -cf "$T/dist/umu-launcher-1.4.4-zipapp.tar" -C "$T/build" umu ||
+        return 1
+    _sha=$(t_sha "$T/dist/umu-launcher-1.4.4-zipapp.tar")
+    t_url 'https://dl.test/umu-launcher-1.4.4-zipapp.tar' \
+        "$T/dist/umu-launcher-1.4.4-zipapp.tar"
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'umu-launcher\t1.4.4\thttps://dl.test/umu-launcher-1.4.4-zipapp.tar\t%s\tUMU\tumu-run\tUtility\tN\ttar' "$_sha")"
+    T_INDEX_URL="file://$T/repo/packages.tsv"
+    export T_INDEX_URL
+    t_belka install umu-launcher > /dev/null 2>&1 || {
+        unset T_INDEX_URL
+        return 1
+    }
+    unset T_INDEX_URL
+    [ -x "$T/prefix/bin/umu-run" ] || {
+        printf 'install deberia extraer un tar sin comprimir\n' >&2
+        return 1
+    }
+    [ "$("$T/prefix/bin/umu-run")" = umu ] || return 1
+}
+
 test_ui_streams_quiet_and_json() {
     T=$(t_sandbox)
     _esc=$(printf '\033')
@@ -3107,6 +3137,7 @@ t_run test_list_declarative_only
 t_run test_info_verify_declarative
 t_run test_moz_launcher_declarative
 t_run test_moz_launcher_imperative
+t_run test_install_plain_tar
 t_run test_ui_streams_quiet_and_json
 t_run test_ui_shared_column_format
 t_run test_unknown_subcommand_and_help
