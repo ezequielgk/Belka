@@ -216,6 +216,7 @@ trivy	aquasecurity/trivy	trivy_.*_Linux-64bit\.tar\.gz	Find vulnerabilities, mis
 tui-timer	https://github.com/Ars-byte/Tui-timer	tui-timer\.tar\.gz$	Simple TUI timer	tui-timer	Utility	N
 ubi	houseabsolute/ubi	ubi-FreeBSD-x86_64\.tar\.gz	The Universal Binary Installer	ubi	Utility	N
 umbrella-fetch	ezequielgk/Umbrella-Fetch	umbrella-fetch-v.*_64-unknown-linux-gnu\.tar\.gz	Umbrella - Fast and efficient data fetching tool built with Rust	umbrella-fetch	Utility	N
+umu-launcher	https://github.com/Open-Wine-Components/umu-launcher	umu-launcher-.*\.tar$	Unified launcher for Windows games on Linux	umu-launcher	Game	N
 upx	upx/upx	upx-.*_linux\.tar\.xz	UPX - the Ultimate Packer for eXecutables	upx	Utility	N
 usql	xo/usql	usql-.*.tar\.bz2	Universal command-line interface for SQL databases	usql	Utility	N
 uv	astral-sh/uv	uv-x86_64-unknown-linux-gnu\.tar\.gz	An extremely fast Python package and project manager, written in Rust.	uv	Utility	N
