@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.2.8
+
+### Correcciones
+
+- Belka acepta tarballs sin comprimir (`.tar`), como el zipapp de
+  `umu-launcher` (`umu-launcher-<versión>-zipapp.tar`). Antes solo reconocía
+  `.tar.gz`, `.tar.xz`, `.tar.bz2`, `.tar.zst`, `.tgz`, `.txz`, `.tbz2` y
+  `.tzst`, y fallaba con "formato de archivo no soportado o archivo corrupto".
+  Aplica tanto a la instalación por índice como a URLs externas y al rollback.
+
 ## 2.2.7
 
 ### Correcciones
