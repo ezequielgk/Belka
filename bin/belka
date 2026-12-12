@@ -1,6 +1,6 @@
 #!/bin/sh
 
-BELKA_VERSION=2.2.6
+BELKA_VERSION=2.2.7
 PROG_NAME=belka
 
 BELKA_PREFIX=${BELKA_PREFIX:-}
@@ -3178,6 +3178,7 @@ belka_moz_is_app_dir() {
 belka_moz_launcher_write() {
     _belka_mlw_out=$1
     _belka_mlw_target=$2
+    _belka_mlw_tmp=$_belka_mlw_out.tmp.$$
     _belka_mlw_esc=$(printf '%s' "$_belka_mlw_target" |
         sed "s/'/'\\\\''/g") || return 1
     {
@@ -3186,8 +3187,20 @@ belka_moz_launcher_write() {
         printf 'MOZ_LEGACY_PROFILES=${MOZ_LEGACY_PROFILES-1}\n'
         printf 'export MOZ_LEGACY_PROFILES\n'
         printf "exec '%s' \"\$@\"\n" "$_belka_mlw_esc"
-    } > "$_belka_mlw_out" || return 1
-    chmod 755 "$_belka_mlw_out" || return 1
+    } > "$_belka_mlw_tmp" || {
+        rm -f "$_belka_mlw_tmp"
+        return 1
+    }
+    chmod 755 "$_belka_mlw_tmp" || {
+        rm -f "$_belka_mlw_tmp"
+        return 1
+    }
+    # mv reemplaza el enlace existente (no sigue el symlink como haria >).
+    mv -f "$_belka_mlw_tmp" "$_belka_mlw_out" || {
+        rm -f "$_belka_mlw_tmp"
+        return 1
+    }
+    return 0
 }
 
 # Agrega un comando a una generacion en staging, apuntando al store.

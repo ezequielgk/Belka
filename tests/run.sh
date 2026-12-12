@@ -2801,6 +2801,26 @@ test_moz_launcher_imperative() {
     }
     [ "$("$T/prefix/bin/mozapp")" = 1 ] || { unset T_INDEX_URL; return 1; }
 
+    # Escribir el lanzador sobre un symlink no debe truncar su destino.
+    printf 'ORIGINAL\n' > "$T/sentinel" || { unset T_INDEX_URL; return 1; }
+    grep -v '^bin/mozapp$' "$T/state/moz/files" > "$T/state/moz/files.new" ||
+        { unset T_INDEX_URL; return 1; }
+    mv "$T/state/moz/files.new" "$T/state/moz/files" || {
+        unset T_INDEX_URL
+        return 1
+    }
+    rm -f "$T/prefix/bin/mozapp"
+    ln -s "$T/sentinel" "$T/prefix/bin/mozapp" || { unset T_INDEX_URL; return 1; }
+    t_belka install -f moz > /dev/null 2>&1 || { unset T_INDEX_URL; return 1; }
+    [ "$(cat "$T/sentinel")" = ORIGINAL ] || {
+        unset T_INDEX_URL
+        printf 'el lanzador no debe sobrescribir el destino del symlink\n' >&2
+        return 1
+    }
+    [ -f "$T/prefix/bin/mozapp" ] && [ ! -L "$T/prefix/bin/mozapp" ] ||
+        { unset T_INDEX_URL; return 1; }
+    [ "$("$T/prefix/bin/mozapp")" = 1 ] || { unset T_INDEX_URL; return 1; }
+
     # Un switch posterior debe reconocer el lanzador como propio y reemplazarlo.
     {
         printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"

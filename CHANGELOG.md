@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.2.7
+
+### Correcciones
+
+- El lanzador de aplicaciones Mozilla se escribe de forma atómica y reemplaza
+  los enlaces existentes sin seguirlos. Antes podía truncar el binario real del
+  store al reinstalar con `--force` sobre un symlink en `bin/`.
+
 ## 2.2.6
 
 ### Correcciones
