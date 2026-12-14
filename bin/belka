@@ -12,7 +12,7 @@ BELKA_INDEX_TTL=${BELKA_INDEX_TTL:-24}
 
 # Repos oficiales de Arch (solo x86_64). Configurable con BELKA_ARCH_MIRROR.
 BELKA_ARCH_MIRROR=${BELKA_ARCH_MIRROR:-https://geo.mirror.pkgbuild.com}
-BELKA_ARCH_VERIFY=${BELKA_ARCH_VERIFY:-0}
+BELKA_ARCH_VERIFY=${BELKA_ARCH_VERIFY:-auto}
 BELKA_DC_NO_PREFLIGHT=${BELKA_DC_NO_PREFLIGHT:-0}
 
 BELKA_SYSTEM=${BELKA_SYSTEM:-0}
@@ -3175,14 +3175,47 @@ belka_arch_url() {
     printf '%s/%s/os/x86_64/%s\n' "$(belka_arch_mirror)" "$1" "$2"
 }
 
+# Decide si se verifica la firma GPG de un paquete de Arch.
+#   auto (por defecto): verifica si hay gpg y claves de Arch en el llavero;
+#     si no, avisa una sola vez por instalación y sigue con el sha256.
+#   =1: exige la firma. =0: no verifica.
+belka_arch_verify_decide() {
+    case ${BELKA_ARCH_VERIFY:-auto} in
+        0|no|false|off) return 1 ;;
+        1|yes|true|on) return 0 ;;
+        auto|'') ;;
+        *)
+            if [ "${BELKA_ARCH_VERIFY_WARNED:-0}" -eq 0 ]; then
+                ui_warn "BELKA_ARCH_VERIFY=${BELKA_ARCH_VERIFY} no es válido; se usa auto"
+                BELKA_ARCH_VERIFY_WARNED=1
+            fi
+            ;;
+    esac
+    _belka_arch_vd_ok=0
+    if command -v gpg >/dev/null 2>&1; then
+        if [ -d "${GNUPGHOME:-$HOME/.gnupg}" ] &&
+           LC_ALL=C gpg --batch --list-keys 2>/dev/null |
+           grep -q 'Arch Linux'; then
+            _belka_arch_vd_ok=1
+        fi
+    fi
+    if [ "$_belka_arch_vd_ok" -eq 1 ]; then
+        return 0
+    fi
+    if [ "${BELKA_ARCH_NOGPG_WARNED:-0}" -eq 0 ]; then
+        ui_warn "no hay llavero de Arch: no se verifica la autenticidad de los paquetes (el sha256 del índice solo detecta corrupción)"
+        BELKA_ARCH_NOGPG_WARNED=1
+    fi
+    return 1
+}
+
 # Verifica la firma GPG del paquete contra el llavero del usuario.
-# Solo se usa con BELKA_ARCH_VERIFY=1.
 # Argumentos: url archivo
 belka_arch_verify() {
     _belka_arch_vf_url=$1
     _belka_arch_vf_file=$2
     if ! command -v gpg >/dev/null 2>&1; then
-        belka_log ERROR "BELKA_ARCH_VERIFY=1 requiere gpg para verificar la firma"
+        belka_log ERROR "se requiere gpg para verificar la firma (BELKA_ARCH_VERIFY=1)"
         return $BELKA_EX_DEP
     fi
     _belka_arch_vf_sig=$BELKA_TMPDIR/arch-verify.$$.sig
@@ -3488,7 +3521,8 @@ EOF
 $_belka_arch_pf_paths
 EOF
     _belka_arch_pf_missing=$(printf '%s\n' "$_belka_arch_pf_missing" |
-        tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort -u | tr '\n' ' ')
+        tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort -u | tr '\n' ' ' |
+        sed 's/ $//')
     if [ -n "$_belka_arch_pf_missing" ]; then
         belka_log ERROR "$_belka_arch_pf_name: faltan librerías:$_belka_arch_pf_missing"
         belka_log ERROR "[arch] todavía no instala dependencias (etapa A)"
@@ -3812,8 +3846,10 @@ belka_dc_store_ensure() {
 
     belka_dc_blob_fetch "$_belka_dc_se_url" "$_belka_dc_se_sha" || return $?
 
-    if [ "$_belka_dc_se_type" = arch ] && [ "${BELKA_ARCH_VERIFY:-0}" -eq 1 ]; then
-        belka_arch_verify "$_belka_dc_se_url" "$BELKA_DC_BLOB_PATH" || return $?
+    if [ "$_belka_dc_se_type" = arch ]; then
+        if belka_arch_verify_decide; then
+            belka_arch_verify "$_belka_dc_se_url" "$BELKA_DC_BLOB_PATH" || return $?
+        fi
     fi
 
     _belka_dc_se_stage=$(mktemp -d "$_belka_dc_se_base/.stage.XXXXXX" 2>/dev/null)
@@ -9545,7 +9581,7 @@ belka_usage() {
         'BELKA_REQUIRE_SHA=1'         'Exige sha256 en el índice (rechaza paquetes sin checksum)' \
         'BELKA_REQUIRE_HTTPS=1'       'Rechaza descargas por HTTP plano' \
         'BELKA_ARCH_MIRROR'           'Mirror de Arch para [arch] (por defecto: geo.mirror.pkgbuild.com)' \
-        'BELKA_ARCH_VERIFY=1'         'Exige GPG .sig de los paquetes de [arch]'
+        'BELKA_ARCH_VERIFY=auto'      'GPG de [arch]: auto, 1 exige, 0 desactiva'
     printf '\n'
 
     ui_legend

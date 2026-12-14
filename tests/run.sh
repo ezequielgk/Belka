@@ -125,6 +125,7 @@ t_belka() {
         FAKE_READELF_GLIBC="${T_READELF_GLIBC:-}" \
         FAKE_LDD_TRAP="${T_LDD_TRAP:-}" \
         FAKE_LDD_MODE="${T_LDD_MODE:-}" \
+        BELKA_ARCH_VERIFY="${T_ARCH_VERIFY:-auto}" \
         BELKA_ARCH_MIRROR="${T_ARCH_MIRROR:-file://$T/mirror}" \
         "$BELKA_SH" "$BELKA_BIN" "$@"
 }
@@ -3522,6 +3523,46 @@ test_arch_desktop_symlink_skipped() {
     fi
 }
 
+test_arch_gpg_auto_warns_once() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra aone 1.0-1 aone || return 1
+    t_arch_pkg "$T/mirror" extra atwo 1.0-1 atwo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "aone",\n  "atwo",\n]\n' | t_toml || return 1
+
+    # Sin llavero de Arch, auto avisa una sola vez y sigue con el sha256.
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    [ "$(grep -c 'no hay llavero de Arch' "$T/err")" -eq 1 ] || return 1
+    [ -x "$T/prefix/current/bin/aone" ] || return 1
+    [ -x "$T/prefix/current/bin/atwo" ]
+}
+
+test_arch_gpg_require_and_off() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra gv 1.0-1 gv || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "gv",\n]\n' | t_toml || return 1
+
+    # =1 exige firma: sin .sig en el mirror falla y no deja lock ni store.
+    if T_ARCH_VERIFY=1 t_belka switch > /dev/null 2> "$T/err"; then
+        printf 'con BELKA_ARCH_VERIFY=1 deberia exigir la firma\n' >&2
+        return 1
+    fi
+    grep -q 'no se pudo descargar la firma' "$T/err" || return 1
+    [ ! -e "$T/xdg/belka/belka.lock" ] || return 1
+    [ ! -e "$T/prefix/store/gv/1.0-1/tree" ] || return 1
+
+    # =0 desactiva la verificacion y no avisa.
+    T_ARCH_VERIFY=0 t_belka switch > /dev/null 2> "$T/err" || return 1
+    if grep -q 'no hay llavero de Arch' "$T/err"; then
+        printf 'con BELKA_ARCH_VERIFY=0 no deberia avisar\n' >&2
+        return 1
+    fi
+    [ -x "$T/prefix/current/bin/gv" ]
+}
+
 test_arch_preflight_missing_lib() {
     t_arch_can || return 0
     T=$(t_sandbox)
@@ -3780,6 +3821,8 @@ t_run test_arch_abs_symlink_internal
 t_run test_arch_abs_symlink_outside
 t_run test_arch_link_traversal
 t_run test_arch_desktop_symlink_skipped
+t_run test_arch_gpg_auto_warns_once
+t_run test_arch_gpg_require_and_off
 t_run test_arch_preflight_missing_lib
 t_run test_arch_preflight_glibc
 t_run test_arch_add_rm
