@@ -8531,7 +8531,9 @@ belka_dc_update_declarative() {
            ! awk -F'\t' -v n="$_belka_dc_upd_only" \
                '$1 == n { f = 1 } END { exit !f }' "$BELKA_DC_DIR/external.final" &&
            ! awk -F'\t' -v n="$_belka_dc_upd_only" \
-               '$1 == n { f = 1 } END { exit !f }' "$BELKA_DC_DIR/local.final"; then
+               '$1 == n { f = 1 } END { exit !f }' "$BELKA_DC_DIR/local.final" &&
+           ! awk -F'\t' -v n="$_belka_dc_upd_only" \
+               '$1 == n { f = 1 } END { exit !f }' "$BELKA_DC_DIR/arch.final"; then
             belka_log ERROR "no declarado en belka.toml: $_belka_dc_upd_only"
             return $BELKA_EX_USAGE
         fi

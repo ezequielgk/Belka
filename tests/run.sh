@@ -3719,6 +3719,44 @@ test_arch_no_bins() {
     [ -d "$T/prefix/store/nobin/1.0-1/tree/usr/share/doc/nobin" ]
 }
 
+test_arch_update_diff_rollback() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra upd 1.0-1 upd || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "upd",\n]\n' | t_toml || return 1
+
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -x "$T/prefix/current/bin/upd" ] || return 1
+    awk -F'\t' '$1 == "upd" { exit($2 == "1.0-1" ? 0 : 1) }' \
+        "$T/xdg/belka/belka.lock" || return 1
+
+    # El repo reemplaza la 1.0-1 por la 2.0-1.
+    t_arch_pkg "$T/mirror" extra upd 2.0-1 upd || return 1
+    rm -rf "$T/mirror/.db/extra/upd-1.0-1" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+
+    t_belka update > "$T/out" 2>&1 || return 1
+    grep -q 'upd' "$T/out" || return 1
+    grep -q '1.0-1 -> 2.0-1' "$T/out" || return 1
+    awk -F'\t' '$1 == "upd" { exit($2 == "2.0-1" ? 0 : 1) }' \
+        "$T/xdg/belka/belka.lock" || return 1
+    # update <nombre> tambien acepta paquetes de [arch].
+    t_belka update upd > /dev/null 2>&1 || return 1
+
+    t_belka diff > "$T/dout" 2>&1 || return 1
+    grep -q '\[U\]' "$T/dout" || return 1
+    grep -q '1.0-1 -> 2.0-1' "$T/dout" || return 1
+
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -x "$T/prefix/store/upd/2.0-1/tree/usr/bin/upd" ] || return 1
+    [ "$(readlink "$T/prefix/current")" = generations/2 ] || return 1
+
+    t_belka rollback > /dev/null 2>&1 || return 1
+    [ "$(readlink "$T/prefix/current")" = generations/1 ] || return 1
+    [ -x "$T/prefix/current/bin/upd" ]
+}
+
 test_arch_rollback_epoch() {
     t_arch_can || return 0
     T=$(t_sandbox)
@@ -3829,6 +3867,7 @@ t_run test_arch_add_rm
 t_run test_arch_name_collision
 t_run test_arch_offline_reuse
 t_run test_arch_no_bins
+t_run test_arch_update_diff_rollback
 t_run test_arch_rollback_epoch
 
 printf '\n%d tests, %d fallidos (%s)\n' "$TESTS_RUN" "$TESTS_FAIL" "$BELKA_SH"
