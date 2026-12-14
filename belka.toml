@@ -14,7 +14,9 @@
 #
 # Comandos:
 #   belka add <nombre>   agregar un paquete
+#   belka add --arch <nombre>   agregar un paquete de Arch
 #   belka rm <nombre>    quitar un paquete
+#   belka rm --arch <nombre>    quitar un paquete de Arch
 #   belka install <nombre>  declarar y aplicar (con este archivo)
 #   belka remove <nombre>   quitar y desinstalar (con este archivo)
 #   belka diff           ver qué cambiaría, sin tocar nada
@@ -112,6 +114,29 @@ local = [
 [local]
 # miapp       = "~/Descargas/miapp.AppImage"
 # herramienta = "/opt/descargas/herramienta-2.0.tar.gz"
+
+
+# Arch
+#   Qué es:   paquetes de los repositorios oficiales de Arch Linux (core y extra)
+#   Formato:  lista de "paquete" o "repo/paquete" (repo: core o extra)
+#   Notas:
+#     - Solo x86_64; el sha256 se verifica contra el índice oficial por HTTPS
+#     - Requiere zstd; no ejecuta .INSTALL ni resuelve dependencias (etapa A)
+#     - Los programas que dependen de rutas fijas de /usr/share o de librerías
+#       de Arch pueden no funcionar
+[arch]
+packages = [
+  # "ripgrep",
+  # "extra/jq",
+]
+# true: si el sistema ya tiene el paquete, no se instala (etapa B)
+prefer_system = true
+
+# Arch con más control (todos los campos son opcionales)
+# [arch.neovim]
+# version = "0.11.4-1"   # fija la versión
+# bin = ["nvim"]         # ejecutables a exponer (por defecto, todo usr/bin)
+# deps = "auto"          # auto | none | strict (etapa B)
 
 
 # Rebuild

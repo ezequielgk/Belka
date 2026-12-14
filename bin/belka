@@ -10,6 +10,11 @@ BELKA_INDEX_URL_DEFAULT='https://raw.githubusercontent.com/ezequielgk/Belka/main
 BELKA_INDEX_URL=${BELKA_INDEX_URL:-}
 BELKA_INDEX_TTL=${BELKA_INDEX_TTL:-24}
 
+# Repos oficiales de Arch (solo x86_64). Configurable con BELKA_ARCH_MIRROR.
+BELKA_ARCH_MIRROR=${BELKA_ARCH_MIRROR:-https://geo.mirror.pkgbuild.com}
+BELKA_ARCH_VERIFY=${BELKA_ARCH_VERIFY:-0}
+BELKA_DC_NO_PREFLIGHT=${BELKA_DC_NO_PREFLIGHT:-0}
+
 BELKA_SYSTEM=${BELKA_SYSTEM:-0}
 BELKA_DRY_RUN=0
 BELKA_FORCE=0
@@ -422,7 +427,9 @@ belka_dc_ensure_template() {
 #
 # Comandos:
 #   belka add <nombre>   agregar un paquete
+#   belka add --arch <nombre>   agregar un paquete de Arch
 #   belka rm <nombre>    quitar un paquete
+#   belka rm --arch <nombre>    quitar un paquete de Arch
 #   belka install <nombre>  declarar y aplicar (con este archivo)
 #   belka remove <nombre>   quitar y desinstalar (con este archivo)
 #   belka diff           ver qué cambiaría, sin tocar nada
@@ -520,6 +527,29 @@ local = [
 [local]
 # miapp       = "~/Descargas/miapp.AppImage"
 # herramienta = "/opt/descargas/herramienta-2.0.tar.gz"
+
+
+# Arch
+#   Qué es:   paquetes de los repositorios oficiales de Arch Linux (core y extra)
+#   Formato:  lista de "paquete" o "repo/paquete" (repo: core o extra)
+#   Notas:
+#     - Solo x86_64; el sha256 se verifica contra el índice oficial por HTTPS
+#     - Requiere zstd; no ejecuta .INSTALL ni resuelve dependencias (etapa A)
+#     - Los programas que dependen de rutas fijas de /usr/share o de librerías
+#       de Arch pueden no funcionar
+[arch]
+packages = [
+  # "ripgrep",
+  # "extra/jq",
+]
+# true: si el sistema ya tiene el paquete, no se instala (etapa B)
+prefer_system = true
+
+# Arch con más control (todos los campos son opcionales)
+# [arch.neovim]
+# version = "0.11.4-1"   # fija la versión
+# bin = ["nvim"]         # ejecutables a exponer (por defecto, todo usr/bin)
+# deps = "auto"          # auto | none | strict (etapa B)
 
 
 # Rebuild
@@ -753,8 +783,30 @@ belka_dc_valid_name() {
 # "1.15.1@2026-12-02_1796196361" (p. ej. pkgforge).
 belka_dc_valid_version() {
     case $1 in
-        ''|*[!A-Za-z0-9._+@-]*) return 1 ;;
+        ''|*[!A-Za-z0-9._+@:-]*) return 1 ;;
     esac
+    return 0
+}
+
+# Convierte una version en un nombre seguro para el store.
+# Arch usa "1:1.4-1" (epoch); ":" no puede aparecer en rutas del store porque
+# en la etapa B LD_LIBRARY_PATH lo usa como separador. El reemplazo es inyectivo:
+# "_" -> "__" y ":" -> "_c" no colisionan entre si.
+# Argumentos: version [tipo]
+belka_dc_store_version() {
+    _belka_dc_sv_ver=$1
+    _belka_dc_sv_type=${2:-}
+    case $_belka_dc_sv_ver in
+        *:*)
+            printf '%s' "$_belka_dc_sv_ver" | sed -e 's/_/__/g' -e 's/:/_c/g'
+            return 0
+            ;;
+    esac
+    if [ "$_belka_dc_sv_type" = arch ]; then
+        printf '%s' "$_belka_dc_sv_ver" | sed -e 's/_/__/g'
+        return 0
+    fi
+    printf '%s' "$_belka_dc_sv_ver"
     return 0
 }
 
@@ -798,6 +850,7 @@ belka_dc_parse_flags() {
     BELKA_DC_FLAG_PRUNE=''
     BELKA_DC_FLAG_KEEP=''
     BELKA_DC_FLAG_DRY_RUN=''
+    BELKA_DC_FLAG_NO_PREFLIGHT=''
 
     while [ $# -gt 0 ]; do
         case $1 in
@@ -818,6 +871,7 @@ belka_dc_parse_flags() {
                 ;;
             --keep=*)    BELKA_DC_FLAG_KEEP=${1#--keep=}; shift ;;
             --dry-run|-n) BELKA_DC_FLAG_DRY_RUN=1; shift ;;
+            --no-preflight) BELKA_DC_FLAG_NO_PREFLIGHT=1; shift ;;
             -q|--quiet)   belka_set_quiet; shift ;;
             -v|--verbose) BELKA_LOG_LEVEL=3; shift ;;
             --color)
@@ -875,11 +929,13 @@ belka_dc_load() {
 
     BELKA_DC_DIR=$BELKA_TMPDIR/dc
     rm -rf "$BELKA_DC_DIR"
-    mkdir -p "$BELKA_DC_DIR/ext" "$BELKA_DC_DIR/local" || return 1
+    mkdir -p "$BELKA_DC_DIR/ext" "$BELKA_DC_DIR/local" "$BELKA_DC_DIR/arch" || return 1
     : > "$BELKA_DC_DIR/repos"
     : > "$BELKA_DC_DIR/packages"
     : > "$BELKA_DC_DIR/pkg-names"
     : > "$BELKA_DC_DIR/overrides"
+    : > "$BELKA_DC_DIR/arch.list"
+    : > "$BELKA_DC_DIR/arch.names"
 
     if ! awk -f "$BELKA_DC_PARSER" "$BELKA_DC_TOML" > "$BELKA_DC_DIR/raw"; then
         belka_log ERROR "belka.toml no se pudo interpretar: $BELKA_DC_TOML"
@@ -903,6 +959,8 @@ belka_dc_load() {
     _belka_dc_seen_keep=0
     _belka_dc_seen_on_conflict=0
     _belka_dc_seen_dry_run=0
+    _belka_dc_arch_prefer=1
+    _belka_dc_seen_arch_prefer=0
 
     while IFS=$BELKA_TAB read -r _belka_dc_key _belka_dc_val _belka_dc_extra; do
         [ -z "$_belka_dc_extra" ] || {
@@ -1063,6 +1121,105 @@ belka_dc_load() {
                         _belka_dc_seen_dry_run=1
                         ;;
                 esac
+                ;;
+            'arch.packages[]')
+                if [ -z "$_belka_dc_val" ]; then
+                    belka_log ERROR "belka.toml: arch.packages[] tiene un elemento vacio"
+                    return 1
+                fi
+                case $_belka_dc_val in
+                    */*)
+                        _belka_dc_arepo=${_belka_dc_val%%/*}
+                        _belka_dc_aname=${_belka_dc_val#*/}
+                        ;;
+                    *)
+                        _belka_dc_arepo=''
+                        _belka_dc_aname=$_belka_dc_val
+                        ;;
+                esac
+                case $_belka_dc_arepo in
+                    ''|core|extra) ;;
+                    *)
+                        belka_log ERROR "belka.toml: repo de Arch invalido: $_belka_dc_arepo (usá core o extra)"
+                        return 1
+                        ;;
+                esac
+                if ! belka_dc_valid_name "$_belka_dc_aname"; then
+                    belka_log ERROR "belka.toml: nombre de paquete de Arch invalido: $_belka_dc_aname"
+                    return 1
+                fi
+                if grep -qxF -- "$_belka_dc_aname" "$BELKA_DC_DIR/arch.names"; then
+                    belka_log ERROR "belka.toml: paquete de Arch duplicado: $_belka_dc_aname"
+                    return 1
+                fi
+                printf '%s\n' "$_belka_dc_aname" >> "$BELKA_DC_DIR/arch.names"
+                printf '%s\t%s\n' "${_belka_dc_arepo:--}" "$_belka_dc_aname" \
+                    >> "$BELKA_DC_DIR/arch.list"
+                ;;
+            arch.prefer_system)
+                [ "$_belka_dc_seen_arch_prefer" -eq 0 ] || {
+                    belka_log ERROR "clave duplicada en belka.toml: $_belka_dc_key"
+                    return 1
+                }
+                _belka_dc_arch_prefer=$(belka_dc_bool "$_belka_dc_val") || {
+                    belka_log ERROR "belka.toml: $_belka_dc_key debe ser true o false"
+                    return 1
+                }
+                _belka_dc_seen_arch_prefer=1
+                ;;
+            arch.*)
+                _belka_dc_rest=${_belka_dc_key#arch.}
+                _belka_dc_suffix=${_belka_dc_rest##*.}
+                case $_belka_dc_suffix in
+                    version|deps|'bin[]')
+                        _belka_dc_aname=${_belka_dc_rest%.*}
+                        case $_belka_dc_suffix in
+                            version) _belka_dc_afile=version ;;
+                            deps)    _belka_dc_afile=deps ;;
+                            'bin[]') _belka_dc_afile=bin ;;
+                        esac
+                        ;;
+                    *)
+                        belka_log ERROR "belka.toml: clave no soportada: $_belka_dc_key"
+                        return 1
+                        ;;
+                esac
+                if ! belka_dc_valid_name "$_belka_dc_aname"; then
+                    belka_log ERROR "belka.toml: nombre de arch invalido: $_belka_dc_aname"
+                    return 1
+                fi
+                if [ -z "$_belka_dc_val" ]; then
+                    belka_log ERROR "belka.toml: arch.$_belka_dc_aname.$_belka_dc_suffix: valor vacio"
+                    return 1
+                fi
+                _belka_dc_adir=$BELKA_DC_DIR/arch/$_belka_dc_aname
+                mkdir -p "$_belka_dc_adir" || return 1
+                if [ "$_belka_dc_afile" = "bin" ]; then
+                    if ! belka_dc_valid_name "$_belka_dc_val"; then
+                        belka_log ERROR "belka.toml: bin invalido en arch.$_belka_dc_aname: $_belka_dc_val"
+                        return 1
+                    fi
+                    printf '%s\n' "$_belka_dc_val" >> "$_belka_dc_adir/bin"
+                elif [ "$_belka_dc_afile" = "version" ]; then
+                    if ! belka_dc_valid_version "$_belka_dc_val"; then
+                        belka_log ERROR "belka.toml: version invalida en arch.$_belka_dc_aname: $_belka_dc_val"
+                        return 1
+                    fi
+                    if ! belka_dc_write_once "$_belka_dc_adir/version" "$_belka_dc_val"; then
+                        return 1
+                    fi
+                else
+                    case $_belka_dc_val in
+                        auto|none|strict) ;;
+                        *)
+                            belka_log ERROR "belka.toml: arch.$_belka_dc_aname.deps debe ser auto, none o strict"
+                            return 1
+                            ;;
+                    esac
+                    if ! belka_dc_write_once "$_belka_dc_adir/deps" "$_belka_dc_val"; then
+                        return 1
+                    fi
+                fi
                 ;;
             external.*)
                 _belka_dc_rest=${_belka_dc_key#external.}
@@ -1235,6 +1392,76 @@ belka_dc_load() {
         done
     fi
 
+    # Finaliza [arch]: combina arch.packages con las subtablas arch.<pkg>.
+    : > "$BELKA_DC_DIR/arch.final"
+    _belka_dc_arch_seen=$BELKA_DC_DIR/arch.final.names
+    : > "$_belka_dc_arch_seen"
+    while IFS=$BELKA_TAB read -r _belka_dc_arepo _belka_dc_aname; do
+        [ -n "$_belka_dc_aname" ] || continue
+        [ "$_belka_dc_arepo" = - ] && _belka_dc_arepo=''
+        _belka_dc_adir=$BELKA_DC_DIR/arch/$_belka_dc_aname
+        _belka_dc_aver='-'
+        [ -f "$_belka_dc_adir/version" ] &&
+            _belka_dc_aver=$(cat "$_belka_dc_adir/version")
+        _belka_dc_abins='-'
+        if [ -f "$_belka_dc_adir/bin" ]; then
+            _belka_dc_abins=$(awk 'BEGIN { ORS="" } { if (NR > 1) printf ","; printf "%s", $0 } END { print "" }' "$_belka_dc_adir/bin")
+            [ -n "$_belka_dc_abins" ] || _belka_dc_abins='-'
+        fi
+        _belka_dc_adeps='auto'
+        [ -f "$_belka_dc_adir/deps" ] &&
+            _belka_dc_adeps=$(cat "$_belka_dc_adir/deps")
+        printf '%s\t%s\t%s\t%s\t%s\n' "$_belka_dc_aname" \
+            "${_belka_dc_arepo:--}" "$_belka_dc_aver" "$_belka_dc_abins" \
+            "$_belka_dc_adeps" >> "$BELKA_DC_DIR/arch.final"
+        printf '%s\n' "$_belka_dc_aname" >> "$_belka_dc_arch_seen"
+    done < "$BELKA_DC_DIR/arch.list"
+    if [ -d "$BELKA_DC_DIR/arch" ]; then
+        for _belka_dc_aname in $(find "$BELKA_DC_DIR/arch" -mindepth 1 -maxdepth 1 -print | sed 's|.*/||' | LC_ALL=C sort); do
+            [ -d "$BELKA_DC_DIR/arch/$_belka_dc_aname" ] || continue
+            grep -qxF -- "$_belka_dc_aname" "$_belka_dc_arch_seen" && continue
+            _belka_dc_adir=$BELKA_DC_DIR/arch/$_belka_dc_aname
+            _belka_dc_aver='-'
+            [ -f "$_belka_dc_adir/version" ] &&
+                _belka_dc_aver=$(cat "$_belka_dc_adir/version")
+            _belka_dc_abins='-'
+            if [ -f "$_belka_dc_adir/bin" ]; then
+                _belka_dc_abins=$(awk 'BEGIN { ORS="" } { if (NR > 1) printf ","; printf "%s", $0 } END { print "" }' "$_belka_dc_adir/bin")
+                [ -n "$_belka_dc_abins" ] || _belka_dc_abins='-'
+            fi
+            _belka_dc_adeps='auto'
+            [ -f "$_belka_dc_adir/deps" ] &&
+                _belka_dc_adeps=$(cat "$_belka_dc_adir/deps")
+            printf '%s\t%s\t%s\t%s\t%s\n' "$_belka_dc_aname" '-' \
+                "$_belka_dc_aver" "$_belka_dc_abins" "$_belka_dc_adeps" \
+                >> "$BELKA_DC_DIR/arch.final"
+            printf '%s\n' "$_belka_dc_aname" >> "$_belka_dc_arch_seen"
+        done
+    fi
+    rm -f "$_belka_dc_arch_seen"
+
+    # Un mismo nombre no puede venir de [arch] y de otra fuente.
+    while IFS=$BELKA_TAB read -r _belka_dc_aname _belka_dc_arest; do
+        [ -n "$_belka_dc_aname" ] || continue
+        _belka_dc_conf_src=''
+        grep -qxF -- "$_belka_dc_aname" "$BELKA_DC_DIR/pkg-names" &&
+            _belka_dc_conf_src="packages"
+        if [ -z "$_belka_dc_conf_src" ] && [ -f "$BELKA_DC_DIR/external.final" ] &&
+           awk -F'\t' -v n="$_belka_dc_aname" '$1 == n { found = 1 } END { exit(found ? 0 : 1) }' "$BELKA_DC_DIR/external.final"; then
+            _belka_dc_conf_src="[external]"
+        fi
+        if [ -z "$_belka_dc_conf_src" ] && [ -f "$BELKA_DC_DIR/local.final" ] &&
+           awk -F'\t' -v n="$_belka_dc_aname" '$1 == n { found = 1 } END { exit(found ? 0 : 1) }' "$BELKA_DC_DIR/local.final"; then
+            _belka_dc_conf_src="[local]"
+        fi
+        [ -n "$_belka_dc_conf_src" ] && {
+            belka_log ERROR "belka.toml: \"$_belka_dc_aname\" está en [arch] y en $_belka_dc_conf_src"
+            belka_log ERROR "  usá un solo nombre por paquete (renombrá uno de los dos)"
+            return 1
+        }
+    done < "$BELKA_DC_DIR/arch.final"
+    BELKA_DC_ARCH_PREFER=$_belka_dc_arch_prefer
+
     # Precedencia: flag de linea de comandos > belka.toml > default.
     BELKA_DC_UPDATE=${BELKA_DC_FLAG_UPDATE:-$_belka_dc_toml_update}
     BELKA_DC_JOBS=${BELKA_DC_FLAG_JOBS:-$_belka_dc_toml_jobs}
@@ -1244,6 +1471,7 @@ belka_dc_load() {
     BELKA_DC_KEEP=${BELKA_DC_FLAG_KEEP:-$_belka_dc_toml_keep}
     BELKA_DC_ON_CONFLICT=$_belka_dc_toml_on_conflict
     BELKA_DC_DRY_RUN=${BELKA_DC_FLAG_DRY_RUN:-$_belka_dc_toml_dry_run}
+    BELKA_DC_NO_PREFLIGHT=${BELKA_DC_FLAG_NO_PREFLIGHT:-${BELKA_DC_NO_PREFLIGHT:-0}}
     # Las banderas globales (-n, --offline) tambien valen para lo declarativo.
     [ "${BELKA_DRY_RUN:-0}" -eq 1 ] && BELKA_DC_DRY_RUN=1
     [ "${BELKA_OFFLINE:-0}" -eq 1 ] && BELKA_DC_OFFLINE=1
@@ -2774,6 +3002,421 @@ belka_dc_resolve_external() {
         "$_belka_dc_rex_exec" Utility N "$_belka_dc_rex_type" - -
 }
 
+# ---------------------------------------------------------------------------
+# Paquetes de Arch (repos oficiales core/extra).
+#
+# Se resuelven desde las bases de pacman (core.db/extra.db), se verifican por
+# sha256 del indice y se extraen en el mismo store versionado de Belka.
+# Etapa A: sin dependencias ni scripts .INSTALL.
+# ---------------------------------------------------------------------------
+
+# Imprime el mirror sin la barra final.
+belka_arch_mirror() {
+    _belka_arch_m_mirror=${BELKA_ARCH_MIRROR:-https://geo.mirror.pkgbuild.com}
+    while [ "${_belka_arch_m_mirror%/}" != "$_belka_arch_m_mirror" ]; do
+        _belka_arch_m_mirror=${_belka_arch_m_mirror%/}
+    done
+    printf '%s\n' "$_belka_arch_m_mirror"
+}
+
+# Arch oficial solo publica x86_64.
+belka_arch_check_arch() {
+    _belka_arch_ca=$(uname -m 2>/dev/null || printf 'desconocida')
+    [ "$_belka_arch_ca" = x86_64 ] && return 0
+    belka_log ERROR "los paquetes [arch] solo están disponibles para x86_64"
+    belka_log ERROR "esta máquina es $_belka_arch_ca; quitá la sección [arch] de belka.toml"
+    return $BELKA_EX_USAGE
+}
+
+belka_arch_index_tsv() {
+    printf '%s/dc/arch/%s.tsv\n' "$BELKA_CACHE_DIR" "$1"
+}
+
+# Extrae un .db de pacman (tar.gz con un <pkg>/desc por paquete) a un TSV.
+# Columnas: nombre, version, archivo, sha256, depends, provides.
+# Argumentos: repo archivo-db archivo-tsv-salida
+belka_arch_parse_db() {
+    _belka_arch_pd_repo=$1
+    _belka_arch_pd_db=$2
+    _belka_arch_pd_out=$3
+    _belka_arch_pd_dir=$(mktemp -d "${TMPDIR:-/tmp}/belka-arch-db.XXXXXX" 2>/dev/null) || {
+        belka_log ERROR "no se pudo crear un directorio temporal para $_belka_arch_pd_repo.db"
+        return 1
+    }
+    if ! tar -xzf "$_belka_arch_pd_db" -C "$_belka_arch_pd_dir" 2>/dev/null; then
+        if ! gzip -dc "$_belka_arch_pd_db" 2>/dev/null |
+             tar -xf - -C "$_belka_arch_pd_dir" 2>/dev/null; then
+            rm -rf "$_belka_arch_pd_dir"
+            belka_log ERROR "no se pudo leer la base de datos de $_belka_arch_pd_repo"
+            return $BELKA_EX_DOWNLOAD
+        fi
+    fi
+    : > "$_belka_arch_pd_out"
+    find "$_belka_arch_pd_dir" -type f -name desc -print 2>/dev/null |
+        LC_ALL=C sort | while IFS= read -r _belka_arch_pd_f; do
+            awk '
+                BEGIN { name = ""; ver = ""; fn = ""; sha = ""; dep = ""; pro = ""; sec = "" }
+                /^%[A-Z0-9]+%$/ { sec = substr($0, 2, length($0) - 2); next }
+                $0 == "" { next }
+                sec == "NAME" && name == "" { name = $0; next }
+                sec == "VERSION" { ver = $0; next }
+                sec == "FILENAME" { fn = $0; next }
+                sec == "SHA256SUM" { sha = $0; next }
+                sec == "DEPENDS" { dep = dep (dep == "" ? "" : ",") $0; next }
+                sec == "PROVIDES" { pro = pro (pro == "" ? "" : ",") $0; next }
+                END {
+                    if (name != "" && ver != "" && fn != "" && sha != "")
+                        printf "%s\t%s\t%s\t%s\t%s\t%s\n", name, ver, fn, sha, dep, pro
+                }
+            ' "$_belka_arch_pd_f" >> "$_belka_arch_pd_out"
+        done
+    # Quita filas invalidas y duplicados por nombre (la db trae uno por paquete).
+    awk -F'\t' '
+        NF < 6 { next }
+        $1 !~ /^[A-Za-z0-9._+-]+$/ { next }
+        $3 == "" || $3 ~ /\// || $3 ~ /^\.\.?$/ { next }
+        $4 !~ /^[0-9A-Fa-f]+$/ || length($4) != 64 { next }
+        !seen[$1]++ { print }
+    ' "$_belka_arch_pd_out" > "$_belka_arch_pd_out.uniq"
+    _belka_arch_pd_rc=$?
+    rm -rf "$_belka_arch_pd_dir"
+    if [ "$_belka_arch_pd_rc" -ne 0 ]; then
+        rm -f "$_belka_arch_pd_out.uniq"
+        return 1
+    fi
+    if [ ! -s "$_belka_arch_pd_out.uniq" ]; then
+        rm -f "$_belka_arch_pd_out.uniq"
+        belka_log ERROR "la base de datos de $_belka_arch_pd_repo no tiene paquetes válidos"
+        return $BELKA_EX_DOWNLOAD
+    fi
+    mv -f "$_belka_arch_pd_out.uniq" "$_belka_arch_pd_out" || return 1
+    return 0
+}
+
+# Asegura el indice TSV de un repo de Arch, respetando TTL y --offline.
+# Argumentos: core|extra
+belka_arch_index_fetch() {
+    _belka_arch_if_repo=$1
+    case $_belka_arch_if_repo in
+        core|extra) ;;
+        *)
+            belka_log ERROR "repo de Arch invalido: $_belka_arch_if_repo (usá core o extra)"
+            return $BELKA_EX_USAGE
+            ;;
+    esac
+    _belka_arch_if_tsv=$(belka_arch_index_tsv "$_belka_arch_if_repo")
+    if belka_index_fresh "$_belka_arch_if_tsv"; then
+        return 0
+    fi
+    if [ "${BELKA_DC_OFFLINE:-0}" -eq 1 ]; then
+        [ -s "$_belka_arch_if_tsv" ] && return 0
+        belka_log ERROR "offline: no hay copia en cache del índice de $_belka_arch_if_repo"
+        belka_log ERROR "conectate una vez o quitá --offline"
+        return $BELKA_EX_DOWNLOAD
+    fi
+
+    _belka_arch_if_dir=$BELKA_CACHE_DIR/dc/arch
+    mkdir -p "$_belka_arch_if_dir" || return 1
+    _belka_arch_if_url=$(belka_arch_mirror)/$_belka_arch_if_repo/os/x86_64/$_belka_arch_if_repo.db
+    _belka_arch_if_db=$(mktemp "$_belka_arch_if_dir/.${_belka_arch_if_repo}.db.XXXXXX" 2>/dev/null) || {
+        belka_log ERROR "no se pudo crear un temporal en $_belka_arch_if_dir"
+        return 1
+    }
+    if ! belka_download "$_belka_arch_if_url" "$_belka_arch_if_db"; then
+        rm -f "$_belka_arch_if_db"
+        belka_log ERROR "no se pudo descargar $_belka_arch_if_url"
+        belka_log ERROR "probá otro mirror con BELKA_ARCH_MIRROR"
+        return $BELKA_EX_DOWNLOAD
+    fi
+    _belka_arch_if_new=$_belka_arch_if_tsv.tmp.$$
+    if ! belka_arch_parse_db "$_belka_arch_if_repo" "$_belka_arch_if_db" "$_belka_arch_if_new"; then
+        rm -f "$_belka_arch_if_db" "$_belka_arch_if_new"
+        return $BELKA_EX_DOWNLOAD
+    fi
+    rm -f "$_belka_arch_if_db"
+    if ! mv -f "$_belka_arch_if_new" "$_belka_arch_if_tsv"; then
+        rm -f "$_belka_arch_if_new"
+        return 1
+    fi
+    chmod 644 "$_belka_arch_if_tsv" 2>/dev/null || :
+    return 0
+}
+
+# Busca un paquete en el TSV de un repo.
+# Argumentos: repo nombre [version]
+# Globales: BELKA_ARCH_NAME, BELKA_ARCH_VERSION, BELKA_ARCH_FILENAME, BELKA_ARCH_SHA
+# Retorna: 0 encontrado, 1 no existe, 2 existe el nombre pero no la version
+belka_arch_lookup() {
+    _belka_arch_lk_repo=$1
+    _belka_arch_lk_name=$2
+    _belka_arch_lk_ver=${3:-}
+    _belka_arch_lk_tsv=$(belka_arch_index_tsv "$_belka_arch_lk_repo")
+    [ -s "$_belka_arch_lk_tsv" ] || return 1
+    _belka_arch_lk_line=$(awk -F'\t' -v n="$_belka_arch_lk_name" \
+        -v v="$_belka_arch_lk_ver" '
+        $1 == n && (v == "" || $2 == v) { print; exit }
+    ' "$_belka_arch_lk_tsv")
+    if [ -n "$_belka_arch_lk_line" ]; then
+        IFS=$BELKA_TAB read -r _belka_arch_lk_name BELKA_ARCH_VERSION \
+            BELKA_ARCH_FILENAME BELKA_ARCH_SHA _belka_arch_lk_dep _belka_arch_lk_pro <<EOF
+$_belka_arch_lk_line
+EOF
+        return 0
+    fi
+    if awk -F'\t' -v n="$_belka_arch_lk_name" '$1 == n { found = 1; exit } END { exit(found ? 0 : 1) }' "$_belka_arch_lk_tsv"; then
+        return 2
+    fi
+    return 1
+}
+
+# Imprime la URL del paquete en el mirror oficial.
+# Argumentos: repo archivo
+belka_arch_url() {
+    printf '%s/%s/os/x86_64/%s\n' "$(belka_arch_mirror)" "$1" "$2"
+}
+
+# Verifica la firma GPG del paquete contra el llavero del usuario.
+# Solo se usa con BELKA_ARCH_VERIFY=1.
+# Argumentos: url archivo
+belka_arch_verify() {
+    _belka_arch_vf_url=$1
+    _belka_arch_vf_file=$2
+    if ! command -v gpg >/dev/null 2>&1; then
+        belka_log ERROR "BELKA_ARCH_VERIFY=1 requiere gpg para verificar la firma"
+        return $BELKA_EX_DEP
+    fi
+    _belka_arch_vf_sig=$BELKA_TMPDIR/arch-verify.$$.sig
+    if ! belka_download "$_belka_arch_vf_url.sig" "$_belka_arch_vf_sig"; then
+        rm -f "$_belka_arch_vf_sig"
+        belka_log ERROR "no se pudo descargar la firma: $_belka_arch_vf_url.sig"
+        return $BELKA_EX_VERIFY
+    fi
+    if ! gpg --batch --verify "$_belka_arch_vf_sig" "$_belka_arch_vf_file" \
+        >/dev/null 2>&1; then
+        rm -f "$_belka_arch_vf_sig"
+        belka_log ERROR "la firma GPG no es válida: $_belka_arch_vf_url"
+        belka_log ERROR "importá las claves de Arch con 'pacman-key --init --populate archlinux'"
+        return $BELKA_EX_VERIFY
+    fi
+    rm -f "$_belka_arch_vf_sig"
+    return 0
+}
+
+# Lista los ejecutables de un paquete de Arch, separados por coma.
+# Argumentos: tree
+belka_arch_tree_bins() {
+    _belka_arch_tb_tree=$1
+    [ -d "$_belka_arch_tb_tree/usr/bin" ] || return 1
+    ( cd "$_belka_arch_tb_tree/usr/bin" 2>/dev/null || exit 1
+      for _belka_arch_tb_f in *; do
+          [ -f "$_belka_arch_tb_f" ] || [ -L "$_belka_arch_tb_f" ] || continue
+          belka_dc_valid_name "$_belka_arch_tb_f" && printf '%s\n' "$_belka_arch_tb_f"
+      done ) | LC_ALL=C sort | awk '
+          BEGIN { ORS = "" }
+          { if (NR > 1) printf ","; printf "%s", $0 }
+          END { print "" }' | grep .
+}
+
+# Extrae un .pkg.tar.zst al staging, sin normalizar y sin ejecutar .INSTALL.
+# Argumentos: archivo nombre
+belka_arch_extract() {
+    _belka_arch_ex_blob=$1
+    _belka_arch_ex_stage=$2
+    _belka_arch_ex_name=$3
+    if ! command -v zstd >/dev/null 2>&1; then
+        belka_log ERROR "se necesita 'zstd' para extraer paquetes de Arch (.pkg.tar.zst)"
+        belka_log ERROR "instalá el paquete 'zstd' y volvé a intentar"
+        return $BELKA_EX_DEP
+    fi
+    belka_tar_check_safe "$_belka_arch_ex_blob" 1 || return 1
+
+    if tar --help 2>/dev/null | grep -q -- '--no-same-owner'; then
+        zstd -dc "$_belka_arch_ex_blob" | tar --no-same-owner -xf - -C "$_belka_arch_ex_stage" || return 1
+    else
+        zstd -dc "$_belka_arch_ex_blob" | tar -xf - -C "$_belka_arch_ex_stage" || return 1
+    fi
+
+    if [ -e "$_belka_arch_ex_stage/.INSTALL" ]; then
+        ui_warn "$_belka_arch_ex_name: el paquete trae .INSTALL; Belka no ejecuta scripts de instalación"
+    fi
+    rm -f "$_belka_arch_ex_stage/.PKGINFO" \
+        "$_belka_arch_ex_stage/.MTREE" \
+        "$_belka_arch_ex_stage/.BUILDINFO" \
+        "$_belka_arch_ex_stage/.INSTALL"
+    if [ -z "$(ls -A "$_belka_arch_ex_stage" 2>/dev/null)" ]; then
+        belka_log ERROR "no se extrajeron archivos de: $_belka_arch_ex_blob"
+        return 1
+    fi
+    return 0
+}
+
+# Comprueba glibc y librerias faltantes antes de activar un paquete de Arch.
+# Argumentos: nombre tree bins(- o lista separada por comas)
+belka_arch_preflight() {
+    [ "${BELKA_DC_NO_PREFLIGHT:-0}" -eq 1 ] && return 0
+    _belka_arch_pf_name=$1
+    _belka_arch_pf_tree=$2
+    _belka_arch_pf_bins=$3
+    if [ -z "$_belka_arch_pf_bins" ] || [ "$_belka_arch_pf_bins" = - ]; then
+        _belka_arch_pf_bins=$(belka_arch_tree_bins "$_belka_arch_pf_tree" 2>/dev/null) || return 0
+    fi
+    _belka_arch_pf_paths=''
+    _belka_arch_pf_oldifs=$IFS
+    IFS=,
+    for _belka_arch_pf_b in $_belka_arch_pf_bins; do
+        [ -n "$_belka_arch_pf_b" ] || continue
+        _belka_arch_pf_rel=$(belka_dc_store_bin_rel "$_belka_arch_pf_tree" "$_belka_arch_pf_b" 2>/dev/null) || continue
+        _belka_arch_pf_paths="$_belka_arch_pf_paths$_belka_arch_pf_tree/$_belka_arch_pf_rel
+"
+    done
+    IFS=$_belka_arch_pf_oldifs
+
+    if command -v readelf >/dev/null 2>&1; then
+        _belka_arch_pf_gf=$BELKA_TMPDIR/arch-glibc.$$
+        : > "$_belka_arch_pf_gf"
+        while IFS= read -r _belka_arch_pf_p; do
+            [ -n "$_belka_arch_pf_p" ] || continue
+            [ -f "$_belka_arch_pf_p" ] || continue
+            readelf -V "$_belka_arch_pf_p" 2>/dev/null |
+                grep -o 'GLIBC_[0-9][0-9.]*' 2>/dev/null |
+                sed 's/^GLIBC_//' >> "$_belka_arch_pf_gf" || :
+        done <<EOF
+$_belka_arch_pf_paths
+EOF
+        _belka_arch_pf_req=$(awk '
+            function gt(a, b,   na, nb, xa, xb, i, va, vb) {
+                na = split(a, xa, "."); nb = split(b, xb, ".")
+                for (i = 1; i <= na || i <= nb; i++) {
+                    va = (i <= na) ? xa[i] + 0 : 0
+                    vb = (i <= nb) ? xb[i] + 0 : 0
+                    if (va > vb) return 1
+                    if (va < vb) return 0
+                }
+                return 0
+            }
+            /^[0-9]+\.[0-9]/ { if (max == "" || gt($0, max)) max = $0 }
+            END { print max }' "$_belka_arch_pf_gf")
+        rm -f "$_belka_arch_pf_gf"
+    else
+        ui_warn "$_belka_arch_pf_name: readelf no está disponible; se omite la comprobación de glibc"
+        _belka_arch_pf_req=''
+    fi
+
+    _belka_arch_pf_sys=$(ldd --version 2>/dev/null |
+        awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+\.[0-9]+/) { print $i; exit } }' |
+        head -n 1)
+    if [ -n "$_belka_arch_pf_req" ] && [ -n "$_belka_arch_pf_sys" ]; then
+        if awk -v a="$_belka_arch_pf_req" -v b="$_belka_arch_pf_sys" '
+            function gt(a, b,   na, nb, xa, xb, i, va, vb) {
+                na = split(a, xa, "."); nb = split(b, xb, ".")
+                for (i = 1; i <= na || i <= nb; i++) {
+                    va = (i <= na) ? xa[i] + 0 : 0
+                    vb = (i <= nb) ? xb[i] + 0 : 0
+                    if (va > vb) return 1
+                    if (va < vb) return 0
+                }
+                return 0
+            }
+            BEGIN { exit(gt(a, b) ? 0 : 1) }'; then
+            belka_log ERROR "$_belka_arch_pf_name: requiere glibc >= $_belka_arch_pf_req, este sistema tiene $_belka_arch_pf_sys"
+            return $BELKA_EX_INSTALL
+        fi
+    fi
+
+    if command -v ldd >/dev/null 2>&1; then
+        _belka_arch_pf_missing=''
+        while IFS= read -r _belka_arch_pf_p; do
+            [ -n "$_belka_arch_pf_p" ] || continue
+            [ -f "$_belka_arch_pf_p" ] || continue
+            _belka_arch_pf_m=$(ldd "$_belka_arch_pf_p" 2>/dev/null |
+                awk '/not found/ { print $1 }')
+            [ -n "$_belka_arch_pf_m" ] &&
+                _belka_arch_pf_missing="$_belka_arch_pf_missing $_belka_arch_pf_m"
+        done <<EOF
+$_belka_arch_pf_paths
+EOF
+        _belka_arch_pf_missing=$(printf '%s\n' "$_belka_arch_pf_missing" |
+            tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort -u | tr '\n' ' ')
+        if [ -n "$_belka_arch_pf_missing" ]; then
+            belka_log ERROR "$_belka_arch_pf_name: faltan librerías:$_belka_arch_pf_missing"
+            belka_log ERROR "[arch] todavía no instala dependencias (etapa A)"
+            belka_log ERROR "instalalas en el sistema o esperá la etapa B"
+            return $BELKA_EX_INSTALL
+        fi
+    else
+        ui_warn "$_belka_arch_pf_name: ldd no está disponible; se omite la comprobación de librerías"
+    fi
+    return 0
+}
+
+# Resuelve un paquete de [arch].
+# Argumentos: nombre repo(-) version(-) bins(-) deps
+belka_dc_resolve_arch() {
+    _belka_dc_ra_name=$1
+    _belka_dc_ra_repo=$2
+    _belka_dc_ra_ver=$3
+    _belka_dc_ra_bins=$4
+    [ "$_belka_dc_ra_repo" = - ] && _belka_dc_ra_repo=''
+    [ "$_belka_dc_ra_ver" = - ] && _belka_dc_ra_ver=''
+    # "-" significa: exponer todos los ejecutables de usr/bin.
+    [ -n "$_belka_dc_ra_bins" ] || _belka_dc_ra_bins='-'
+
+    belka_arch_check_arch || return $?
+    _belka_dc_ra_source="arch:${_belka_dc_ra_repo:-auto}"
+    if belka_dc_lock_reuse "$_belka_dc_ra_name" arch \
+        "$_belka_dc_ra_ver" "$_belka_dc_ra_source"; then
+        _belka_dc_ra_reuse=1
+        if [ -n "$_belka_dc_ra_repo" ]; then
+            case $BELKA_DC_LU_URL in
+                */"$_belka_dc_ra_repo"/os/*) ;;
+                *) _belka_dc_ra_reuse=0 ;;
+            esac
+        fi
+        if [ "$_belka_dc_ra_reuse" -eq 1 ]; then
+            belka_dc_resolved_add "$_belka_dc_ra_name" "$BELKA_DC_LU_VERSION" \
+                "$BELKA_DC_LU_SHA" "$BELKA_DC_LU_URL" arch \
+                "$_belka_dc_ra_source" "$_belka_dc_ra_bins" Utility N arch - -
+            return $?
+        fi
+    fi
+
+    if [ -n "$_belka_dc_ra_repo" ]; then
+        _belka_dc_ra_repos=$_belka_dc_ra_repo
+    else
+        _belka_dc_ra_repos='extra core'
+    fi
+    _belka_dc_ra_found=0
+    _belka_dc_ra_mismatch=0
+    for _belka_dc_ra_r in $_belka_dc_ra_repos; do
+        belka_arch_index_fetch "$_belka_dc_ra_r" || return $?
+        _belka_dc_ra_rc=0
+        belka_arch_lookup "$_belka_dc_ra_r" "$_belka_dc_ra_name" \
+            "$_belka_dc_ra_ver" || _belka_dc_ra_rc=$?
+        case $_belka_dc_ra_rc in
+            0)
+                _belka_dc_ra_found=1
+                _belka_dc_ra_used_repo=$_belka_dc_ra_r
+                break
+                ;;
+            2) _belka_dc_ra_mismatch=1 ;;
+            *) ;;
+        esac
+    done
+    if [ "$_belka_dc_ra_found" -eq 0 ]; then
+        if [ "$_belka_dc_ra_mismatch" -eq 1 ]; then
+            belka_log ERROR "$_belka_dc_ra_name: la versión $_belka_dc_ra_ver no está en los repos de Arch"
+            belka_log ERROR "si querés la actual, quitá version = \"...\" de [arch.$_belka_dc_ra_name]"
+        else
+            belka_log ERROR "$_belka_dc_ra_name: no está en los repos oficiales de Arch (core/extra)"
+        fi
+        return $BELKA_EX_USAGE
+    fi
+    _belka_dc_ra_url=$(belka_arch_url "$_belka_dc_ra_used_repo" "$BELKA_ARCH_FILENAME")
+    belka_dc_resolved_add "$_belka_dc_ra_name" "$BELKA_ARCH_VERSION" \
+        "$BELKA_ARCH_SHA" "$_belka_dc_ra_url" arch \
+        "arch:$_belka_dc_ra_used_repo" "$_belka_dc_ra_bins" Utility N arch - -
+}
+
 # Resuelve todos los paquetes declarados. Escribe resolved.tsv y lock.tsv.
 belka_dc_resolve() {
     belka_state_init || return 1
@@ -2828,6 +3471,14 @@ belka_dc_resolve() {
         belka_dc_resolve_local "$_belka_dc_res_name" "$_belka_dc_res_path" ||
             return $?
     done < "$BELKA_DC_DIR/local.final"
+
+    while IFS=$BELKA_TAB read -r _belka_dc_res_name _belka_dc_res_repo \
+        _belka_dc_res_ver _belka_dc_res_bins _belka_dc_res_deps; do
+        [ -n "$_belka_dc_res_name" ] || continue
+        belka_dc_resolve_arch "$_belka_dc_res_name" "$_belka_dc_res_repo" \
+            "$_belka_dc_res_ver" "$_belka_dc_res_bins" "$_belka_dc_res_deps" ||
+            return $?
+    done < "$BELKA_DC_DIR/arch.final"
     return 0
 }
 
@@ -2949,8 +3600,10 @@ belka_dc_blob_fetch() {
 }
 
 # Imprime la ruta de tree de un paquete en el store.
+# Argumentos: nombre version [tipo]
 belka_dc_store_tree() {
-    printf '%s/store/%s/%s/tree\n' "$BELKA_PREFIX" "$1" "$2"
+    _belka_dc_st_ver=$(belka_dc_store_version "$2" "${3:-}")
+    printf '%s/store/%s/%s/tree\n' "$BELKA_PREFIX" "$1" "$_belka_dc_st_ver"
 }
 
 # Asegura que store/<nombre>/<version>/tree exista, descargando si hace falta.
@@ -2969,12 +3622,13 @@ belka_dc_store_ensure() {
         belka_log ERROR "$_belka_dc_se_name: version invalida: $_belka_dc_se_ver"
         return 1
     }
-    _belka_dc_se_tree=$(belka_dc_store_tree "$_belka_dc_se_name" "$_belka_dc_se_ver")
+    _belka_dc_se_tree=$(belka_dc_store_tree "$_belka_dc_se_name" "$_belka_dc_se_ver" "$_belka_dc_se_type")
     if [ -d "$_belka_dc_se_tree" ]; then
         return 0
     fi
 
     _belka_dc_se_base=$BELKA_PREFIX/store/$_belka_dc_se_name
+    _belka_dc_se_ver_path=$(belka_dc_store_version "$_belka_dc_se_ver" "$_belka_dc_se_type")
     mkdir -p "$_belka_dc_se_base" || return 1
 
     if [ "$_belka_dc_se_type" = dir ]; then
@@ -2993,7 +3647,7 @@ belka_dc_store_ensure() {
             rm -rf "$_belka_dc_se_stage"
             return 1
         fi
-        if ! mkdir -p "$_belka_dc_se_base/$_belka_dc_se_ver"; then
+        if ! mkdir -p "$_belka_dc_se_base/$_belka_dc_se_ver_path"; then
             rm -rf "$_belka_dc_se_stage"
             return 1
         fi
@@ -3009,18 +3663,31 @@ belka_dc_store_ensure() {
 
     belka_dc_blob_fetch "$_belka_dc_se_url" "$_belka_dc_se_sha" || return $?
 
+    if [ "$_belka_dc_se_type" = arch ] && [ "${BELKA_ARCH_VERIFY:-0}" -eq 1 ]; then
+        belka_arch_verify "$_belka_dc_se_url" "$BELKA_DC_BLOB_PATH" || return $?
+    fi
+
     _belka_dc_se_stage=$(mktemp -d "$_belka_dc_se_base/.stage.XXXXXX" 2>/dev/null)
     if [ -z "$_belka_dc_se_stage" ]; then
         belka_log ERROR "no se pudo crear el staging de $_belka_dc_se_name"
         return 1
     fi
-    if ! belka_extract "$_belka_dc_se_type" "$BELKA_DC_BLOB_PATH" \
-        "$_belka_dc_se_stage" "$_belka_dc_se_name" "$_belka_dc_se_name"; then
-        rm -rf "$_belka_dc_se_stage"
-        return 1
+    if [ "$_belka_dc_se_type" = arch ]; then
+        # Los paquetes de Arch ya traen "usr/" en la raiz: no se normaliza.
+        if ! belka_arch_extract "$BELKA_DC_BLOB_PATH" "$_belka_dc_se_stage" \
+            "$_belka_dc_se_name"; then
+            rm -rf "$_belka_dc_se_stage"
+            return 1
+        fi
+    else
+        if ! belka_extract "$_belka_dc_se_type" "$BELKA_DC_BLOB_PATH" \
+            "$_belka_dc_se_stage" "$_belka_dc_se_name" "$_belka_dc_se_name"; then
+            rm -rf "$_belka_dc_se_stage"
+            return 1
+        fi
+        belka_normalize_staging "$_belka_dc_se_stage"
     fi
-    belka_normalize_staging "$_belka_dc_se_stage"
-    if ! mkdir -p "$_belka_dc_se_base/$_belka_dc_se_ver"; then
+    if ! mkdir -p "$_belka_dc_se_base/$_belka_dc_se_ver_path"; then
         rm -rf "$_belka_dc_se_stage"
         return 1
     fi
@@ -3497,7 +4164,7 @@ belka_dc_gen_icon_copy() {
 
 # Agrega el .desktop de un paquete a la generacion en staging.
 # Exec apunta al enlace estable de bin/ y el icono a current/applications.
-# Argumentos: stage nombre tree tipo comando categoria terminal
+# Argumentos: stage nombre tree tipo comando categoria terminal [bins]
 belka_dc_gen_add_desktop() {
     _belka_dc_gad_stage=$1
     _belka_dc_gad_name=$2
@@ -3506,6 +4173,7 @@ belka_dc_gen_add_desktop() {
     _belka_dc_gad_bin=$5
     _belka_dc_gad_cat=$6
     _belka_dc_gad_term=$7
+    _belka_dc_gad_all=${8:-}
     [ "$_belka_dc_gad_term" = Y ] && return 0
 
     _belka_dc_gad_desk=''
@@ -3532,6 +4200,23 @@ belka_dc_gen_add_desktop() {
             "$_belka_dc_gad_name")
     fi
     [ -n "$_belka_dc_gad_desk" ] || [ -n "$_belka_dc_gad_icon" ] || return 0
+
+    # Si el .desktop lanza otro ejecutable del paquete (p. ej. Exec=/usr/bin/foo),
+    # usar ese enlace y no el primero de la lista.
+    if [ -n "$_belka_dc_gad_desk" ] && [ -n "$_belka_dc_gad_all" ] &&
+       [ "$_belka_dc_gad_all" != - ]; then
+        _belka_dc_gad_orig=$(sed -n 's/^Exec=//p' "$_belka_dc_gad_desk" |
+            head -n 1)
+        case $_belka_dc_gad_orig in
+            \"*) _belka_dc_gad_orig=${_belka_dc_gad_orig#\"}; _belka_dc_gad_orig=${_belka_dc_gad_orig%%\"*} ;;
+            \'*) _belka_dc_gad_orig=${_belka_dc_gad_orig#\'}; _belka_dc_gad_orig=${_belka_dc_gad_orig%%\'*} ;;
+            *) _belka_dc_gad_orig=${_belka_dc_gad_orig%%[[:space:]]*} ;;
+        esac
+        _belka_dc_gad_orig=${_belka_dc_gad_orig##*/}
+        case ",$_belka_dc_gad_all," in
+            *",$_belka_dc_gad_orig,"*) _belka_dc_gad_bin=$_belka_dc_gad_orig ;;
+        esac
+    fi
 
     _belka_dc_gad_cat=$(belka_desktop_sanitize "${_belka_dc_gad_cat:-Utility}")
     [ -n "$_belka_dc_gad_cat" ] || _belka_dc_gad_cat=Utility
@@ -3920,10 +4605,22 @@ belka_dc_gen_build_from_resolved() {
         [ -n "$_belka_dc_gbr_name" ] || continue
         _belka_dc_gbr_fail=0
         _belka_dc_gbr_tree=$(belka_dc_store_tree "$_belka_dc_gbr_name" \
-            "$_belka_dc_gbr_ver")
+            "$_belka_dc_gbr_ver" "$_belka_dc_gbr_type")
         _belka_dc_gbr_bins=$_belka_dc_gbr_exec
         { [ -n "$_belka_dc_gbr_bins" ] && [ "$_belka_dc_gbr_bins" != - ]; } ||
             _belka_dc_gbr_bins=$_belka_dc_gbr_name
+        if [ "$_belka_dc_gbr_type" = arch ] &&
+           { [ -z "$_belka_dc_gbr_exec" ] || [ "$_belka_dc_gbr_exec" = - ]; }; then
+            # [arch] sin bin= expone todos los ejecutables de usr/bin.
+            if _belka_dc_gbr_bins=$(belka_arch_tree_bins "$_belka_dc_gbr_tree"); then
+                :
+            else
+                belka_ui_err "$_belka_dc_gbr_name: el paquete no tiene ejecutables en usr/bin"
+                _belka_dc_gbr_failed_n=$((_belka_dc_gbr_failed_n + 1))
+                _belka_dc_gbr_failed="$_belka_dc_gbr_failed $_belka_dc_gbr_name"
+                continue
+            fi
+        fi
         _belka_dc_gbr_first=''
         _belka_dc_gbr_oldifs=$IFS
         IFS=,
@@ -3975,7 +4672,8 @@ belka_dc_gen_build_from_resolved() {
             if ! belka_dc_gen_add_desktop "$_belka_dc_gbr_stage" \
                 "$_belka_dc_gbr_name" "$_belka_dc_gbr_tree" \
                 "$_belka_dc_gbr_type" "$_belka_dc_gbr_first" \
-                "$_belka_dc_gbr_cat" "$_belka_dc_gbr_term"; then
+                "$_belka_dc_gbr_cat" "$_belka_dc_gbr_term" \
+                "$_belka_dc_gbr_bins"; then
                 belka_ui_err "$_belka_dc_gbr_name: no se pudo generar el acceso directo"
                 _belka_dc_gbr_failed_n=$((_belka_dc_gbr_failed_n + 1))
                 _belka_dc_gbr_failed="$_belka_dc_gbr_failed $_belka_dc_gbr_name"
@@ -4148,13 +4846,17 @@ belka_dc_rebuild() {
         _belka_dc_rb_term _belka_dc_rb_type _belka_dc_rb_asset \
         _belka_dc_rb_local; do
         [ -n "$_belka_dc_rb_name" ] || continue
-        _belka_dc_rb_tree=$(belka_dc_store_tree "$_belka_dc_rb_name" "$_belka_dc_rb_ver")
+        _belka_dc_rb_tree=$(belka_dc_store_tree "$_belka_dc_rb_name" "$_belka_dc_rb_ver" "$_belka_dc_rb_type")
         if [ "${BELKA_DC_INTERNAL:-0}" -eq 0 ] && [ ! -d "$_belka_dc_rb_tree" ]; then
             ui_step "Descargando $_belka_dc_rb_name $_belka_dc_rb_ver"
         fi
         belka_dc_store_ensure "$_belka_dc_rb_name" "$_belka_dc_rb_ver" \
             "$_belka_dc_rb_sha" "$_belka_dc_rb_url" "$_belka_dc_rb_type" ||
             return $?
+        if [ "$_belka_dc_rb_type" = arch ]; then
+            belka_arch_preflight "$_belka_dc_rb_name" "$_belka_dc_rb_tree" \
+                "$_belka_dc_rb_exec" || return $?
+        fi
         belka_dc_origin_write "$_belka_dc_rb_name" "$_belka_dc_rb_kind" \
             "$_belka_dc_rb_source" "$_belka_dc_rb_ver" "$_belka_dc_rb_sha" \
             "$_belka_dc_rb_url" "$_belka_dc_rb_exec" "$_belka_dc_rb_cat" \
@@ -4285,7 +4987,8 @@ belka_dc_rollback() {
         return 0
     fi
     ui_step "Revirtiendo a generación $_belka_dc_rbk_prev..."
-    belka_dc_gen_activate "$_belka_dc_rbk_prev" skip || { rm -f "$_belka_dc_rbk_base"; return $?; }
+    belka_dc_gen_activate "$_belka_dc_rbk_prev" skip ||
+        { _belka_dc_rbk_rc=$?; rm -f "$_belka_dc_rbk_base"; return $_belka_dc_rbk_rc; }
     belka_dc_gen_activate_desktops "$_belka_dc_rbk_prev" || :
     if [ -f "$BELKA_DC_GENS/$_belka_dc_rbk_prev/meta/packages.tsv" ]; then
         belka_dc_render_diff "$_belka_dc_rbk_base" \
@@ -4367,7 +5070,8 @@ belka_cmd_switch() {
        [ -f "$BELKA_DC_GENS/$_belka_cs_prev/meta/packages.tsv" ] &&
        cp "$BELKA_DC_GENS/$_belka_cs_prev/meta/packages.tsv" "$_belka_cs_base"
     BELKA_DC_SWITCH_GEN=''
-    belka_dc_switch || { rm -f "$_belka_cs_base"; return $?; }
+    belka_dc_switch ||
+        { _belka_cs_rc=$?; rm -f "$_belka_cs_base"; return $_belka_cs_rc; }
     if [ -n "$BELKA_DC_SWITCH_GEN" ] &&
        [ -f "$BELKA_DC_GENS/$BELKA_DC_SWITCH_GEN/meta/packages.tsv" ]; then
         belka_dc_render_diff "$_belka_cs_base" \
@@ -4397,6 +5101,7 @@ belka_dc_toml_pkg_present() {
                 sec = substr(line, 2, length(line) - 2)
                 inpkg = 0
                 if (sec == "external." name) { print "yes"; exit }
+                if (sec == "arch." name) { print "yes"; exit }
                 next
             }
             if (inpkg) {
@@ -4408,15 +5113,20 @@ belka_dc_toml_pkg_present() {
                         inner = substr(t, 1, q - 1)
                         base = inner
                         sub(/@.*/, "", base)
+                        if (sec == "arch") sub(/^[^\/]*\//, "", base)
                         if (base == name) { print "yes"; exit }
                     }
                 }
                 next
             }
-            if (sec == "" && (line ~ /^packages[ \t]*=/ || line ~ /^local[ \t]*=/)) {
+            if ((sec == "" && (line ~ /^packages[ \t]*=/ || line ~ /^local[ \t]*=/)) ||
+                (sec == "arch" && line ~ /^packages[ \t]*=/)) {
                 if (line ~ /\]/) {
                     if (index(line, "\"" name "\"") > 0 ||
                         index(line, "\"" name "@") > 0) { print "yes"; exit }
+                    if (sec == "arch" &&
+                        (index(line, "/" name "\"") > 0 ||
+                         index(line, "/" name "@") > 0)) { print "yes"; exit }
                 } else {
                     inpkg = 1
                 }
@@ -4587,6 +5297,185 @@ belka_dc_toml_rm_pkg() {
     return 0
 }
 
+# Agrega un paquete a arch.packages, conservando comentarios.
+# Rechaza una lista en una sola linea sin tocar el archivo.
+belka_dc_toml_add_arch_pkg() {
+    _belka_dc_taap_file=$1
+    _belka_dc_taap_entry=$2
+    [ -f "$_belka_dc_taap_file" ] || return 1
+    _belka_dc_taap_dir=$(dirname "$_belka_dc_taap_file")
+    _belka_dc_taap_tmp=$(mktemp "$_belka_dc_taap_dir/.belka.toml.XXXXXX" 2>/dev/null) || {
+        belka_log ERROR "no se pudo crear un temporal junto a belka.toml"
+        return 1
+    }
+    # ¿La sección [arch] ya declara packages? Si no, se inserta apenas se abre.
+    _belka_dc_taap_has=$(awk '
+        function trim(s) { sub(/^[ \t\r]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+        /^[ \t]*\[[^]]+\][ \t]*$/ {
+            line = trim($0)
+            sec = substr(line, 2, length(line) - 2)
+            next
+        }
+        sec == "arch" && /^[ \t]*packages[ \t]*=/ { found = 1 }
+        END { print(found ? 1 : 0) }
+    ' "$_belka_dc_taap_file")
+    awk -v entry="$_belka_dc_taap_entry" -v has_pkgs="$_belka_dc_taap_has" '
+        function trim(s) { sub(/^[ \t\r]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+        function emit_list() {
+            print "packages = ["
+            print "  \"" entry "\","
+            print "]"
+            done = 1
+        }
+        BEGIN { done = 0; in_arch = 0; arch_seen = 0; err = 0 }
+        {
+            raw = $0
+            line = trim(raw)
+            if (line ~ /^\[[^]]+\]$/) {
+                if (in_arch && !done) emit_list()
+                newsec = substr(line, 2, length(line) - 2)
+                if (newsec == "arch") {
+                    in_arch = 1
+                    arch_seen = 1
+                    print raw
+                    if (has_pkgs == 0) emit_list()
+                    next
+                }
+                in_arch = 0
+                print raw
+                next
+            }
+            if (in_arch && !done && line ~ /^packages[ \t]*=/) {
+                if (line ~ /\]/) {
+                    body = line
+                    sub(/^[^[]*\[/, "", body)
+                    sub(/\].*$/, "", body)
+                    if (trim(body) != "") {
+                        print "belka: arch.packages en una sola linea; editalo a mano" > "/dev/stderr"
+                        err = 3
+                        exit 3
+                    }
+                    print "packages = ["
+                    print "  \"" entry "\","
+                    print "]"
+                } else {
+                    print raw
+                    print "  \"" entry "\","
+                }
+                done = 1
+                next
+            }
+            print raw
+        }
+        END {
+            if (err) exit err
+            if (!done) {
+                if (!arch_seen) {
+                    print ""
+                    print "[arch]"
+                }
+                emit_list()
+            }
+        }
+    ' "$_belka_dc_taap_file" > "$_belka_dc_taap_tmp"
+    _belka_dc_taap_rc=$?
+    if [ "$_belka_dc_taap_rc" -ne 0 ]; then
+        rm -f "$_belka_dc_taap_tmp"
+        return "$_belka_dc_taap_rc"
+    fi
+    chmod 644 "$_belka_dc_taap_tmp" 2>/dev/null || :
+    if ! mv -f "$_belka_dc_taap_tmp" "$_belka_dc_taap_file"; then
+        rm -f "$_belka_dc_taap_tmp"
+        return 1
+    fi
+    return 0
+}
+
+# Quita un paquete de arch.packages y su subtabla [arch.<nombre>].
+# Entero 5 si no estaba.
+belka_dc_toml_rm_arch_pkg() {
+    _belka_dc_trap_file=$1
+    _belka_dc_trap_name=$2
+    [ -f "$_belka_dc_trap_file" ] || return 1
+    _belka_dc_trap_dir=$(dirname "$_belka_dc_trap_file")
+    _belka_dc_trap_tmp=$(mktemp "$_belka_dc_trap_dir/.belka.toml.XXXXXX" 2>/dev/null) || {
+        belka_log ERROR "no se pudo crear un temporal junto a belka.toml"
+        return 1
+    }
+    awk -v name="$_belka_dc_trap_name" '
+        function trim(s) { sub(/^[ \t\r]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+        BEGIN { sec = ""; inpkg = 0; skip = 0; removed = 0; done_list = 0; err = 0 }
+        {
+            raw = $0
+            line = trim(raw)
+            if (line ~ /^\[[^]]+\]$/) {
+                inpkg = 0
+                if (skip) skip = 0
+                newsec = substr(line, 2, length(line) - 2)
+                if (newsec == "arch." name) {
+                    skip = 1
+                    removed = 1
+                    sec = newsec
+                    next
+                }
+                sec = newsec
+                print raw
+                next
+            }
+            if (skip) next
+            if (inpkg) {
+                if (line ~ /^\]/) { inpkg = 0; print raw; next }
+                if (!done_list && line ~ /^"/) {
+                    t = substr(line, 2)
+                    q = index(t, "\"")
+                    if (q > 0) {
+                        inner = substr(t, 1, q - 1)
+                        base = inner
+                        sub(/@.*/, "", base)
+                        sub(/^[^\/]*\//, "", base)
+                        if (base == name) { done_list = 1; removed = 1; next }
+                    }
+                }
+                print raw
+                next
+            }
+            if (sec == "arch" && line ~ /^packages[ \t]*=/) {
+                if (line ~ /\]/) {
+                    if (index(line, "\"" name "\"") > 0 ||
+                        index(line, "\"" name "@") > 0 ||
+                        index(line, "/" name "\"") > 0 ||
+                        index(line, "/" name "@") > 0) {
+                        print "belka: " name " esta en una lista de una sola linea; editalo a mano" > "/dev/stderr"
+                        err = 4
+                        exit 4
+                    }
+                } else {
+                    inpkg = 1
+                }
+                print raw
+                next
+            }
+            print raw
+        }
+        END {
+            if (err) exit err
+            if (removed) exit 0
+            exit 5
+        }
+    ' "$_belka_dc_trap_file" > "$_belka_dc_trap_tmp"
+    _belka_dc_trap_rc=$?
+    if [ "$_belka_dc_trap_rc" -ne 0 ]; then
+        rm -f "$_belka_dc_trap_tmp"
+        return "$_belka_dc_trap_rc"
+    fi
+    chmod 644 "$_belka_dc_trap_tmp" 2>/dev/null || :
+    if ! mv -f "$_belka_dc_trap_tmp" "$_belka_dc_trap_file"; then
+        rm -f "$_belka_dc_trap_tmp"
+        return 1
+    fi
+    return 0
+}
+
 # Separa "nombre@version" en las globales BELKA_DC_EDIT_NAME / _VER.
 belka_dc_edit_split() {
     case $1 in
@@ -4608,9 +5497,11 @@ belka_cmd_add() {
         return $?
     fi
     _belka_add_spec=''
+    _belka_add_arch=0
     while [ $# -gt 0 ]; do
         case $1 in
             -h|--help) belka_usage; return 0 ;;
+            --arch) _belka_add_arch=1; shift ;;
             --)
                 shift
                 while [ $# -gt 0 ]; do
@@ -4631,11 +5522,49 @@ belka_cmd_add() {
         esac
     done
     [ -n "$_belka_add_spec" ] || { belka_usage >&2; return $BELKA_EX_USAGE; }
+    # En [arch] se acepta "paquete" o "repo/paquete".
+    _belka_add_repo=''
+    if [ "$_belka_add_arch" -eq 1 ]; then
+        case $_belka_add_spec in
+            */*)
+                _belka_add_repo=${_belka_add_spec%%/*}
+                _belka_add_spec=${_belka_add_spec#*/}
+                case $_belka_add_repo in
+                    core|extra) ;;
+                    *)
+                        belka_log ERROR "repo de Arch invalido: $_belka_add_repo (usá core o extra)"
+                        return $BELKA_EX_USAGE
+                        ;;
+                esac
+                ;;
+        esac
+    fi
     belka_dc_edit_split "$_belka_add_spec" || {
         belka_log ERROR "paquete inválido: $_belka_add_spec"
         return $BELKA_EX_USAGE
     }
     _belka_add_file=$(belka_dc_toml_path)
+    if [ "$_belka_add_arch" -eq 1 ]; then
+        [ -z "$BELKA_DC_EDIT_VER" ] || {
+            belka_log ERROR "en [arch] la versión se fija con [arch.$BELKA_DC_EDIT_NAME] version = \"...\""
+            return $BELKA_EX_USAGE
+        }
+        if belka_dc_toml_pkg_present "$_belka_add_file" "$BELKA_DC_EDIT_NAME"; then
+            ui_pkg K "$BELKA_DC_EDIT_NAME" "" "ya declarado en belka.toml"
+            ui_total 0 0 0 1
+            return 0
+        fi
+        _belka_add_entry=$BELKA_DC_EDIT_NAME
+        [ -n "$_belka_add_repo" ] && _belka_add_entry="$_belka_add_repo/$_belka_add_entry"
+        if ! belka_dc_toml_add_arch_pkg "$_belka_add_file" "$_belka_add_entry"; then
+            belka_log ERROR "no se pudo editar belka.toml"
+            return $BELKA_EX_INSTALL
+        fi
+        ui_pkg N "$BELKA_DC_EDIT_NAME" "" "agregado a [arch] de belka.toml"
+        ui_total 1 0 0 0
+        ui_info "aplicalo con 'belka switch'"
+        return 0
+    fi
     if belka_dc_toml_pkg_present "$_belka_add_file" "$BELKA_DC_EDIT_NAME"; then
         ui_pkg K "$BELKA_DC_EDIT_NAME" "${BELKA_DC_EDIT_VER:-}" "ya declarado en belka.toml"
         ui_total 0 0 0 1
@@ -4660,9 +5589,11 @@ belka_cmd_rm() {
         return $?
     fi
     _belka_rmd_spec=''
+    _belka_rmd_arch=0
     while [ $# -gt 0 ]; do
         case $1 in
             -h|--help) belka_usage; return 0 ;;
+            --arch) _belka_rmd_arch=1; shift ;;
             --)
                 shift
                 while [ $# -gt 0 ]; do
@@ -4683,11 +5614,45 @@ belka_cmd_rm() {
         esac
     done
     [ -n "$_belka_rmd_spec" ] || { belka_usage >&2; return $BELKA_EX_USAGE; }
+    # En [arch] se acepta "paquete" o "repo/paquete".
+    if [ "$_belka_rmd_arch" -eq 1 ]; then
+        case $_belka_rmd_spec in
+            */*)
+                _belka_rmd_repo=${_belka_rmd_spec%%/*}
+                _belka_rmd_spec=${_belka_rmd_spec#*/}
+                case $_belka_rmd_repo in
+                    core|extra) ;;
+                    *)
+                        belka_log ERROR "repo de Arch invalido: $_belka_rmd_repo (usá core o extra)"
+                        return $BELKA_EX_USAGE
+                        ;;
+                esac
+                ;;
+        esac
+    fi
     belka_dc_edit_split "$_belka_rmd_spec" || {
         belka_log ERROR "paquete inválido: $_belka_rmd_spec"
         return $BELKA_EX_USAGE
     }
     _belka_rmd_file=$(belka_dc_toml_path)
+    # Se intenta [arch] primero: ahí viven los nombres "paquete" y "repo/paquete".
+    belka_dc_toml_rm_arch_pkg "$_belka_rmd_file" "$BELKA_DC_EDIT_NAME"
+    _belka_rmd_rc=$?
+    if [ "$_belka_rmd_rc" -eq 0 ]; then
+        ui_pkg R "$BELKA_DC_EDIT_NAME" "" "quitado de [arch] de belka.toml"
+        ui_total 0 0 1 0
+        ui_info "aplicalo con 'belka switch'"
+        return 0
+    fi
+    if [ "$_belka_rmd_rc" -ne 5 ]; then
+        [ "$_belka_rmd_rc" -eq 4 ] && return $BELKA_EX_USAGE
+        belka_log ERROR "no se pudo editar belka.toml"
+        return $BELKA_EX_INSTALL
+    fi
+    if [ "$_belka_rmd_arch" -eq 1 ]; then
+        ui_pkg K "$BELKA_DC_EDIT_NAME" "" "no está declarado en belka.toml"
+        return 0
+    fi
     if ! belka_dc_toml_pkg_present "$_belka_rmd_file" "$BELKA_DC_EDIT_NAME"; then
         ui_pkg K "$BELKA_DC_EDIT_NAME" "" "no está declarado en belka.toml"
         return 0
@@ -5301,6 +6266,11 @@ belka_dc_cmd_dump() {
     while IFS=$BELKA_TAB read -r _belka_dc_n _belka_dc_p; do
         [ -n "$_belka_dc_n" ] && printf 'local\t%s\t%s\n' "$_belka_dc_n" "$_belka_dc_p"
     done < "$BELKA_DC_DIR/local.final"
+    while IFS=$BELKA_TAB read -r _belka_dc_n _belka_dc_r _belka_dc_v _belka_dc_b _belka_dc_d; do
+        [ -n "$_belka_dc_n" ] && printf 'arch\t%s\t%s\t%s\t%s\t%s\n' \
+            "$_belka_dc_n" "$_belka_dc_r" "$_belka_dc_v" "$_belka_dc_b" "$_belka_dc_d"
+    done < "$BELKA_DC_DIR/arch.final"
+    printf 'arch.prefer_system\t%s\n' "${BELKA_DC_ARCH_PREFER:-1}"
     while IFS= read -r _belka_dc_o; do
         [ -n "$_belka_dc_o" ] && printf 'override\t%s\n' "$_belka_dc_o"
     done < "$BELKA_DC_DIR/overrides"
@@ -5790,6 +6760,73 @@ belka_write_manifest() {
 #   $5 - Nombre de ejecutable forzado (opcional)
 # Retorna:
 #   0 en exito, 1 si falla o falta comando
+# Rechaza miembros con rutas absolutas, "..", o enlaces que escapen del staging.
+# Argumentos: archivo tar
+belka_tar_check_safe() {
+    _belka_tcs_file=$1
+    _belka_tcs_zstd=${2:-0}
+    if [ "$_belka_tcs_zstd" -eq 1 ]; then
+        _belka_tcs_toc=$(zstd -dc "$_belka_tcs_file" 2>/dev/null |
+            tar -tf - 2>/dev/null || true)
+    else
+        _belka_tcs_toc=$(tar -tf "$_belka_tcs_file" 2>/dev/null || true)
+    fi
+    [ -n "$_belka_tcs_toc" ] || return 0
+    if printf '%s\n' "$_belka_tcs_toc" | grep -E '(^|/)\.\.(/|$)|^/' >/dev/null; then
+        belka_log ERROR "tar contiene rutas inseguras: $_belka_tcs_file"
+        return 1
+    fi
+    if [ "$_belka_tcs_zstd" -eq 1 ]; then
+        _belka_tcs_tv=$(zstd -dc "$_belka_tcs_file" 2>/dev/null | tar -tvf - 2>/dev/null)
+    else
+        _belka_tcs_tv=$(LC_ALL=C tar -tvf "$_belka_tcs_file" 2>/dev/null)
+    fi
+    printf '%s\n' "$_belka_tcs_tv" | awk '
+        function esc(path,   n, p, i, k) {
+            sub(/^\/+/, "", path)
+            n = split(path, p, "/")
+            k = 0
+            for (i = 1; i <= n; i++) {
+                if (p[i] == "" || p[i] == ".") continue
+                if (p[i] == "..") {
+                    if (k == 0) return 1
+                    k--
+                } else {
+                    k++
+                }
+            }
+            return 0
+        }
+        /^l/ && / -> / {
+            n = split($0, parts, " -> ")
+            tgt = parts[n]
+            gsub(/^[ \t]+|[ \t]+$/, "", tgt)
+            # Los enlaces absolutos son legítimos en paquetes de Arch
+            # (p. ej. nvim -> /usr/lib/tree_sitter). tar no escribe a través
+            # de ellos al extraer, así que se conservan tal cual.
+            if (tgt ~ /^\//) next
+            left = parts[1]
+            sub(/[ \t]+$/, "", left)
+            m = split(left, w, /[ \t]+/)
+            name = w[m]
+            dir = name
+            if (sub(/\/[^\/]*$/, "", dir) == 0) dir = ""
+            if (esc(dir "/" tgt)) bad = 1
+        }
+        /^h/ && / link to / {
+            n = split($0, parts, " link to ")
+            tgt = parts[n]
+            gsub(/^[ \t]+|[ \t]+$/, "", tgt)
+            if (tgt ~ /^\// || esc(tgt)) bad = 1
+        }
+        END { exit(bad ? 1 : 0) }
+    ' || {
+        belka_log ERROR "tar contiene enlaces inseguros: $_belka_tcs_file"
+        return 1
+    }
+    return 0
+}
+
 belka_extract() {
     [ "$1" = "appimage" ] && {
         _belka_ai_tgt="$3/$4.AppImage"
@@ -5797,31 +6834,7 @@ belka_extract() {
         chmod +x "$_belka_ai_tgt"
         return 0
     }
-    _belka_tar_toc=$(tar -tf "$2" 2>/dev/null || true)
-    if [ -n "$_belka_tar_toc" ]; then
-        if printf '%s\n' "$_belka_tar_toc" | grep -E '(^|/)\.\.(/|$)|^/' >/dev/null; then
-            belka_log ERROR "tar contiene rutas inseguras: $2"
-            return 1
-        fi
-        LC_ALL=C tar -tvf "$2" 2>/dev/null | awk '
-            /^l/ && / -> / {
-                n = split($0, parts, " -> ")
-                tgt = parts[n]
-                gsub(/^[ \t]+|[ \t]+$/, "", tgt)
-                if (tgt ~ /^\// || tgt ~ /(^|\/)\.\.(\/|$)/) bad = 1
-            }
-            /^h/ && / link to / {
-                n = split($0, parts, " link to ")
-                tgt = parts[n]
-                gsub(/^[ \t]+|[ \t]+$/, "", tgt)
-                if (tgt ~ /^\// || tgt ~ /(^|\/)\.\.(\/|$)/) bad = 1
-            }
-            END { exit(bad ? 1 : 0) }
-        ' || {
-            belka_log ERROR "tar contiene enlaces inseguros: $2"
-            return 1
-        }
-    fi
+    belka_tar_check_safe "$2" || return 1
 
     _belka_clean_bn=$(basename "$2" | sed -E 's/^[0-9a-f]{64}-//')
     _belka_clean_name=$(printf '%s' "$_belka_clean_bn" | sed -E 's/\.(tar\.(gz|xz|bz2|zst)|tgz|txz|tbz2|tzst|tar|zip|gz|bz2|xz|zst)$//')
@@ -8317,7 +9330,9 @@ belka_usage() {
     ui_head 'CONFIGURACIÓN DECLARATIVA (belka.toml)'
     printf '  %-28s %s\n' \
         'add <nombre>'                'Agrega el paquete a belka.toml (sin instalar)' \
+        'add --arch <nombre>'         'Agrega un paquete de Arch (core/extra) a belka.toml' \
         'rm <nombre>'                 'Quita el paquete de belka.toml (sin desinstalar)' \
+        'rm --arch <nombre>'          'Quita un paquete de Arch de belka.toml' \
         'import'                      'Genera belka.toml desde lo ya instalado' \
         'diff'                        'Muestra qué cambiaría, sin tocar nada' \
         'rebuild'                     'Descarga y prepara una generación, sin activar' \
@@ -8334,6 +9349,8 @@ belka_usage() {
         '-t, --terminal'              'Marca el .desktop para abrirse en terminal (install)' \
         '-n, --dry-run'               'Simula sin modificar el sistema (install, rebuild y switch)' \
         '    --offline'               'Usa el caché del índice aunque esté vencido' \
+        '    --arch'                  'add/rm: opera sobre [arch] (nombre o repo/nombre)' \
+        '    --no-preflight'           'rebuild/switch: omite la comprobación de librerías de [arch]' \
         '-q, --quiet'                 'Muestra solo errores y avisos (exporta BELKA_QUIET=1)' \
         '-v, --verbose'               'Aumenta el detalle y muestra leyenda en diff y simulaciones' \
         '-f, --force'                 'Sobrescribe conflictos o reinstala si ya existe' \
@@ -8351,7 +9368,9 @@ belka_usage() {
         'BELKA_COLOR'                 'Modo de color por defecto (auto, always, never)' \
         'NO_COLOR'                    'Desactiva el color si está definida' \
         'BELKA_REQUIRE_SHA=1'         'Exige sha256 en el índice (rechaza paquetes sin checksum)' \
-        'BELKA_REQUIRE_HTTPS=1'       'Rechaza descargas por HTTP plano'
+        'BELKA_REQUIRE_HTTPS=1'       'Rechaza descargas por HTTP plano' \
+        'BELKA_ARCH_MIRROR'           'Mirror de Arch para [arch] (por defecto: geo.mirror.pkgbuild.com)' \
+        'BELKA_ARCH_VERIFY=1'         'Exige GPG .sig de los paquetes de [arch]'
     printf '\n'
 
     ui_legend
