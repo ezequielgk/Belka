@@ -3719,6 +3719,23 @@ test_arch_no_bins() {
     [ -d "$T/prefix/store/nobin/1.0-1/tree/usr/share/doc/nobin" ]
 }
 
+test_arch_deps_prefer_system_warn() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra sfoo 1.0-1 sfoo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    {
+        printf '[arch]\npackages = [\n  "sfoo",\n]\n'
+        printf 'prefer_system = false\n'
+        printf '[arch.sfoo]\ndeps = "strict"\n'
+    } | t_toml || return 1
+
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    grep -q 'prefer_system = false se ignora' "$T/err" || return 1
+    grep -q 'deps distinto de auto se ignora' "$T/err" || return 1
+    [ -x "$T/prefix/current/bin/sfoo" ]
+}
+
 test_arch_update_diff_rollback() {
     t_arch_can || return 0
     T=$(t_sandbox)
@@ -3867,6 +3884,7 @@ t_run test_arch_add_rm
 t_run test_arch_name_collision
 t_run test_arch_offline_reuse
 t_run test_arch_no_bins
+t_run test_arch_deps_prefer_system_warn
 t_run test_arch_update_diff_rollback
 t_run test_arch_rollback_epoch
 

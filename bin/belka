@@ -1461,6 +1461,21 @@ belka_dc_load() {
         }
     done < "$BELKA_DC_DIR/arch.final"
     BELKA_DC_ARCH_PREFER=$_belka_dc_arch_prefer
+    if [ -s "$BELKA_DC_DIR/arch.final" ]; then
+        if [ "$_belka_dc_arch_prefer" -eq 0 ] &&
+           [ "${BELKA_ARCH_PREFER_WARNED:-0}" -eq 0 ]; then
+            ui_warn "[arch] prefer_system = false se ignora hasta que se implemente la resolución de dependencias"
+            BELKA_ARCH_PREFER_WARNED=1
+        fi
+        _belka_dc_arch_deps_bad=$(awk -F'\t' \
+            '$5 != "" && $5 != "auto" { printf "%s%s", (n++ ? ", " : ""), $1 }' \
+            "$BELKA_DC_DIR/arch.final")
+        if [ -n "$_belka_dc_arch_deps_bad" ] &&
+           [ "${BELKA_ARCH_DEPS_WARNED:-0}" -eq 0 ]; then
+            ui_warn "[arch] deps distinto de auto se ignora hasta que se implemente la resolución de dependencias: $_belka_dc_arch_deps_bad"
+            BELKA_ARCH_DEPS_WARNED=1
+        fi
+    fi
 
     # Precedencia: flag de linea de comandos > belka.toml > default.
     BELKA_DC_UPDATE=${BELKA_DC_FLAG_UPDATE:-$_belka_dc_toml_update}
