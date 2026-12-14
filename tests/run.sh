@@ -213,6 +213,42 @@ t_arch_pkg() {
 
 # Empaqueta las entradas de índice de un repo y deja <repo>.db en el mirror.
 # Argumentos: mirror repo
+# Publica un arbol ya armado como paquete zst en el mirror y su desc.
+# Argumentos: mirror repo nombre version dir-fuente
+t_arch_publish() {
+    _t_pb_mirror=$1
+    _t_pb_repo=$2
+    _t_pb_name=$3
+    _t_pb_ver=$4
+    _t_pb_src=$5
+    command -v zstd >/dev/null 2>&1 || return 1
+    _t_pb_fn="$_t_pb_name-$_t_pb_ver-x86_64.pkg.tar.zst"
+    mkdir -p "$_t_pb_mirror/$_t_pb_repo/os/x86_64" || return 1
+    tar -cf "$_t_pb_src.tar" -C "$_t_pb_src" . || return 1
+    zstd -q -f "$_t_pb_src.tar" \
+        -o "$_t_pb_mirror/$_t_pb_repo/os/x86_64/$_t_pb_fn" || return 1
+    rm -f "$_t_pb_src.tar"
+    _t_pb_sha=$(t_sha "$_t_pb_mirror/$_t_pb_repo/os/x86_64/$_t_pb_fn")
+    _t_pb_db=$_t_pb_mirror/.db/$_t_pb_repo/$_t_pb_name-$_t_pb_ver
+    mkdir -p "$_t_pb_db" || return 1
+    {
+        printf '%%FILENAME%%\n%s\n\n' "$_t_pb_fn"
+        printf '%%NAME%%\n%s\n\n' "$_t_pb_name"
+        printf '%%VERSION%%\n%s\n\n' "$_t_pb_ver"
+        printf '%%SHA256SUM%%\n%s\n\n' "$_t_pb_sha"
+        printf '%%DEPENDS%%\nglibc\n\n'
+    } > "$_t_pb_db/desc" || return 1
+}
+
+# Lista los enlaces absolutos bajo un arbol (deberia quedar vacio en el store).
+t_abs_links() {
+    find "$1" -type l -print 2>/dev/null | while IFS= read -r _t_al; do
+        case $(readlink "$_t_al" 2>/dev/null) in
+            /*) printf '%s\n' "$_t_al" ;;
+        esac
+    done
+}
+
 t_arch_db() {
     _t_ad_mirror=$1
     _t_ad_repo=$2
@@ -3335,6 +3371,132 @@ test_arch_unsafe_symlink_rejected() {
     [ ! -e "$T/prefix/store/evil/1.0-1/tree" ]
 }
 
+test_arch_abs_symlink_internal() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/links
+    mkdir -p "$_src/usr/lib" "$_src/usr/bin" || return 1
+    printf 'lib\n' > "$_src/usr/lib/libfoo.so.1" || return 1
+    ln -s /usr/lib/libfoo.so.1 "$_src/usr/lib/libfoo.so" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$_src/usr/bin/links" || return 1
+    chmod +x "$_src/usr/bin/links" || return 1
+    t_arch_publish "$T/mirror" extra links 1.0-1 "$_src" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "links",\n]\n' | t_toml || return 1
+
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    _tree=$T/prefix/store/links/1.0-1/tree
+    [ "$(readlink "$_tree/usr/lib/libfoo.so")" = libfoo.so.1 ] || return 1
+    [ -f "$_tree/usr/lib/libfoo.so" ] || return 1
+    if [ -n "$(t_abs_links "$T/prefix")" ]; then
+        printf 'quedaron enlaces absolutos en el store\n' >&2
+        return 1
+    fi
+}
+
+test_arch_abs_symlink_outside() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/alias
+    mkdir -p "$_src/usr/bin" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$_src/usr/bin/alias" || return 1
+    chmod +x "$_src/usr/bin/alias" || return 1
+    ln -s /usr/bin/sh "$_src/usr/bin/shlink" || return 1
+    t_arch_publish "$T/mirror" extra alias 1.0-1 "$_src" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "alias",\n]\n' | t_toml || return 1
+
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    grep -q 'enlace absoluto sin destino' "$T/err" || return 1
+    _tree=$T/prefix/store/alias/1.0-1/tree
+    [ ! -e "$_tree/usr/bin/shlink" ] || [ ! -L "$_tree/usr/bin/shlink" ] || return 1
+    [ -x "$T/prefix/current/bin/alias" ] || return 1
+    [ -z "$(t_abs_links "$T/prefix")" ]
+}
+
+test_arch_link_traversal() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    # Relativo que escapa: se rechaza al inspeccionar el tar.
+    _src=$T/mirror/.build/evilrel
+    mkdir -p "$_src/usr/share" "$_src/usr/bin" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$_src/usr/bin/evilrel" || return 1
+    chmod +x "$_src/usr/bin/evilrel" || return 1
+    ln -s ../../../../etc "$_src/usr/share/esc" || return 1
+    t_arch_publish "$T/mirror" extra evilrel 1.0-1 "$_src" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "evilrel",\n]\n' | t_toml || return 1
+    if t_belka switch > /dev/null 2> "$T/err"; then
+        printf 'un enlace relativo que escapa deberia rechazarse\n' >&2
+        return 1
+    fi
+    grep -q 'enlaces inseguros' "$T/err" || return 1
+
+    # Absoluto a un directorio + archivo "a traves": no se escribe afuera.
+    T=$(t_sandbox)
+    _out=$T/outside
+    mkdir -p "$_out" "$T/evil/a/usr/bin" "$T/evil/a/usr/share" \
+        "$T/evil/b/usr/share/x" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$T/evil/a/usr/bin/evilabs" || return 1
+    chmod +x "$T/evil/a/usr/bin/evilabs" || return 1
+    ln -s "$_out" "$T/evil/a/usr/share/x" || return 1
+    printf 'pwn\n' > "$T/evil/b/usr/share/x/pwn" || return 1
+    mkdir -p "$T/mirror/extra/os/x86_64" || return 1
+    tar -cf "$T/evil.tar" -C "$T/evil/a" . || return 1
+    tar -rf "$T/evil.tar" -C "$T/evil/b" usr/share/x/pwn || return 1
+    zstd -q -f "$T/evil.tar" \
+        -o "$T/mirror/extra/os/x86_64/evilabs-1.0-1-x86_64.pkg.tar.zst" ||
+        return 1
+    _sha=$(t_sha "$T/mirror/extra/os/x86_64/evilabs-1.0-1-x86_64.pkg.tar.zst")
+    mkdir -p "$T/mirror/.db/extra/evilabs-1.0-1" || return 1
+    {
+        printf '%%FILENAME%%\nevilabs-1.0-1-x86_64.pkg.tar.zst\n\n'
+        printf '%%NAME%%\nevilabs\n\n%%VERSION%%\n1.0-1\n\n'
+        printf '%%SHA256SUM%%\n%s\n\n' "$_sha"
+    } > "$T/mirror/.db/extra/evilabs-1.0-1/desc" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "evilabs",\n]\n' | t_toml || return 1
+    if t_belka switch > /dev/null 2> "$T/err"; then
+        printf 'extraer a traves de un enlace absoluto deberia fallar\n' >&2
+        return 1
+    fi
+    [ ! -e "$_out/pwn" ] || {
+        printf 'se escribio fuera del arbol\n' >&2
+        return 1
+    }
+    [ ! -e "$T/prefix/store/evilabs/1.0-1/tree" ]
+}
+
+test_arch_desktop_symlink_skipped() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/desklink
+    _app=$_src/usr/share/applications
+    _ico=$_src/usr/share/icons/hicolor/48x48/apps
+    mkdir -p "$_src/usr/bin" "$_app" "$_ico" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$_src/usr/bin/desklink" || return 1
+    chmod +x "$_src/usr/bin/desklink" || return 1
+    ln -s /etc/passwd "$_app/desklink.desktop" || return 1
+    ln -s /etc/passwd "$_ico/desklink.png" || return 1
+    t_arch_publish "$T/mirror" extra desklink 1.0-1 "$_src" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "desklink",\n]\n' | t_toml || return 1
+
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    grep -q 'enlace absoluto sin destino' "$T/err" || return 1
+    _tree=$T/prefix/store/desklink/1.0-1/tree
+    if [ -e "$_tree/usr/share/applications/desklink.desktop" ] ||
+       [ -L "$_tree/usr/share/applications/desklink.desktop" ]; then
+        printf 'el .desktop externo no debe quedar en el store\n' >&2
+        return 1
+    fi
+    [ ! -e "$T/prefix/current/applications/belka-desklink.desktop" ] || return 1
+    if grep -R '^root:' "$T/prefix/generations" 2>/dev/null | grep -q .; then
+        printf 'se copio contenido de /etc/passwd\n' >&2
+        return 1
+    fi
+}
+
 test_arch_preflight_missing_lib() {
     t_arch_can || return 0
     T=$(t_sandbox)
@@ -3567,6 +3729,10 @@ t_run test_arch_hash_mismatch
 t_run test_arch_epoch
 t_run test_arch_install_script_not_executed
 t_run test_arch_unsafe_symlink_rejected
+t_run test_arch_abs_symlink_internal
+t_run test_arch_abs_symlink_outside
+t_run test_arch_link_traversal
+t_run test_arch_desktop_symlink_skipped
 t_run test_arch_preflight_missing_lib
 t_run test_arch_add_rm
 t_run test_arch_name_collision

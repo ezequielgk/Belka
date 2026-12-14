@@ -3217,6 +3217,92 @@ belka_arch_tree_bins() {
           END { print "" }' | grep .
 }
 
+# Normaliza una ruta relativa. Devuelve 1 si escapa de la raiz ("..").
+belka_path_clean() {
+    printf '%s' "$1" | awk -F/ '
+        {
+            k = 0
+            for (i = 1; i <= NF; i++) {
+                if ($i == "" || $i == ".") continue
+                if ($i == "..") {
+                    if (k == 0) { esc = 1; break }
+                    k--
+                    continue
+                }
+                p[++k] = $i
+            }
+            if (esc) exit 1
+            out = ""
+            for (i = 1; i <= k; i++) out = out (i > 1 ? "/" : "") p[i]
+            print out
+        }'
+}
+
+# Calcula la ruta relativa de from (directorio) a to, ambos absolutos.
+belka_path_rel() {
+    awk -v from="$1" -v to="$2" '
+        BEGIN {
+            nf = split(from, f, "/")
+            nt = split(to, t, "/")
+            kf = 0
+            for (i = 1; i <= nf; i++) if (f[i] != "") ff[++kf] = f[i]
+            kt = 0
+            for (i = 1; i <= nt; i++) if (t[i] != "") tt[++kt] = t[i]
+            c = 0
+            while (c < kf && c < kt && ff[c + 1] == tt[c + 1]) c++
+            out = ""
+            for (i = c + 1; i <= kf; i++) out = out "../"
+            for (i = c + 1; i <= kt; i++) out = out tt[i] (i < kt ? "/" : "")
+            print out
+        }'
+}
+
+# Reescribe los symlinks absolutos de un paquete de Arch.
+# En un paquete, "/" es su propia raiz: si el destino existe dentro del arbol
+# se convierte en relativo; si no, se omite con un aviso (el store nunca debe
+# apuntar a rutas del sistema).
+# Argumentos: staging nombre
+belka_arch_fix_links() {
+    _belka_arch_fxl_stage=$1
+    _belka_arch_fxl_name=$2
+    find "$_belka_arch_fxl_stage" -type l -print 2>/dev/null |
+        while IFS= read -r _belka_arch_fxl_l; do
+            _belka_arch_fxl_t=$(readlink "$_belka_arch_fxl_l" 2>/dev/null) || continue
+            case $_belka_arch_fxl_t in
+                /*) ;;
+                *) continue ;;
+            esac
+            _belka_arch_fxl_rel=''
+            _belka_arch_fxl_rel=$(belka_path_clean "${_belka_arch_fxl_t#/}" 2>/dev/null) ||
+                _belka_arch_fxl_rel=''
+            _belka_arch_fxl_dst=''
+            if [ -n "$_belka_arch_fxl_rel" ]; then
+                _belka_arch_fxl_dst=$_belka_arch_fxl_stage/$_belka_arch_fxl_rel
+            fi
+            if [ -n "$_belka_arch_fxl_dst" ] &&
+               { [ -e "$_belka_arch_fxl_dst" ] || [ -L "$_belka_arch_fxl_dst" ]; }; then
+                _belka_arch_fxl_new=$(belka_path_rel \
+                    "$(dirname "$_belka_arch_fxl_l")" "$_belka_arch_fxl_dst")
+                [ -n "$_belka_arch_fxl_new" ] &&
+                    ln -sfn "$_belka_arch_fxl_new" "$_belka_arch_fxl_l" 2>/dev/null || :
+            else
+                ui_warn "$_belka_arch_fxl_name: enlace absoluto sin destino en el paquete, se omite: ${_belka_arch_fxl_l#"$_belka_arch_fxl_stage"/} -> $_belka_arch_fxl_t"
+                rm -f "$_belka_arch_fxl_l"
+            fi
+        done
+    # Ningun enlace del store puede apuntar a una ruta absoluta.
+    if find "$_belka_arch_fxl_stage" -type l -print 2>/dev/null |
+       while IFS= read -r _belka_arch_fxl_l; do
+           case $(readlink "$_belka_arch_fxl_l" 2>/dev/null) in
+               /*) printf '%s\n' "$_belka_arch_fxl_l" ;;
+           esac
+       done | grep -q .; then
+        belka_log ERROR "$_belka_arch_fxl_name: quedan enlaces absolutos en el paquete"
+        return 1
+    fi
+    return 0
+}
+
 # Extrae un .pkg.tar.zst al staging, sin normalizar y sin ejecutar .INSTALL.
 # Argumentos: archivo nombre
 belka_arch_extract() {
@@ -3243,6 +3329,8 @@ belka_arch_extract() {
         "$_belka_arch_ex_stage/.MTREE" \
         "$_belka_arch_ex_stage/.BUILDINFO" \
         "$_belka_arch_ex_stage/.INSTALL"
+    belka_arch_fix_links "$_belka_arch_ex_stage" "$_belka_arch_ex_name" ||
+        return 1
     if [ -z "$(ls -A "$_belka_arch_ex_stage" 2>/dev/null)" ]; then
         belka_log ERROR "no se extrajeron archivos de: $_belka_arch_ex_blob"
         return 1
@@ -4145,7 +4233,20 @@ belka_dc_gen_icon_copy() {
     _belka_dc_gic_stage=$1
     _belka_dc_gic_name=$2
     _belka_dc_gic_src=$3
+    _belka_dc_gic_tree=${4:-}
     [ -f "$_belka_dc_gic_src" ] || return 1
+    # Nunca se sigue un icono que apunte fuera del arbol del paquete.
+    if [ -n "$_belka_dc_gic_tree" ] && [ -L "$_belka_dc_gic_src" ]; then
+        _belka_dc_gic_t=$(readlink "$_belka_dc_gic_src" 2>/dev/null) || return 1
+        case $_belka_dc_gic_t in
+            /*)
+                [ -e "$_belka_dc_gic_tree$_belka_dc_gic_t" ] || {
+                    ui_warn "$_belka_dc_gic_name: el ícono apunta fuera del paquete, se omite: ${_belka_dc_gic_src##*/}"
+                    return 1
+                }
+                ;;
+        esac
+    fi
     _belka_dc_gic_base=${_belka_dc_gic_src##*/}
     case $_belka_dc_gic_base in
         *.*) _belka_dc_gic_ext=${_belka_dc_gic_base##*.} ;;
@@ -4194,8 +4295,21 @@ belka_dc_gen_add_desktop() {
         _belka_dc_gad_icon=$BELKA_MD_ICON
     else
         _belka_dc_gad_desk=$(find "$_belka_dc_gad_tree" -name '*.desktop' \
-            -type f 2>/dev/null | awk '{ print length($0), $0 }' |
+            \( -type f -o -type l \) 2>/dev/null | awk '{ print length($0), $0 }' |
             sort -n | cut -d' ' -f2- | head -n 1)
+        # Un .desktop que sea un enlace a una ruta del sistema no se copia.
+        if [ -n "$_belka_dc_gad_desk" ] && [ -L "$_belka_dc_gad_desk" ]; then
+            _belka_dc_gad_dt=$(readlink "$_belka_dc_gad_desk" 2>/dev/null) ||
+                _belka_dc_gad_dt=''
+            case $_belka_dc_gad_dt in
+                /*)
+                    if [ ! -e "$_belka_dc_gad_tree$_belka_dc_gad_dt" ]; then
+                        ui_warn "$_belka_dc_gad_name: el .desktop apunta fuera del paquete, se omite: ${_belka_dc_gad_desk##*/}"
+                        _belka_dc_gad_desk=''
+                    fi
+                    ;;
+            esac
+        fi
         _belka_dc_gad_icon=$(belka_pick_icon "$_belka_dc_gad_tree" \
             "$_belka_dc_gad_name")
     fi
@@ -4224,7 +4338,7 @@ belka_dc_gen_add_desktop() {
     _belka_dc_gad_iconval=''
     if [ -n "$_belka_dc_gad_icon" ]; then
         _belka_dc_gad_ext=$(belka_dc_gen_icon_copy "$_belka_dc_gad_stage" \
-            "$_belka_dc_gad_name" "$_belka_dc_gad_icon" 2>/dev/null) || \
+            "$_belka_dc_gad_name" "$_belka_dc_gad_icon" "$_belka_dc_gad_tree" 2>/dev/null) || \
             _belka_dc_gad_ext=''
         [ -n "$_belka_dc_gad_ext" ] &&
             _belka_dc_gad_iconval=$BELKA_PREFIX/current/applications/icons/$_belka_dc_gad_name.$_belka_dc_gad_ext
