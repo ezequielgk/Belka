@@ -98,6 +98,7 @@ aplicar cambios.
 - **`[external]`**: paquetes que no están en un repo (`github:dueno/repo`, URL directa a tarball/AppImage, o una subtabla para fijar `version`, `asset` o `bin`).
 - **`local`**: paquetes locales por nombre (`local = ["miapp"]`). `belka import` copia el archivo a `~/.local/belka/pkg/local/` para que no dependas de la ruta original.
 - **`[local]`**: tarballs/AppImages que ya tenés, por ruta explícita (se admite `~`).
+- **`[arch]`**: paquetes de los repositorios oficiales de Arch (`core` y `extra`). `packages = ["ripgrep", "extra/jq"]`; con `[arch.neovim]` podés fijar `version` y elegir `bin` (`deps` queda para la etapa B). Solo x86_64, sin AUR. Etapa A: no resuelve dependencias ni ejecuta `.INSTALL`.
 - **`[rebuild]`** / **`[switch]`**: `update`, `jobs`, `verify`, `offline`, `prune`, `keep_generations`, `on_conflict`, `dry_run`.
 
 El archivo `belka.lock` (junto al `.toml`) guarda versión, URL y sha256. `diff` nunca lo toca; solo `rebuild`, `switch` y `update` lo reescriben. Si el servidor cambia el contenido de una misma versión, Belka se detiene y sugiere `belka update <nombre>`.
@@ -152,4 +153,5 @@ README.md                     # Este archivo
 
 - **BusyBox (sh/awk/tar)**: Probado localmente contra los applets genéricos de BusyBox (`busybox sh -n`, `busybox awk`, `busybox tar`) corriendo sobre la libc del sistema de desarrollo (glibc). Se confirma compatibilidad con configuraciones mínimas, pero no se garantiza a nivel absoluto sobre todas las variantes de libc.
 - **musl libc (Alpine u otra distro musl pura)**: **Todavía no validado** en un entorno aislado. Las pruebas exitosas de BusyBox no confirman compatibilidad total con `musl` de forma absoluta, ya que cada envoltorio de libc puede cambiar el comportamiento de `tar`, `awk` y `sh`.
+- **Paquetes de Arch (`[arch]`) — etapa A**: solo repositorios oficiales `core`/`extra`, solo `x86_64`, se verifica sha256 y (opcional, `BELKA_ARCH_VERIFY=1`) la firma GPG. No se resuelven ni instalan dependencias y no se ejecutan scripts `.INSTALL`; si al binario le faltan librerías, `switch` se detiene con un error (usá `--no-preflight` para omitir la comprobación). Los paquetes que dependen de rutas fijas de `/usr/share`, `/etc` o de la base de datos de pacman pueden no funcionar. `belka upgrade` no actualiza paquetes `[arch]`; aplicá los cambios con `belka switch`.
 
