@@ -77,16 +77,38 @@ else
     exec /usr/bin/uname "$@"
 fi
 EOF
-    cat > "$_t_dir/fakebin/ldd" <<'EOF'
+    cat > "$_t_dir/fakebin/readelf" <<'EOF'
 #!/bin/sh
-if [ "${FAKE_LDD_MODE:-}" = notfound ]; then
-    printf '\tlibbelka-missing.so => not found\n'
+_v=0
+_d=0
+for _a in "$@"; do
+    case $_a in
+        -V) _v=1 ;;
+        -d) _d=1 ;;
+    esac
+done
+if [ "$_v" = 1 ]; then
+    [ -n "${FAKE_READELF_GLIBC:-}" ] &&
+        printf '  0x0000:   Name: GLIBC_%s\n' "$FAKE_READELF_GLIBC"
     exit 0
 fi
+if [ "$_d" = 1 ]; then
+    for _n in ${FAKE_READELF_NEEDED:-}; do
+        printf ' 0x0000000000000001 (NEEDED)             Shared library: [%s]\n' "$_n"
+    done
+    exit 0
+fi
+exit 0
+EOF
+    # ldd no debe ejecutarse sobre binarios de paquetes (puede correr su interprete).
+    cat > "$_t_dir/fakebin/ldd" <<'EOF'
+#!/bin/sh
+[ -n "${FAKE_LDD_TRAP:-}" ] && printf 'ldd %s\n' "$*" >> "$FAKE_LDD_TRAP"
 printf '%s\n' 'ldd (GNU libc) 2.39'
 EOF
     chmod +x "$_t_dir/fakebin/curl" "$_t_dir/fakebin/wget" \
-        "$_t_dir/fakebin/uname" "$_t_dir/fakebin/ldd"
+        "$_t_dir/fakebin/uname" "$_t_dir/fakebin/readelf" \
+        "$_t_dir/fakebin/ldd"
     printf '%s\n' "$_t_dir"
 }
 
@@ -99,6 +121,9 @@ t_belka() {
         BELKA_INDEX_URL="${T_INDEX_URL:-}" \
         BELKA_COLOR="${T_COLOR:-never}" \
         FAKE_UNAME_M="${T_UNAME_M:-x86_64}" \
+        FAKE_READELF_NEEDED="${T_READELF_NEEDED:-}" \
+        FAKE_READELF_GLIBC="${T_READELF_GLIBC:-}" \
+        FAKE_LDD_TRAP="${T_LDD_TRAP:-}" \
         FAKE_LDD_MODE="${T_LDD_MODE:-}" \
         BELKA_ARCH_MIRROR="${T_ARCH_MIRROR:-file://$T/mirror}" \
         "$BELKA_SH" "$BELKA_BIN" "$@"
@@ -3504,7 +3529,8 @@ test_arch_preflight_missing_lib() {
     t_arch_db "$T/mirror" extra || return 1
     printf '[arch]\npackages = [\n  "foo",\n]\n' | t_toml || return 1
 
-    if T_LDD_MODE=notfound t_belka __dc-rebuild > /dev/null 2> "$T/err"; then
+    if T_READELF_NEEDED='libbelka-missing.so' T_LDD_TRAP="$T/ldd-called" \
+        t_belka __dc-rebuild > /dev/null 2> "$T/err"; then
         printf 'con librerias faltantes rebuild deberia fallar\n' >&2
         return 1
     fi
@@ -3513,10 +3539,31 @@ test_arch_preflight_missing_lib() {
         printf 'no se deberia fijar el lock si falta una libreria\n' >&2
         return 1
     fi
+    # El chequeo no puede usar ldd: ejecutaria el interprete del binario.
+    if [ -e "$T/ldd-called" ]; then
+        printf 'el preflight no debe ejecutar ldd\n' >&2
+        return 1
+    fi
 
     # --no-preflight omite la comprobacion y el paquete se instala.
-    T_LDD_MODE=notfound t_belka __dc-rebuild --no-preflight > /dev/null 2>&1 || return 1
+    T_READELF_NEEDED='libbelka-missing.so' \
+        t_belka __dc-rebuild --no-preflight > /dev/null 2>&1 || return 1
     [ -d "$T/prefix/store/foo/1.0-1/tree" ]
+}
+
+test_arch_preflight_glibc() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra gfoo 1.0-1 gfoo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "gfoo",\n]\n' | t_toml || return 1
+
+    if T_READELF_GLIBC=99.0 t_belka __dc-rebuild > /dev/null 2> "$T/err"; then
+        printf 'con glibc insuficiente rebuild deberia fallar\n' >&2
+        return 1
+    fi
+    grep -q 'requiere glibc >= 99.0' "$T/err" || return 1
+    [ ! -e "$T/xdg/belka/belka.lock" ]
 }
 
 test_arch_add_rm() {
@@ -3734,6 +3781,7 @@ t_run test_arch_abs_symlink_outside
 t_run test_arch_link_traversal
 t_run test_arch_desktop_symlink_skipped
 t_run test_arch_preflight_missing_lib
+t_run test_arch_preflight_glibc
 t_run test_arch_add_rm
 t_run test_arch_name_collision
 t_run test_arch_offline_reuse

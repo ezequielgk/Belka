@@ -3338,13 +3338,74 @@ belka_arch_extract() {
     return 0
 }
 
+# Version de glibc del sistema, sin ejecutar binarios del paquete.
+belka_arch_sys_glibc() {
+    _belka_arch_sg_v=$(getconf GNU_LIBC_VERSION 2>/dev/null |
+        awk '{ print $NF; exit }')
+    [ -n "$_belka_arch_sg_v" ] || return 1
+    printf '%s\n' "$_belka_arch_sg_v"
+}
+
+# Busca una libreria por SONAME en el arbol del paquete, en los arboles de
+# dependencias y en el sistema. No ejecuta binarios: usa el cache de ldconfig
+# y los directorios estandar.
+# Argumentos: soname tree [dirs-extra (una ruta por linea)]
+belka_arch_find_lib() {
+    _belka_arch_fl_name=$1
+    _belka_arch_fl_tree=$2
+    _belka_arch_fl_extra=${3:-}
+    if [ -n "$_belka_arch_fl_tree" ] &&
+       [ -n "$(find "$_belka_arch_fl_tree" -name "$_belka_arch_fl_name" \
+           -print 2>/dev/null | head -n 1)" ]; then
+        return 0
+    fi
+    if [ -n "$_belka_arch_fl_extra" ]; then
+        while IFS= read -r _belka_arch_fl_d; do
+            [ -n "$_belka_arch_fl_d" ] || continue
+            [ -e "$_belka_arch_fl_d/$_belka_arch_fl_name" ] && return 0
+        done <<EOF
+$_belka_arch_fl_extra
+EOF
+    fi
+    if [ "${BELKA_ARCH_LDCACHE_SET:-0}" -eq 0 ]; then
+        BELKA_ARCH_LDCACHE=$(ldconfig -p 2>/dev/null || :)
+        BELKA_ARCH_LDCACHE_SET=1
+    fi
+    if [ -n "$BELKA_ARCH_LDCACHE" ] &&
+       printf '%s\n' "$BELKA_ARCH_LDCACHE" |
+       awk -v n="$_belka_arch_fl_name" \
+           '$1 == n { f = 1; exit } END { exit(f ? 0 : 1) }'; then
+        return 0
+    fi
+    for _belka_arch_fl_d in /lib /lib64 /usr/lib /usr/lib64 \
+        /lib/*-linux-gnu /usr/lib/*-linux-gnu; do
+        [ -e "$_belka_arch_fl_d/$_belka_arch_fl_name" ] && return 0
+    done
+    case ${LD_LIBRARY_PATH:-} in
+        '') ;;
+        *)
+            _belka_arch_fl_oldifs=$IFS
+            IFS=:
+            for _belka_arch_fl_d in $LD_LIBRARY_PATH; do
+                IFS=$_belka_arch_fl_oldifs
+                [ -n "$_belka_arch_fl_d" ] || continue
+                [ -e "$_belka_arch_fl_d/$_belka_arch_fl_name" ] && return 0
+            done
+            IFS=$_belka_arch_fl_oldifs
+            ;;
+    esac
+    return 1
+}
+
 # Comprueba glibc y librerias faltantes antes de activar un paquete de Arch.
-# Argumentos: nombre tree bins(- o lista separada por comas)
+# Lee los NEEDED con readelf -d (no ejecuta el binario ni su interprete).
+# Argumentos: nombre tree bins(- o lista separada por comas) [dirs-deps]
 belka_arch_preflight() {
     [ "${BELKA_DC_NO_PREFLIGHT:-0}" -eq 1 ] && return 0
     _belka_arch_pf_name=$1
     _belka_arch_pf_tree=$2
     _belka_arch_pf_bins=$3
+    _belka_arch_pf_depdirs=${4:-}
     if [ -z "$_belka_arch_pf_bins" ] || [ "$_belka_arch_pf_bins" = - ]; then
         _belka_arch_pf_bins=$(belka_arch_tree_bins "$_belka_arch_pf_tree" 2>/dev/null) || return 0
     fi
@@ -3359,40 +3420,38 @@ belka_arch_preflight() {
     done
     IFS=$_belka_arch_pf_oldifs
 
-    if command -v readelf >/dev/null 2>&1; then
-        _belka_arch_pf_gf=$BELKA_TMPDIR/arch-glibc.$$
-        : > "$_belka_arch_pf_gf"
-        while IFS= read -r _belka_arch_pf_p; do
-            [ -n "$_belka_arch_pf_p" ] || continue
-            [ -f "$_belka_arch_pf_p" ] || continue
-            readelf -V "$_belka_arch_pf_p" 2>/dev/null |
-                grep -o 'GLIBC_[0-9][0-9.]*' 2>/dev/null |
-                sed 's/^GLIBC_//' >> "$_belka_arch_pf_gf" || :
-        done <<EOF
-$_belka_arch_pf_paths
-EOF
-        _belka_arch_pf_req=$(awk '
-            function gt(a, b,   na, nb, xa, xb, i, va, vb) {
-                na = split(a, xa, "."); nb = split(b, xb, ".")
-                for (i = 1; i <= na || i <= nb; i++) {
-                    va = (i <= na) ? xa[i] + 0 : 0
-                    vb = (i <= nb) ? xb[i] + 0 : 0
-                    if (va > vb) return 1
-                    if (va < vb) return 0
-                }
-                return 0
-            }
-            /^[0-9]+\.[0-9]/ { if (max == "" || gt($0, max)) max = $0 }
-            END { print max }' "$_belka_arch_pf_gf")
-        rm -f "$_belka_arch_pf_gf"
-    else
-        ui_warn "$_belka_arch_pf_name: readelf no está disponible; se omite la comprobación de glibc"
-        _belka_arch_pf_req=''
+    if ! command -v readelf >/dev/null 2>&1; then
+        ui_warn "$_belka_arch_pf_name: readelf no está disponible; se omiten las comprobaciones de glibc y librerías"
+        return 0
     fi
 
-    _belka_arch_pf_sys=$(ldd --version 2>/dev/null |
-        awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+\.[0-9]+/) { print $i; exit } }' |
-        head -n 1)
+    _belka_arch_pf_gf=$BELKA_TMPDIR/arch-glibc.$$
+    : > "$_belka_arch_pf_gf"
+    while IFS= read -r _belka_arch_pf_p; do
+        [ -n "$_belka_arch_pf_p" ] || continue
+        [ -f "$_belka_arch_pf_p" ] || continue
+        readelf -V "$_belka_arch_pf_p" 2>/dev/null |
+            grep -o 'GLIBC_[0-9][0-9.]*' 2>/dev/null |
+            sed 's/^GLIBC_//' >> "$_belka_arch_pf_gf" || :
+    done <<EOF
+$_belka_arch_pf_paths
+EOF
+    _belka_arch_pf_req=$(awk '
+        function gt(a, b,   na, nb, xa, xb, i, va, vb) {
+            na = split(a, xa, "."); nb = split(b, xb, ".")
+            for (i = 1; i <= na || i <= nb; i++) {
+                va = (i <= na) ? xa[i] + 0 : 0
+                vb = (i <= nb) ? xb[i] + 0 : 0
+                if (va > vb) return 1
+                if (va < vb) return 0
+            }
+            return 0
+        }
+        /^[0-9]+\.[0-9]/ { if (max == "" || gt($0, max)) max = $0 }
+        END { print max }' "$_belka_arch_pf_gf")
+    rm -f "$_belka_arch_pf_gf"
+
+    _belka_arch_pf_sys=$(belka_arch_sys_glibc 2>/dev/null) || _belka_arch_pf_sys=''
     if [ -n "$_belka_arch_pf_req" ] && [ -n "$_belka_arch_pf_sys" ]; then
         if awk -v a="$_belka_arch_pf_req" -v b="$_belka_arch_pf_sys" '
             function gt(a, b,   na, nb, xa, xb, i, va, vb) {
@@ -3411,28 +3470,30 @@ EOF
         fi
     fi
 
-    if command -v ldd >/dev/null 2>&1; then
-        _belka_arch_pf_missing=''
-        while IFS= read -r _belka_arch_pf_p; do
-            [ -n "$_belka_arch_pf_p" ] || continue
-            [ -f "$_belka_arch_pf_p" ] || continue
-            _belka_arch_pf_m=$(ldd "$_belka_arch_pf_p" 2>/dev/null |
-                awk '/not found/ { print $1 }')
-            [ -n "$_belka_arch_pf_m" ] &&
-                _belka_arch_pf_missing="$_belka_arch_pf_missing $_belka_arch_pf_m"
+    _belka_arch_pf_missing=''
+    while IFS= read -r _belka_arch_pf_p; do
+        [ -n "$_belka_arch_pf_p" ] || continue
+        [ -f "$_belka_arch_pf_p" ] || continue
+        _belka_arch_pf_needed=$(readelf -d "$_belka_arch_pf_p" 2>/dev/null |
+            sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+        while IFS= read -r _belka_arch_pf_n; do
+            [ -n "$_belka_arch_pf_n" ] || continue
+            belka_arch_find_lib "$_belka_arch_pf_n" "$_belka_arch_pf_tree" \
+                "$_belka_arch_pf_depdirs" && continue
+            _belka_arch_pf_missing="$_belka_arch_pf_missing $_belka_arch_pf_n"
         done <<EOF
+$_belka_arch_pf_needed
+EOF
+    done <<EOF
 $_belka_arch_pf_paths
 EOF
-        _belka_arch_pf_missing=$(printf '%s\n' "$_belka_arch_pf_missing" |
-            tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort -u | tr '\n' ' ')
-        if [ -n "$_belka_arch_pf_missing" ]; then
-            belka_log ERROR "$_belka_arch_pf_name: faltan librerías:$_belka_arch_pf_missing"
-            belka_log ERROR "[arch] todavía no instala dependencias (etapa A)"
-            belka_log ERROR "instalalas en el sistema o esperá la etapa B"
-            return $BELKA_EX_INSTALL
-        fi
-    else
-        ui_warn "$_belka_arch_pf_name: ldd no está disponible; se omite la comprobación de librerías"
+    _belka_arch_pf_missing=$(printf '%s\n' "$_belka_arch_pf_missing" |
+        tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort -u | tr '\n' ' ')
+    if [ -n "$_belka_arch_pf_missing" ]; then
+        belka_log ERROR "$_belka_arch_pf_name: faltan librerías:$_belka_arch_pf_missing"
+        belka_log ERROR "[arch] todavía no instala dependencias (etapa A)"
+        belka_log ERROR "instalalas en el sistema o esperá la etapa B"
+        return $BELKA_EX_INSTALL
     fi
     return 0
 }
