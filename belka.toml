@@ -131,6 +131,9 @@ packages = [
 ]
 # true: si el sistema ya tiene el paquete, no se instala (etapa B)
 prefer_system = true
+# Globs de dependencias que Belka nunca instala (se asumen del sistema).
+# La lista base (glibc, loader, pila gráfica, gtk/qt) ya viene incluida.
+# exclude = "libfoo* myspecialdep"
 
 # Arch con más control (todos los campos son opcionales)
 # [arch.neovim]
