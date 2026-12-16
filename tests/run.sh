@@ -41,7 +41,8 @@ t_sandbox() {
     [ -d "$_t_dir" ] || mkdir -p "$_t_dir"
     SBOXES="$SBOXES $_t_dir"
     mkdir -p "$_t_dir/home" "$_t_dir/xdg/belka" "$_t_dir/xdgdata" \
-        "$_t_dir/cache" "$_t_dir/tmp" "$_t_dir/fakebin" "$_t_dir/fakehttp"
+        "$_t_dir/cache" "$_t_dir/tmp" "$_t_dir/fakebin" "$_t_dir/fakehttp" \
+        "$_t_dir/syslib"
     : > "$_t_dir/fakehttp/map"
     cat > "$_t_dir/fakebin/curl" <<'EOF'
 #!/bin/sh
@@ -106,9 +107,19 @@ EOF
 [ -n "${FAKE_LDD_TRAP:-}" ] && printf 'ldd %s\n' "$*" >> "$FAKE_LDD_TRAP"
 printf '%s\n' 'ldd (GNU libc) 2.39'
 EOF
+    # ldconfig simulado: solo los sonames de FAKE_LDCONFIG estan en el sistema.
+    cat > "$_t_dir/fakebin/ldconfig" <<'EOF'
+#!/bin/sh
+[ "${1:-}" = "-p" ] || exit 0
+printf '%s\n' 'libc.so.6 (libc6,x86-64) => /lib/libc.so.6'
+for _l in ${FAKE_LDCONFIG:-}; do
+    printf '%s (libc6,x86-64) => /usr/lib/%s\n' "$_l" "$_l"
+done
+exit 0
+EOF
     chmod +x "$_t_dir/fakebin/curl" "$_t_dir/fakebin/wget" \
         "$_t_dir/fakebin/uname" "$_t_dir/fakebin/readelf" \
-        "$_t_dir/fakebin/ldd"
+        "$_t_dir/fakebin/ldd" "$_t_dir/fakebin/ldconfig"
     printf '%s\n' "$_t_dir"
 }
 
@@ -125,6 +136,11 @@ t_belka() {
         FAKE_READELF_GLIBC="${T_READELF_GLIBC:-}" \
         FAKE_LDD_TRAP="${T_LDD_TRAP:-}" \
         FAKE_LDD_MODE="${T_LDD_MODE:-}" \
+        FAKE_LDCONFIG="${T_LDCONFIG:-}" \
+        BELKA_ARCH_DEPS_MAX="${T_ARCH_DEPS_MAX:-}" \
+        BELKA_ARCH_DEPS_DEPTH="${T_ARCH_DEPS_DEPTH:-}" \
+        BELKA_ARCH_EXCLUDE="${T_ARCH_EXCLUDE:-}" \
+        BELKA_ARCH_SYS_LIBDIRS="$T/syslib" \
         BELKA_ARCH_VERIFY="${T_ARCH_VERIFY:-auto}" \
         BELKA_ARCH_MIRROR="${T_ARCH_MIRROR:-file://$T/mirror}" \
         "$BELKA_SH" "$BELKA_BIN" "$@"
@@ -233,8 +249,46 @@ t_arch_pkg() {
         printf '%%NAME%%\n%s\n\n' "$_t_ap_name"
         printf '%%VERSION%%\n%s\n\n' "$_t_ap_ver"
         printf '%%SHA256SUM%%\n%s\n\n' "$_t_ap_sha"
-        printf '%%DEPENDS%%\nglibc\n\n'
+        printf '%%DEPENDS%%\n%s\n\n' "${T_ARCH_DEPENDS:-glibc}"
     } > "$_t_ap_db/desc" || return 1
+}
+
+# Crea un paquete de Arch con librerias (sin binarios) y su entrada de indice.
+# Argumentos: mirror repo nombre version provides(coma) [depends(coma)]
+t_arch_lib() {
+    _t_al_mirror=$1
+    _t_al_repo=$2
+    _t_al_name=$3
+    _t_al_ver=$4
+    _t_al_provides=${5:-}
+    _t_al_depends=${6:-glibc}
+    command -v zstd >/dev/null 2>&1 || return 1
+    _t_al_src=$_t_al_mirror/.build/$_t_al_name
+    mkdir -p "$_t_al_src/usr/lib" || return 1
+    printf '%s\n' "$_t_al_provides" | tr ',' '\n' |
+        while IFS= read -r _t_al_so; do
+            [ -n "$_t_al_so" ] || continue
+            _t_al_so=${_t_al_so%%=*}
+            printf 'lib\n' > "$_t_al_src/usr/lib/$_t_al_so" || exit 1
+        done || return 1
+    _t_al_fn="$_t_al_name-$_t_al_ver-x86_64.pkg.tar.zst"
+    mkdir -p "$_t_al_mirror/$_t_al_repo/os/x86_64" || return 1
+    tar -cf "$_t_al_src.tar" -C "$_t_al_src" . || return 1
+    zstd -q -f "$_t_al_src.tar" \
+        -o "$_t_al_mirror/$_t_al_repo/os/x86_64/$_t_al_fn" || return 1
+    rm -f "$_t_al_src.tar"
+    _t_al_sha=$(t_sha "$_t_al_mirror/$_t_al_repo/os/x86_64/$_t_al_fn")
+    _t_al_db=$_t_al_mirror/.db/$_t_al_repo/$_t_al_name-$_t_al_ver
+    mkdir -p "$_t_al_db" || return 1
+    {
+        printf '%%FILENAME%%\n%s\n\n' "$_t_al_fn"
+        printf '%%NAME%%\n%s\n\n' "$_t_al_name"
+        printf '%%VERSION%%\n%s\n\n' "$_t_al_ver"
+        printf '%%SHA256SUM%%\n%s\n\n' "$_t_al_sha"
+        printf '%%DEPENDS%%\n%s\n\n' "$_t_al_depends"
+        [ -z "$_t_al_provides" ] ||
+            printf '%%PROVIDES%%\n%s\n\n' "$_t_al_provides" | tr ',' '\n'
+    } > "$_t_al_db/desc" || return 1
 }
 
 # Empaqueta las entradas de índice de un repo y deja <repo>.db en el mirror.
@@ -280,6 +334,18 @@ t_arch_db() {
     _t_ad_repo=$2
     mkdir -p "$_t_ad_mirror/.db/$_t_ad_repo" \
         "$_t_ad_mirror/$_t_ad_repo/os/x86_64" || return 1
+    # Los repos oficiales siempre existen. Para que core no quede vacio (el
+    # parser lo rechaza) se agrega un paquete inerte de relleno.
+    mkdir -p "$_t_ad_mirror/.db/core/coreplaceholder-1.0-1" \
+        "$_t_ad_mirror/core/os/x86_64" || return 1
+    {
+        printf '%%FILENAME%%\ncoreplaceholder-1.0-1-x86_64.pkg.tar.zst\n\n'
+        printf '%%NAME%%\ncoreplaceholder\n\n%%VERSION%%\n1.0-1\n\n'
+        printf '%%SHA256SUM%%\n%s\n\n' \
+            '0000000000000000000000000000000000000000000000000000000000000000'
+    } > "$_t_ad_mirror/.db/core/coreplaceholder-1.0-1/desc" || return 1
+    tar -czf "$_t_ad_mirror/core/os/x86_64/core.db" \
+        -C "$_t_ad_mirror/.db/core" . || return 1
     tar -czf "$_t_ad_mirror/$_t_ad_repo/os/x86_64/$_t_ad_repo.db" \
         -C "$_t_ad_mirror/.db/$_t_ad_repo" . || return 1
     # Cada .db nuevo invalida el índice cacheado del sandbox.
@@ -3571,8 +3637,8 @@ test_arch_preflight_missing_lib() {
     printf '[arch]\npackages = [\n  "foo",\n]\n' | t_toml || return 1
 
     if T_READELF_NEEDED='libbelka-missing.so' T_LDD_TRAP="$T/ldd-called" \
-        t_belka __dc-rebuild > /dev/null 2> "$T/err"; then
-        printf 'con librerias faltantes rebuild deberia fallar\n' >&2
+        t_belka __dc-rebuild --no-deps > /dev/null 2> "$T/err"; then
+        printf 'con librerias faltantes y --no-deps rebuild deberia fallar\n' >&2
         return 1
     fi
     grep -q 'faltan librerías' "$T/err" || return 1
@@ -3719,21 +3785,236 @@ test_arch_no_bins() {
     [ -d "$T/prefix/store/nobin/1.0-1/tree/usr/share/doc/nobin" ]
 }
 
-test_arch_deps_prefer_system_warn() {
+# --- Etapa B: dependencias de [arch] ----------------------------------------
+
+test_arch_deps_system_skipped() {
     t_arch_can || return 0
     T=$(t_sandbox)
-    t_arch_pkg "$T/mirror" extra sfoo 1.0-1 sfoo || return 1
+    T_ARCH_DEPENDS='glibc,libsys.so=1-64' \
+        t_arch_pkg "$T/mirror" extra sysfoo 1.0-1 sysfoo || return 1
+    t_arch_lib "$T/mirror" extra libsys 1.0-1 'libsys.so=1-64' \
+        'libsub.so=1-64' || return 1
+    t_arch_lib "$T/mirror" extra libsub 1.0-1 'libsub.so=1-64' glibc ||
+        return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "sysfoo",\n]\n' | t_toml || return 1
+
+    T_LDCONFIG='libsys.so' t_belka switch > /dev/null 2>&1 || return 1
+    [ -e "$T/prefix/current/bin/sysfoo" ] || return 1
+    # Lo que ya tiene el sistema no se instala y no se sigue su arbol.
+    if [ -d "$T/prefix/store/libsys" ] || [ -d "$T/prefix/store/libsub" ]; then
+        printf 'no se debe instalar una dependencia que ya esta en el sistema\n' >&2
+        return 1
+    fi
+    if grep -q '^libsys' "$T/xdg/belka/belka.lock"; then
+        printf 'el lock no debe incluir dependencias del sistema\n' >&2
+        return 1
+    fi
+    # Sin dependencias instaladas el enlace sigue siendo un symlink.
+    [ -L "$T/prefix/current/bin/sysfoo" ]
+}
+
+test_arch_deps_install_and_wrapper() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,libbelkadep.so=1-64' \
+        t_arch_pkg "$T/mirror" extra dfoo 1.0-1 dfoo || return 1
+    t_arch_lib "$T/mirror" extra belkadep 2.0-1 \
+        'libbelkadep.so=1-64' glibc || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "dfoo",\n]\n' | t_toml || return 1
+
+    t_belka switch > "$T/out" 2> "$T/err" || return 1
+    _dep_tree=$T/prefix/store/belkadep/2.0-1/tree
+    [ -f "$_dep_tree/usr/lib/libbelkadep.so" ] || return 1
+    grep -q "^belkadep$(printf '\t')2.0-1$(printf '\t')" \
+        "$T/xdg/belka/belka.lock" || return 1
+    grep -q 'dep de dfoo' "$T/out" || return 1
+    [ -x "$T/prefix/current/bin/dfoo" ] || return 1
+    if [ -L "$T/prefix/current/bin/dfoo" ]; then
+        printf 'con dependencias el lanzador debe ser un wrapper\n' >&2
+        return 1
+    fi
+    _link=$T/prefix/current/bin/dfoo
+    _libdir=$_dep_tree/usr/lib
+    _target=$T/prefix/store/dfoo/1.0-1/tree/usr/bin/dfoo
+    [ "$(sed -n '1p' "$_link")" = '#!/bin/sh' ] || return 1
+    t_line "$_link" "LD_LIBRARY_PATH='$_libdir'\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" ||
+        return 1
+    [ "$(sed -n '3p' "$_link")" = 'export LD_LIBRARY_PATH' ] || return 1
+    t_line "$_link" "exec '$_target' \"\$@\"" || return 1
+}
+
+test_arch_deps_chain() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,liba.so' \
+        t_arch_pkg "$T/mirror" extra cfoo 1.0-1 cfoo || return 1
+    t_arch_lib "$T/mirror" extra liba 1.1-1 'liba.so' 'libb.so' || return 1
+    t_arch_lib "$T/mirror" extra libb 2.2-1 'libb.so' glibc || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "cfoo",\n]\n' | t_toml || return 1
+
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -f "$T/prefix/store/liba/1.1-1/tree/usr/lib/liba.so" ] || return 1
+    [ -f "$T/prefix/store/libb/2.2-1/tree/usr/lib/libb.so" ] || return 1
+    _dirs="$T/prefix/store/liba/1.1-1/tree/usr/lib:$T/prefix/store/libb/2.2-1/tree/usr/lib"
+    _link=$T/prefix/current/bin/cfoo
+    t_line "$_link" "LD_LIBRARY_PATH='$_dirs'\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" ||
+        return 1
+}
+
+test_arch_deps_exclusion_abort() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,libGL.so.1' \
+        t_arch_pkg "$T/mirror" extra xfoo 1.0-1 xfoo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "xfoo",\n]\n' | t_toml || return 1
+
+    if t_belka switch > /dev/null 2> "$T/err"; then
+        printf 'una dependencia de exclusion faltante deberia abortar\n' >&2
+        return 1
+    fi
+    grep -q 'lista de exclusión' "$T/err" || return 1
+    [ ! -e "$T/xdg/belka/belka.lock" ] || return 1
+    [ ! -d "$T/prefix/store/xfoo" ]
+}
+
+test_arch_deps_exclude_config() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,libcustom.so.1' \
+        t_arch_pkg "$T/mirror" extra yfoo 1.0-1 yfoo || return 1
     t_arch_db "$T/mirror" extra || return 1
     {
-        printf '[arch]\npackages = [\n  "sfoo",\n]\n'
-        printf 'prefer_system = false\n'
-        printf '[arch.sfoo]\ndeps = "strict"\n'
+        printf '[arch]\npackages = [\n  "yfoo",\n]\n'
+        printf 'exclude = "libcustom*"\n'
     } | t_toml || return 1
 
+    # El glob configurado entra en la lista de exclusión: falta y aborta.
+    if t_belka switch > /dev/null 2> "$T/err"; then
+        printf 'un glob de [arch] exclude deberia abortar si falta\n' >&2
+        return 1
+    fi
+    grep -q 'libcustom.so.1' "$T/err" || return 1
+    grep -q 'lista de exclusión' "$T/err" || return 1
+
+    # El parser expone la clave normalizada.
+    t_belka __dc-dump | grep -qxF 'arch.exclude	libcustom*' || return 1
+}
+
+test_arch_deps_limit_abort() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,liba.so,libb.so' \
+        t_arch_pkg "$T/mirror" extra lfoo 1.0-1 lfoo || return 1
+    t_arch_lib "$T/mirror" extra liba 1.0-1 'liba.so' glibc || return 1
+    t_arch_lib "$T/mirror" extra libb 1.0-1 'libb.so' glibc || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "lfoo",\n]\n' | t_toml || return 1
+
+    if T_ARCH_DEPS_MAX=1 t_belka switch > /dev/null 2> "$T/err"; then
+        printf 'exceder el limite de dependencias deberia abortar\n' >&2
+        return 1
+    fi
+    grep -q 'más de 1 dependencias' "$T/err" || return 1
+    grep -q 'se traería:' "$T/err" || return 1
+    # Aborta antes de descargar nada.
+    [ ! -d "$T/prefix/store" ] || return 1
+    [ ! -e "$T/xdg/belka/belka.lock" ]
+}
+
+test_arch_deps_unresolved_warn_and_strict() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,belkaunres' \
+        t_arch_pkg "$T/mirror" extra ufoo 1.0-1 ufoo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "ufoo",\n]\n' | t_toml || return 1
+
     t_belka switch > /dev/null 2> "$T/err" || return 1
-    grep -q 'prefer_system = false se ignora' "$T/err" || return 1
-    grep -q 'deps distinto de auto se ignora' "$T/err" || return 1
-    [ -x "$T/prefix/current/bin/sfoo" ]
+    grep -q 'Belka no instala intérpretes ni programas de Arch: belkaunres' \
+        "$T/err" || return 1
+    [ -L "$T/prefix/current/bin/ufoo" ] || return 1
+
+    printf '[arch]\npackages = [\n  "ufoo",\n]\n[arch.ufoo]\ndeps = "strict"\n' |
+        t_toml || return 1
+    if t_belka switch > /dev/null 2> "$T/err2"; then
+        printf 'con deps strict una dependencia no resuelta deberia abortar\n' >&2
+        return 1
+    fi
+    grep -q 'dependencia no resuelta: belkaunres' "$T/err2" || return 1
+}
+
+test_arch_deps_prefer_system_false() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,libsys.so' \
+        t_arch_pkg "$T/mirror" extra pfoo 1.0-1 pfoo || return 1
+    t_arch_lib "$T/mirror" extra pkgsys 3.0-1 'libsys.so' glibc || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    {
+        printf '[arch]\npackages = [\n  "pfoo",\n]\n'
+        printf 'prefer_system = false\n'
+    } | t_toml || return 1
+
+    # Aunque el sistema tenga el soname, con false se instala desde Arch.
+    T_LDCONFIG='libsys.so' t_belka switch > /dev/null 2>&1 || return 1
+    [ -f "$T/prefix/store/pkgsys/3.0-1/tree/usr/lib/libsys.so" ] || return 1
+    grep -q "^pkgsys$(printf '\t')3.0-1" "$T/xdg/belka/belka.lock" || return 1
+    _link=$T/prefix/current/bin/pfoo
+    [ -f "$_link" ] && [ ! -L "$_link" ] || return 1
+    t_line "$_link" \
+        "LD_LIBRARY_PATH='$T/prefix/store/pkgsys/3.0-1/tree/usr/lib'\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" ||
+        return 1
+}
+
+test_arch_deps_rm_orphan() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,libbelkadep.so' \
+        t_arch_pkg "$T/mirror" extra ofoo 1.0-1 ofoo || return 1
+    t_arch_lib "$T/mirror" extra belkadep 2.0-1 'libbelkadep.so' glibc ||
+        return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "ofoo",\n]\n' | t_toml || return 1
+
+    t_belka switch > /dev/null 2>&1 || return 1
+    grep -q "^belkadep$(printf '\t')" "$T/xdg/belka/belka.lock" || return 1
+
+    # Al quitar el unico paquete que la usaba, la dependencia sale de la
+    # generacion y del lock; el store lo limpiara 'belka gc' (pendiente).
+    printf '[arch]\npackages = [\n]\n' | t_toml || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+    if grep -q "^belkadep$(printf '\t')" "$T/xdg/belka/belka.lock"; then
+        printf 'la dependencia huerfana debe salir del lock\n' >&2
+        return 1
+    fi
+    [ ! -e "$T/prefix/current/bin/ofoo" ] || return 1
+    [ -d "$T/prefix/store/belkadep/2.0-1/tree" ]
+}
+
+test_arch_deps_no_deps() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,libbelkadep.so' \
+        t_arch_pkg "$T/mirror" extra nfoo 1.0-1 nfoo || return 1
+    t_arch_lib "$T/mirror" extra belkadep 2.0-1 'libbelkadep.so' glibc ||
+        return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "nfoo",\n]\n' | t_toml || return 1
+
+    t_belka switch --no-deps > /dev/null 2>&1 || return 1
+    if [ -d "$T/prefix/store/belkadep" ]; then
+        printf '%s\n' '--no-deps no debe instalar dependencias' >&2
+        return 1
+    fi
+    if grep -q '^belkadep' "$T/xdg/belka/belka.lock"; then
+        printf '%s\n' '--no-deps no debe fijar dependencias en el lock' >&2
+        return 1
+    fi
+    [ -L "$T/prefix/current/bin/nfoo" ]
 }
 
 test_arch_update_diff_rollback() {
@@ -3884,7 +4165,16 @@ t_run test_arch_add_rm
 t_run test_arch_name_collision
 t_run test_arch_offline_reuse
 t_run test_arch_no_bins
-t_run test_arch_deps_prefer_system_warn
+t_run test_arch_deps_system_skipped
+t_run test_arch_deps_install_and_wrapper
+t_run test_arch_deps_chain
+t_run test_arch_deps_exclusion_abort
+t_run test_arch_deps_exclude_config
+t_run test_arch_deps_limit_abort
+t_run test_arch_deps_unresolved_warn_and_strict
+t_run test_arch_deps_prefer_system_false
+t_run test_arch_deps_rm_orphan
+t_run test_arch_deps_no_deps
 t_run test_arch_update_diff_rollback
 t_run test_arch_rollback_epoch
 
