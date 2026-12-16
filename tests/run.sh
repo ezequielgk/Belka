@@ -3814,6 +3814,38 @@ test_arch_deps_system_skipped() {
     [ -L "$T/prefix/current/bin/sysfoo" ]
 }
 
+test_arch_deps_versioned_provides() {
+    t_arch_can || return 0
+    # El sistema tiene libnettlish.so.8; el provide de Arch es 9-64. No alcanza.
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,nettlish' \
+        t_arch_pkg "$T/mirror" extra vfoo 1.0-1 vfoo || return 1
+    t_arch_lib "$T/mirror" extra nettlish 9.0-1 'libnettlish.so=9-64' \
+        glibc || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "vfoo",\n]\n' | t_toml || return 1
+    T_LDCONFIG='libnettlish.so.8' t_belka switch > /dev/null 2>&1 || return 1
+    [ -f "$T/prefix/store/nettlish/9.0-1/tree/usr/lib/libnettlish.so" ] ||
+        return 1
+    grep -q "^nettlish$(printf '\t')9.0-1" "$T/xdg/belka/belka.lock" ||
+        return 1
+
+    # Con el soname ABI exacto (.so.9) el sistema si satisface el provide.
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,nettlish' \
+        t_arch_pkg "$T/mirror" extra vfoo 1.0-1 vfoo || return 1
+    t_arch_lib "$T/mirror" extra nettlish 9.0-1 'libnettlish.so=9-64' \
+        glibc || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "vfoo",\n]\n' | t_toml || return 1
+    T_LDCONFIG='libnettlish.so.9' t_belka switch > /dev/null 2>&1 || return 1
+    if [ -d "$T/prefix/store/nettlish" ]; then
+        printf 'el provides .so.9 no debe instalarse si el sistema lo tiene\n' >&2
+        return 1
+    fi
+    [ -L "$T/prefix/current/bin/vfoo" ]
+}
+
 test_arch_deps_install_and_wrapper() {
     t_arch_can || return 0
     T=$(t_sandbox)
@@ -4166,6 +4198,7 @@ t_run test_arch_name_collision
 t_run test_arch_offline_reuse
 t_run test_arch_no_bins
 t_run test_arch_deps_system_skipped
+t_run test_arch_deps_versioned_provides
 t_run test_arch_deps_install_and_wrapper
 t_run test_arch_deps_chain
 t_run test_arch_deps_exclusion_abort

@@ -3627,13 +3627,29 @@ belka_arch_is_soname() {
     return 1
 }
 
-# Lista de sonames de un campo %PROVIDES% (sin la version).
+# Lista de sonames concretos de un campo %PROVIDES% (con la version ABI).
+# Arch publica "libfoo.so=9-64" para el SONAME "libfoo.so.9"; si no hay
+# version se usa el nombre tal cual.
 belka_arch_provides_libs() {
-    printf '%s\n' "$1" | tr ',' '\n' | sed 's/=.*$//' |
+    printf '%s\n' "$1" | tr ',' '\n' |
         while IFS= read -r _belka_arch_pl; do
-            case $_belka_arch_pl in
-                *.so|*.so.*) printf '%s\n' "$_belka_arch_pl" ;;
+            [ -n "$_belka_arch_pl" ] || continue
+            _belka_arch_pl_name=${_belka_arch_pl%%=*}
+            case $_belka_arch_pl_name in
+                *.so|*.so.*) ;;
+                *) continue ;;
             esac
+            case $_belka_arch_pl in
+                *=*)
+                    _belka_arch_pl_ver=${_belka_arch_pl#*=}
+                    _belka_arch_pl_ver=${_belka_arch_pl_ver%%-*}
+                    case $_belka_arch_pl_ver in
+                        ''|*[!0-9]*) ;;
+                        *) _belka_arch_pl_name=$_belka_arch_pl_name.$_belka_arch_pl_ver ;;
+                    esac
+                    ;;
+            esac
+            printf '%s\n' "$_belka_arch_pl_name"
         done | LC_ALL=C sort -u
 }
 
@@ -3740,8 +3756,19 @@ belka_arch_provider_for_soname() {
                 n = split($6, p, ",")
                 for (i = 1; i <= n; i++) {
                     q = p[i]
-                    sub(/=.*/, "", q)
-                    if (q == s) { print $1; exit }
+                    v = ""
+                    if (index(q, "=")) {
+                        v = substr(q, index(q, "=") + 1)
+                        q = substr(q, 1, index(q, "=") - 1)
+                        sub(/-.*/, "", v)
+                    }
+                    cand = q
+                    if (v ~ /^[0-9]+$/) cand = q "." v
+                    if (cand == s || q == s) { print $1; exit }
+                    if (s ~ /\.so$/ &&
+                        substr(cand, 1, length(s) + 1) == s ".") {
+                        print $1; exit
+                    }
                 }
             }' "$(belka_arch_index_tsv "$_belka_arch_pfs_r")")
         [ -n "$_belka_arch_pfs_n" ] || continue
