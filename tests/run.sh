@@ -41,7 +41,8 @@ t_sandbox() {
     [ -d "$_t_dir" ] || mkdir -p "$_t_dir"
     SBOXES="$SBOXES $_t_dir"
     mkdir -p "$_t_dir/home" "$_t_dir/xdg/belka" "$_t_dir/xdgdata" \
-        "$_t_dir/cache" "$_t_dir/tmp" "$_t_dir/fakebin" "$_t_dir/fakehttp"
+        "$_t_dir/cache" "$_t_dir/tmp" "$_t_dir/fakebin" "$_t_dir/fakehttp" \
+        "$_t_dir/syslib"
     : > "$_t_dir/fakehttp/map"
     cat > "$_t_dir/fakebin/curl" <<'EOF'
 #!/bin/sh
@@ -77,12 +78,48 @@ else
     exec /usr/bin/uname "$@"
 fi
 EOF
+    cat > "$_t_dir/fakebin/readelf" <<'EOF'
+#!/bin/sh
+_v=0
+_d=0
+for _a in "$@"; do
+    case $_a in
+        -V) _v=1 ;;
+        -d) _d=1 ;;
+    esac
+done
+if [ "$_v" = 1 ]; then
+    [ -n "${FAKE_READELF_GLIBC:-}" ] &&
+        printf '  0x0000:   Name: GLIBC_%s\n' "$FAKE_READELF_GLIBC"
+    exit 0
+fi
+if [ "$_d" = 1 ]; then
+    for _n in ${FAKE_READELF_NEEDED:-}; do
+        printf ' 0x0000000000000001 (NEEDED)             Shared library: [%s]\n' "$_n"
+    done
+    exit 0
+fi
+exit 0
+EOF
+    # ldd no debe ejecutarse sobre binarios de paquetes (puede correr su interprete).
     cat > "$_t_dir/fakebin/ldd" <<'EOF'
 #!/bin/sh
+[ -n "${FAKE_LDD_TRAP:-}" ] && printf 'ldd %s\n' "$*" >> "$FAKE_LDD_TRAP"
 printf '%s\n' 'ldd (GNU libc) 2.39'
 EOF
+    # ldconfig simulado: solo los sonames de FAKE_LDCONFIG estan en el sistema.
+    cat > "$_t_dir/fakebin/ldconfig" <<'EOF'
+#!/bin/sh
+[ "${1:-}" = "-p" ] || exit 0
+printf '%s\n' 'libc.so.6 (libc6,x86-64) => /lib/libc.so.6'
+for _l in ${FAKE_LDCONFIG:-}; do
+    printf '%s (libc6,x86-64) => /usr/lib/%s\n' "$_l" "$_l"
+done
+exit 0
+EOF
     chmod +x "$_t_dir/fakebin/curl" "$_t_dir/fakebin/wget" \
-        "$_t_dir/fakebin/uname" "$_t_dir/fakebin/ldd"
+        "$_t_dir/fakebin/uname" "$_t_dir/fakebin/readelf" \
+        "$_t_dir/fakebin/ldd" "$_t_dir/fakebin/ldconfig"
     printf '%s\n' "$_t_dir"
 }
 
@@ -94,6 +131,18 @@ t_belka() {
         BELKA_CACHE_DIR="$T/cache" FAKEHTTP_DIR="$T/fakehttp" \
         BELKA_INDEX_URL="${T_INDEX_URL:-}" \
         BELKA_COLOR="${T_COLOR:-never}" \
+        FAKE_UNAME_M="${T_UNAME_M:-x86_64}" \
+        FAKE_READELF_NEEDED="${T_READELF_NEEDED:-}" \
+        FAKE_READELF_GLIBC="${T_READELF_GLIBC:-}" \
+        FAKE_LDD_TRAP="${T_LDD_TRAP:-}" \
+        FAKE_LDD_MODE="${T_LDD_MODE:-}" \
+        FAKE_LDCONFIG="${T_LDCONFIG:-}" \
+        BELKA_ARCH_DEPS_MAX="${T_ARCH_DEPS_MAX:-}" \
+        BELKA_ARCH_DEPS_DEPTH="${T_ARCH_DEPS_DEPTH:-}" \
+        BELKA_ARCH_EXCLUDE="${T_ARCH_EXCLUDE:-}" \
+        BELKA_ARCH_SYS_LIBDIRS="$T/syslib" \
+        BELKA_ARCH_VERIFY="${T_ARCH_VERIFY:-auto}" \
+        BELKA_ARCH_MIRROR="${T_ARCH_MIRROR:-file://$T/mirror}" \
         "$BELKA_SH" "$BELKA_BIN" "$@"
 }
 
@@ -164,6 +213,148 @@ t_tar_moz() {
 
 t_sha() {
     sha256sum "$1" | awk '{print $1}'
+}
+
+# Crea un paquete Arch (.pkg.tar.zst) y su entrada de índice en un mirror local.
+# Argumentos: mirror repo nombre version [bin...]
+# El primer bin genera un .desktop Exec=/usr/bin/<bin>.
+t_arch_pkg() {
+    _t_ap_mirror=$1
+    _t_ap_repo=$2
+    _t_ap_name=$3
+    _t_ap_ver=$4
+    shift 4
+    [ $# -ge 1 ] || return 1
+    command -v zstd >/dev/null 2>&1 || return 1
+    _t_ap_src=$_t_ap_mirror/.build/$_t_ap_name
+    mkdir -p "$_t_ap_src/usr/bin" "$_t_ap_src/usr/share/applications" || return 1
+    for _t_ap_b in "$@"; do
+        printf '#!/bin/sh\nexit 0\n' > "$_t_ap_src/usr/bin/$_t_ap_b" || return 1
+        chmod +x "$_t_ap_src/usr/bin/$_t_ap_b" || return 1
+    done
+    printf '[Desktop Entry]\nType=Application\nName=%s\nExec=/usr/bin/%s\nIcon=%s\n' \
+        "$_t_ap_name" "$1" "$_t_ap_name" \
+        > "$_t_ap_src/usr/share/applications/$_t_ap_name.desktop" || return 1
+    _t_ap_fn="$_t_ap_name-$_t_ap_ver-x86_64.pkg.tar.zst"
+    mkdir -p "$_t_ap_mirror/$_t_ap_repo/os/x86_64" || return 1
+    tar -cf "$_t_ap_src.tar" -C "$_t_ap_src" . || return 1
+    zstd -q -f "$_t_ap_src.tar" \
+        -o "$_t_ap_mirror/$_t_ap_repo/os/x86_64/$_t_ap_fn" || return 1
+    rm -f "$_t_ap_src.tar"
+    _t_ap_sha=$(t_sha "$_t_ap_mirror/$_t_ap_repo/os/x86_64/$_t_ap_fn")
+    _t_ap_db=$_t_ap_mirror/.db/$_t_ap_repo/$_t_ap_name-$_t_ap_ver
+    mkdir -p "$_t_ap_db" || return 1
+    {
+        printf '%%FILENAME%%\n%s\n\n' "$_t_ap_fn"
+        printf '%%NAME%%\n%s\n\n' "$_t_ap_name"
+        printf '%%VERSION%%\n%s\n\n' "$_t_ap_ver"
+        printf '%%SHA256SUM%%\n%s\n\n' "$_t_ap_sha"
+        printf '%%DEPENDS%%\n%s\n\n' "${T_ARCH_DEPENDS:-glibc}"
+    } > "$_t_ap_db/desc" || return 1
+}
+
+# Crea un paquete de Arch con librerias (sin binarios) y su entrada de indice.
+# Argumentos: mirror repo nombre version provides(coma) [depends(coma)]
+t_arch_lib() {
+    _t_al_mirror=$1
+    _t_al_repo=$2
+    _t_al_name=$3
+    _t_al_ver=$4
+    _t_al_provides=${5:-}
+    _t_al_depends=${6:-glibc}
+    command -v zstd >/dev/null 2>&1 || return 1
+    _t_al_src=$_t_al_mirror/.build/$_t_al_name
+    mkdir -p "$_t_al_src/usr/lib" || return 1
+    printf '%s\n' "$_t_al_provides" | tr ',' '\n' |
+        while IFS= read -r _t_al_so; do
+            [ -n "$_t_al_so" ] || continue
+            _t_al_so=${_t_al_so%%=*}
+            printf 'lib\n' > "$_t_al_src/usr/lib/$_t_al_so" || exit 1
+        done || return 1
+    _t_al_fn="$_t_al_name-$_t_al_ver-x86_64.pkg.tar.zst"
+    mkdir -p "$_t_al_mirror/$_t_al_repo/os/x86_64" || return 1
+    tar -cf "$_t_al_src.tar" -C "$_t_al_src" . || return 1
+    zstd -q -f "$_t_al_src.tar" \
+        -o "$_t_al_mirror/$_t_al_repo/os/x86_64/$_t_al_fn" || return 1
+    rm -f "$_t_al_src.tar"
+    _t_al_sha=$(t_sha "$_t_al_mirror/$_t_al_repo/os/x86_64/$_t_al_fn")
+    _t_al_db=$_t_al_mirror/.db/$_t_al_repo/$_t_al_name-$_t_al_ver
+    mkdir -p "$_t_al_db" || return 1
+    {
+        printf '%%FILENAME%%\n%s\n\n' "$_t_al_fn"
+        printf '%%NAME%%\n%s\n\n' "$_t_al_name"
+        printf '%%VERSION%%\n%s\n\n' "$_t_al_ver"
+        printf '%%SHA256SUM%%\n%s\n\n' "$_t_al_sha"
+        printf '%%DEPENDS%%\n%s\n\n' "$_t_al_depends"
+        [ -z "$_t_al_provides" ] ||
+            printf '%%PROVIDES%%\n%s\n\n' "$_t_al_provides" | tr ',' '\n'
+    } > "$_t_al_db/desc" || return 1
+}
+
+# Empaqueta las entradas de índice de un repo y deja <repo>.db en el mirror.
+# Argumentos: mirror repo
+# Publica un arbol ya armado como paquete zst en el mirror y su desc.
+# Argumentos: mirror repo nombre version dir-fuente
+t_arch_publish() {
+    _t_pb_mirror=$1
+    _t_pb_repo=$2
+    _t_pb_name=$3
+    _t_pb_ver=$4
+    _t_pb_src=$5
+    command -v zstd >/dev/null 2>&1 || return 1
+    _t_pb_fn="$_t_pb_name-$_t_pb_ver-x86_64.pkg.tar.zst"
+    mkdir -p "$_t_pb_mirror/$_t_pb_repo/os/x86_64" || return 1
+    tar -cf "$_t_pb_src.tar" -C "$_t_pb_src" . || return 1
+    zstd -q -f "$_t_pb_src.tar" \
+        -o "$_t_pb_mirror/$_t_pb_repo/os/x86_64/$_t_pb_fn" || return 1
+    rm -f "$_t_pb_src.tar"
+    _t_pb_sha=$(t_sha "$_t_pb_mirror/$_t_pb_repo/os/x86_64/$_t_pb_fn")
+    _t_pb_db=$_t_pb_mirror/.db/$_t_pb_repo/$_t_pb_name-$_t_pb_ver
+    mkdir -p "$_t_pb_db" || return 1
+    {
+        printf '%%FILENAME%%\n%s\n\n' "$_t_pb_fn"
+        printf '%%NAME%%\n%s\n\n' "$_t_pb_name"
+        printf '%%VERSION%%\n%s\n\n' "$_t_pb_ver"
+        printf '%%SHA256SUM%%\n%s\n\n' "$_t_pb_sha"
+        printf '%%DEPENDS%%\nglibc\n\n'
+    } > "$_t_pb_db/desc" || return 1
+}
+
+# Lista los enlaces absolutos bajo un arbol (deberia quedar vacio en el store).
+t_abs_links() {
+    find "$1" -type l -print 2>/dev/null | while IFS= read -r _t_al; do
+        case $(readlink "$_t_al" 2>/dev/null) in
+            /*) printf '%s\n' "$_t_al" ;;
+        esac
+    done
+}
+
+t_arch_db() {
+    _t_ad_mirror=$1
+    _t_ad_repo=$2
+    mkdir -p "$_t_ad_mirror/.db/$_t_ad_repo" \
+        "$_t_ad_mirror/$_t_ad_repo/os/x86_64" || return 1
+    # Los repos oficiales siempre existen. Para que core no quede vacio (el
+    # parser lo rechaza) se agrega un paquete inerte de relleno.
+    mkdir -p "$_t_ad_mirror/.db/core/coreplaceholder-1.0-1" \
+        "$_t_ad_mirror/core/os/x86_64" || return 1
+    {
+        printf '%%FILENAME%%\ncoreplaceholder-1.0-1-x86_64.pkg.tar.zst\n\n'
+        printf '%%NAME%%\ncoreplaceholder\n\n%%VERSION%%\n1.0-1\n\n'
+        printf '%%SHA256SUM%%\n%s\n\n' \
+            '0000000000000000000000000000000000000000000000000000000000000000'
+    } > "$_t_ad_mirror/.db/core/coreplaceholder-1.0-1/desc" || return 1
+    tar -czf "$_t_ad_mirror/core/os/x86_64/core.db" \
+        -C "$_t_ad_mirror/.db/core" . || return 1
+    tar -czf "$_t_ad_mirror/$_t_ad_repo/os/x86_64/$_t_ad_repo.db" \
+        -C "$_t_ad_mirror/.db/$_t_ad_repo" . || return 1
+    # Cada .db nuevo invalida el índice cacheado del sandbox.
+    rm -rf "$T/cache/dc/arch"
+}
+
+# Los tests de [arch] necesitan zstd para armar los paquetes.
+t_arch_can() {
+    command -v zstd >/dev/null 2>&1
 }
 
 t_line() {
@@ -3082,6 +3273,1154 @@ t_run test_gen_prune
 t_run test_gen_previous
 t_run test_gen_errors
 t_run test_gen_origin
+# --------------------------------------------------------------------------
+# 12) Paquetes de Arch ([arch], etapa A)
+# --------------------------------------------------------------------------
+
+test_arch_switch_basic() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra foo 1.0-1 foo bar || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "extra/foo",\n]\n' | t_toml || return 1
+
+    t_belka switch > "$T/out" 2> "$T/err" || return 1
+    _tree=$T/prefix/store/foo/1.0-1/tree
+    [ -x "$_tree/usr/bin/foo" ] || return 1
+    [ ! -e "$_tree/bin" ] || return 1
+    [ ! -e "$_tree/.PKGINFO" ] || return 1
+    [ -L "$T/prefix/generations/1/bin/bar" ] || return 1
+    [ -L "$T/prefix/bin/foo" ] || return 1
+    _sha=$(t_sha "$T/mirror/extra/os/x86_64/foo-1.0-1-x86_64.pkg.tar.zst")
+    t_line "$T/xdg/belka/belka.lock" \
+        "$(printf 'foo\t1.0-1\t%s\tfile://%s/mirror/extra/os/x86_64/foo-1.0-1-x86_64.pkg.tar.zst' "$_sha" "$T")" || return 1
+    t_line "$T/state/foo/.origin" "$(printf 'kind\tarch')" || return 1
+    t_line "$T/state/foo/.origin" "$(printf 'source\tarch:extra')" || return 1
+    _desk=$T/prefix/generations/1/applications/belka-foo.desktop
+    [ -f "$_desk" ] || return 1
+    t_line "$_desk" "Exec=$T/prefix/bin/foo" || return 1
+    t_line "$_desk" "Name=foo" || return 1
+}
+
+test_arch_fixed_version() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra foo 1.0-1 foo || return 1
+    t_arch_pkg "$T/mirror" extra foo 2.0-1 foo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    {
+        printf '[arch]\npackages = [\n  "extra/foo",\n]\n'
+        printf '[arch.foo]\nversion = "1.0-1"\n'
+    } | t_toml || return 1
+
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -d "$T/prefix/store/foo/1.0-1/tree" ] || return 1
+    if [ -e "$T/prefix/store/foo/2.0-1" ]; then
+        printf 'no deberia instalarse la 2.0-1\n' >&2
+        return 1
+    fi
+
+    {
+        printf '[arch]\npackages = [\n  "extra/foo",\n]\n'
+        printf '[arch.foo]\nversion = "9.9-1"\n'
+    } | t_toml || return 1
+    if t_belka __dc-rebuild > /dev/null 2> "$T/err"; then
+        printf 'una version inexistente deberia fallar\n' >&2
+        return 1
+    fi
+    grep -q 'no está en los repos de Arch' "$T/err"
+}
+
+test_arch_repo_auto() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra dummy 1.0-1 dummy || return 1
+    t_arch_pkg "$T/mirror" core foo 1.0-1 foo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    t_arch_db "$T/mirror" core || return 1
+    printf '[arch]\npackages = [\n  "foo",\n]\n' | t_toml || return 1
+
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -d "$T/prefix/store/foo/1.0-1/tree" ] || return 1
+    t_line "$T/state/foo/.origin" "$(printf 'source\tarch:core')" || return 1
+}
+
+test_arch_unsupported_machine() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra foo 1.0-1 foo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "foo",\n]\n' | t_toml || return 1
+
+    if T_UNAME_M=aarch64 t_belka switch > /dev/null 2> "$T/err"; then
+        printf 'aarch64 deberia rechazarse\n' >&2
+        return 1
+    fi
+    grep -q 'solo están disponibles para x86_64' "$T/err" || return 1
+    [ ! -e "$T/prefix/store/foo" ]
+}
+
+test_arch_hash_mismatch() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra foo 1.0-1 foo || return 1
+    _desc=$T/mirror/.db/extra/foo-1.0-1/desc
+    _real=$(sed -n '/^%SHA256SUM%$/{n;p;}' "$_desc")
+    sed "s/^$_real$/$SHA_A/" "$_desc" > "$_desc.tmp" && mv "$_desc.tmp" "$_desc" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "foo",\n]\n' | t_toml || return 1
+
+    if t_belka __dc-rebuild > /dev/null 2> "$T/err"; then
+        printf 'un sha256 que no coincide deberia fallar\n' >&2
+        return 1
+    fi
+    grep -q 'sha256 no coincide' "$T/err" || return 1
+    if [ -e "$T/prefix/store/foo/1.0-1/tree" ] || [ -e "$T/xdg/belka/belka.lock" ]; then
+        printf 'no se deberia crear store ni lock si falla el sha\n' >&2
+        return 1
+    fi
+}
+
+test_arch_epoch() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra zlib 1:1.4-1 zlib || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "zlib",\n]\n' | t_toml || return 1
+
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -x "$T/prefix/store/zlib/1_c1.4-1/tree/usr/bin/zlib" ] || return 1
+    if find "$T/prefix" | grep -q ':'; then
+        printf 'las rutas del store no pueden tener dos puntos\n' >&2
+        return 1
+    fi
+    t_line "$T/xdg/belka/belka.lock" \
+        "$(printf 'zlib\t1:1.4-1\t%s\tfile://%s/mirror/extra/os/x86_64/zlib-1:1.4-1-x86_64.pkg.tar.zst' "$(t_sha "$T/mirror/extra/os/x86_64/zlib-1:1.4-1-x86_64.pkg.tar.zst")" "$T")" || return 1
+    t_line "$T/state/zlib/.origin" "$(printf 'version\t1:1.4-1')" || return 1
+
+    # El lock reutiliza la version con epoch sin volver a normalizarla.
+    t_belka __dc-rebuild > /dev/null 2>&1 || return 1
+    [ "$(readlink "$T/prefix/current")" = generations/1 ] || return 1
+}
+
+test_arch_install_script_not_executed() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/inst
+    mkdir -p "$_src/usr/bin" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$_src/usr/bin/inst" || return 1
+    chmod +x "$_src/usr/bin/inst" || return 1
+    printf '#!/bin/sh\ntouch "%s/marker"\n' "$T" > "$_src/.INSTALL" || return 1
+    chmod +x "$_src/.INSTALL" || return 1
+    mkdir -p "$T/mirror/extra/os/x86_64" || return 1
+    tar -cf "$_src.tar" -C "$_src" . || return 1
+    zstd -q -f "$_src.tar" \
+        -o "$T/mirror/extra/os/x86_64/inst-1.0-1-x86_64.pkg.tar.zst" || return 1
+    _sha=$(t_sha "$T/mirror/extra/os/x86_64/inst-1.0-1-x86_64.pkg.tar.zst")
+    mkdir -p "$T/mirror/.db/extra/inst-1.0-1" || return 1
+    {
+        printf '%%FILENAME%%\ninst-1.0-1-x86_64.pkg.tar.zst\n\n'
+        printf '%%NAME%%\ninst\n\n%%VERSION%%\n1.0-1\n\n'
+        printf '%%SHA256SUM%%\n%s\n\n' "$_sha"
+    } > "$T/mirror/.db/extra/inst-1.0-1/desc" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "inst",\n]\n' | t_toml || return 1
+
+    t_belka __dc-rebuild > /dev/null 2> "$T/err" || return 1
+    grep -q 'no ejecuta scripts de instalación' "$T/err" || return 1
+    if [ -e "$T/marker" ]; then
+        printf '.INSTALL no se debe ejecutar\n' >&2
+        return 1
+    fi
+    [ ! -e "$T/prefix/store/inst/1.0-1/tree/.INSTALL" ]
+}
+
+test_arch_unsafe_symlink_rejected() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/evil
+    mkdir -p "$_src/usr/bin" || return 1
+    ln -s ../../../../etc/passwd "$_src/usr/bin/evil" || return 1
+    mkdir -p "$T/mirror/extra/os/x86_64" || return 1
+    tar -cf "$_src.tar" -C "$_src" . || return 1
+    zstd -q -f "$_src.tar" \
+        -o "$T/mirror/extra/os/x86_64/evil-1.0-1-x86_64.pkg.tar.zst" || return 1
+    _sha=$(t_sha "$T/mirror/extra/os/x86_64/evil-1.0-1-x86_64.pkg.tar.zst")
+    mkdir -p "$T/mirror/.db/extra/evil-1.0-1" || return 1
+    {
+        printf '%%FILENAME%%\nevil-1.0-1-x86_64.pkg.tar.zst\n\n'
+        printf '%%NAME%%\nevil\n\n%%VERSION%%\n1.0-1\n\n'
+        printf '%%SHA256SUM%%\n%s\n\n' "$_sha"
+    } > "$T/mirror/.db/extra/evil-1.0-1/desc" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "evil",\n]\n' | t_toml || return 1
+
+    if t_belka __dc-rebuild > /dev/null 2> "$T/err"; then
+        printf 'un enlace que escapa del paquete deberia rechazarse\n' >&2
+        return 1
+    fi
+    grep -q 'enlaces inseguros' "$T/err" || return 1
+    [ ! -e "$T/prefix/store/evil/1.0-1/tree" ]
+}
+
+test_arch_abs_symlink_internal() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/links
+    mkdir -p "$_src/usr/lib" "$_src/usr/bin" || return 1
+    printf 'lib\n' > "$_src/usr/lib/libfoo.so.1" || return 1
+    ln -s /usr/lib/libfoo.so.1 "$_src/usr/lib/libfoo.so" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$_src/usr/bin/links" || return 1
+    chmod +x "$_src/usr/bin/links" || return 1
+    t_arch_publish "$T/mirror" extra links 1.0-1 "$_src" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "links",\n]\n' | t_toml || return 1
+
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    _tree=$T/prefix/store/links/1.0-1/tree
+    [ "$(readlink "$_tree/usr/lib/libfoo.so")" = libfoo.so.1 ] || return 1
+    [ -f "$_tree/usr/lib/libfoo.so" ] || return 1
+    if [ -n "$(t_abs_links "$T/prefix")" ]; then
+        printf 'quedaron enlaces absolutos en el store\n' >&2
+        return 1
+    fi
+}
+
+test_arch_abs_symlink_outside() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/alias
+    mkdir -p "$_src/usr/bin" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$_src/usr/bin/alias" || return 1
+    chmod +x "$_src/usr/bin/alias" || return 1
+    ln -s /usr/bin/sh "$_src/usr/bin/shlink" || return 1
+    t_arch_publish "$T/mirror" extra alias 1.0-1 "$_src" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "alias",\n]\n' | t_toml || return 1
+
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    grep -q 'enlace absoluto sin destino' "$T/err" || return 1
+    _tree=$T/prefix/store/alias/1.0-1/tree
+    [ ! -e "$_tree/usr/bin/shlink" ] || [ ! -L "$_tree/usr/bin/shlink" ] || return 1
+    [ -x "$T/prefix/current/bin/alias" ] || return 1
+    [ -z "$(t_abs_links "$T/prefix")" ]
+}
+
+test_arch_link_traversal() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    # Relativo que escapa: se rechaza al inspeccionar el tar.
+    _src=$T/mirror/.build/evilrel
+    mkdir -p "$_src/usr/share" "$_src/usr/bin" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$_src/usr/bin/evilrel" || return 1
+    chmod +x "$_src/usr/bin/evilrel" || return 1
+    ln -s ../../../../etc "$_src/usr/share/esc" || return 1
+    t_arch_publish "$T/mirror" extra evilrel 1.0-1 "$_src" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "evilrel",\n]\n' | t_toml || return 1
+    if t_belka switch > /dev/null 2> "$T/err"; then
+        printf 'un enlace relativo que escapa deberia rechazarse\n' >&2
+        return 1
+    fi
+    grep -q 'enlaces inseguros' "$T/err" || return 1
+
+    # Absoluto a un directorio + archivo "a traves": no se escribe afuera.
+    T=$(t_sandbox)
+    _out=$T/outside
+    mkdir -p "$_out" "$T/evil/a/usr/bin" "$T/evil/a/usr/share" \
+        "$T/evil/b/usr/share/x" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$T/evil/a/usr/bin/evilabs" || return 1
+    chmod +x "$T/evil/a/usr/bin/evilabs" || return 1
+    ln -s "$_out" "$T/evil/a/usr/share/x" || return 1
+    printf 'pwn\n' > "$T/evil/b/usr/share/x/pwn" || return 1
+    mkdir -p "$T/mirror/extra/os/x86_64" || return 1
+    tar -cf "$T/evil.tar" -C "$T/evil/a" . || return 1
+    tar -rf "$T/evil.tar" -C "$T/evil/b" usr/share/x/pwn || return 1
+    zstd -q -f "$T/evil.tar" \
+        -o "$T/mirror/extra/os/x86_64/evilabs-1.0-1-x86_64.pkg.tar.zst" ||
+        return 1
+    _sha=$(t_sha "$T/mirror/extra/os/x86_64/evilabs-1.0-1-x86_64.pkg.tar.zst")
+    mkdir -p "$T/mirror/.db/extra/evilabs-1.0-1" || return 1
+    {
+        printf '%%FILENAME%%\nevilabs-1.0-1-x86_64.pkg.tar.zst\n\n'
+        printf '%%NAME%%\nevilabs\n\n%%VERSION%%\n1.0-1\n\n'
+        printf '%%SHA256SUM%%\n%s\n\n' "$_sha"
+    } > "$T/mirror/.db/extra/evilabs-1.0-1/desc" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "evilabs",\n]\n' | t_toml || return 1
+    if t_belka switch > /dev/null 2> "$T/err"; then
+        printf 'extraer a traves de un enlace absoluto deberia fallar\n' >&2
+        return 1
+    fi
+    [ ! -e "$_out/pwn" ] || {
+        printf 'se escribio fuera del arbol\n' >&2
+        return 1
+    }
+    [ ! -e "$T/prefix/store/evilabs/1.0-1/tree" ]
+}
+
+test_arch_desktop_symlink_skipped() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/desklink
+    _app=$_src/usr/share/applications
+    _ico=$_src/usr/share/icons/hicolor/48x48/apps
+    mkdir -p "$_src/usr/bin" "$_app" "$_ico" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$_src/usr/bin/desklink" || return 1
+    chmod +x "$_src/usr/bin/desklink" || return 1
+    ln -s /etc/passwd "$_app/desklink.desktop" || return 1
+    ln -s /etc/passwd "$_ico/desklink.png" || return 1
+    t_arch_publish "$T/mirror" extra desklink 1.0-1 "$_src" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "desklink",\n]\n' | t_toml || return 1
+
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    grep -q 'enlace absoluto sin destino' "$T/err" || return 1
+    _tree=$T/prefix/store/desklink/1.0-1/tree
+    if [ -e "$_tree/usr/share/applications/desklink.desktop" ] ||
+       [ -L "$_tree/usr/share/applications/desklink.desktop" ]; then
+        printf 'el .desktop externo no debe quedar en el store\n' >&2
+        return 1
+    fi
+    [ ! -e "$T/prefix/current/applications/belka-desklink.desktop" ] || return 1
+    if grep -R '^root:' "$T/prefix/generations" 2>/dev/null | grep -q .; then
+        printf 'se copio contenido de /etc/passwd\n' >&2
+        return 1
+    fi
+}
+
+test_arch_gpg_auto_warns_once() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra aone 1.0-1 aone || return 1
+    t_arch_pkg "$T/mirror" extra atwo 1.0-1 atwo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "aone",\n  "atwo",\n]\n' | t_toml || return 1
+
+    # Sin llavero de Arch, auto avisa una sola vez y sigue con el sha256.
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    [ "$(grep -c 'no hay llavero de Arch' "$T/err")" -eq 1 ] || return 1
+    [ -x "$T/prefix/current/bin/aone" ] || return 1
+    [ -x "$T/prefix/current/bin/atwo" ]
+}
+
+test_arch_gpg_require_and_off() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra gv 1.0-1 gv || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "gv",\n]\n' | t_toml || return 1
+
+    # =1 exige firma: sin .sig en el mirror falla y no deja lock ni store.
+    if T_ARCH_VERIFY=1 t_belka switch > /dev/null 2> "$T/err"; then
+        printf 'con BELKA_ARCH_VERIFY=1 deberia exigir la firma\n' >&2
+        return 1
+    fi
+    grep -q 'no se pudo descargar la firma' "$T/err" || return 1
+    [ ! -e "$T/xdg/belka/belka.lock" ] || return 1
+    [ ! -e "$T/prefix/store/gv/1.0-1/tree" ] || return 1
+
+    # =0 desactiva la verificacion y no avisa.
+    T_ARCH_VERIFY=0 t_belka switch > /dev/null 2> "$T/err" || return 1
+    if grep -q 'no hay llavero de Arch' "$T/err"; then
+        printf 'con BELKA_ARCH_VERIFY=0 no deberia avisar\n' >&2
+        return 1
+    fi
+    [ -x "$T/prefix/current/bin/gv" ]
+}
+
+test_arch_preflight_missing_lib() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra foo 1.0-1 foo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "foo",\n]\n' | t_toml || return 1
+
+    if T_READELF_NEEDED='libbelka-missing.so' T_LDD_TRAP="$T/ldd-called" \
+        t_belka __dc-rebuild --no-deps > /dev/null 2> "$T/err"; then
+        printf 'con librerias faltantes y --no-deps rebuild deberia fallar\n' >&2
+        return 1
+    fi
+    grep -q 'faltan librerías' "$T/err" || return 1
+    if [ -e "$T/xdg/belka/belka.lock" ]; then
+        printf 'no se deberia fijar el lock si falta una libreria\n' >&2
+        return 1
+    fi
+    # El chequeo no puede usar ldd: ejecutaria el interprete del binario.
+    if [ -e "$T/ldd-called" ]; then
+        printf 'el preflight no debe ejecutar ldd\n' >&2
+        return 1
+    fi
+
+    # --no-preflight omite la comprobacion y el paquete se instala.
+    T_READELF_NEEDED='libbelka-missing.so' \
+        t_belka __dc-rebuild --no-preflight > /dev/null 2>&1 || return 1
+    [ -d "$T/prefix/store/foo/1.0-1/tree" ]
+}
+
+test_arch_preflight_glibc() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra gfoo 1.0-1 gfoo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "gfoo",\n]\n' | t_toml || return 1
+
+    if T_READELF_GLIBC=99.0 t_belka __dc-rebuild > /dev/null 2> "$T/err"; then
+        printf 'con glibc insuficiente rebuild deberia fallar\n' >&2
+        return 1
+    fi
+    grep -q 'requiere glibc >= 99.0' "$T/err" || return 1
+    [ ! -e "$T/xdg/belka/belka.lock" ]
+}
+
+test_arch_add_rm() {
+    T=$(t_sandbox)
+    {
+        printf '# comentario\npackages = [\n  "jq@1.7-1",\n]\n'
+        printf '\n[arch]\n# mi seccion\npackages = [\n  # "ripgrep",\n]\n'
+    } | t_toml || return 1
+    _orig=$(t_sha "$T/xdg/belka/belka.toml")
+
+    t_belka add --arch fd > /dev/null 2>&1 || return 1
+    grep -qxF '  "fd",' "$T/xdg/belka/belka.toml" || return 1
+    grep -q '^# comentario' "$T/xdg/belka/belka.toml" || return 1
+    grep -q '^# mi seccion' "$T/xdg/belka/belka.toml" || return 1
+    if [ "$(t_sha "$T/xdg/belka/belka.toml")" = "$_orig" ]; then
+        printf 'add --arch deberia modificar el toml\n' >&2
+        return 1
+    fi
+
+    t_belka rm --arch fd > /dev/null 2>&1 || return 1
+    if grep -q '"fd"' "$T/xdg/belka/belka.toml"; then
+        printf 'rm --arch deberia quitar fd\n' >&2
+        return 1
+    fi
+    grep -qxF '  # "ripgrep",' "$T/xdg/belka/belka.toml" || return 1
+
+    # Si [arch] existe pero sin packages, la lista se inserta al abrir seccion.
+    {
+        printf '[arch]\n# comentario\n\n[arch.ripgrep]\nversion = "14.1.1-1"\n'
+    } | t_toml || return 1
+    t_belka add --arch fd > /dev/null 2>&1 || return 1
+    _sec=$(sed -n '/^\[arch\]$/,/^\[arch\.ripgrep\]$/p' \
+        "$T/xdg/belka/belka.toml")
+    [ -n "$_sec" ] || return 1
+    printf '%s\n' "$_sec" | grep -qxF '  "fd",' || return 1
+    # La lista no puede quedar dentro de [arch.ripgrep].
+    printf '%s\n' "$_sec" | grep -q '^packages = \[' || return 1
+
+    # repo/paquete y rm sin --arch (delega en [arch]).
+    printf '[arch]\npackages = [\n  "extra/fd",\n]\n' | t_toml || return 1
+    t_belka add --arch extra/ripgrep > /dev/null 2>&1 || return 1
+    grep -qxF '  "extra/ripgrep",' "$T/xdg/belka/belka.toml" || return 1
+    t_belka rm --arch extra/fd > /dev/null 2>&1 || return 1
+    if grep -q 'extra/fd' "$T/xdg/belka/belka.toml"; then
+        printf 'rm --arch extra/fd deberia quitarlo\n' >&2
+        return 1
+    fi
+    t_belka rm ripgrep > /dev/null 2>&1 || return 1
+    if grep -q 'ripgrep' "$T/xdg/belka/belka.toml"; then
+        printf 'rm sin --arch deberia quitar la entrada [arch]\n' >&2
+        return 1
+    fi
+    if t_belka add --arch aur/fd > /dev/null 2> "$T/err"; then
+        printf 'un repo desconocido deberia rechazarse\n' >&2
+        return 1
+    fi
+    grep -q 'repo de Arch invalido' "$T/err"
+}
+
+test_arch_name_collision() {
+    T=$(t_sandbox)
+    {
+        printf 'packages = [\n  "jq@1.7-1",\n]\n'
+        printf '\n[arch]\npackages = [\n  "jq",\n]\n'
+    } | t_toml || return 1
+    if t_belka __dc-dump > /dev/null 2> "$T/err"; then
+        printf 'un nombre repetido entre packages y [arch] deberia fallar\n' >&2
+        return 1
+    fi
+    grep -q 'está en \[arch\] y en packages' "$T/err"
+}
+
+test_arch_offline_reuse() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra foo 1.0-1 foo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "foo",\n]\n' | t_toml || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+
+    # Sin mirror, el lock y el store alcanzan para preparar otra generacion.
+    rm -rf "$T/mirror"
+    t_belka __dc-rebuild --offline > "$T/out" 2> "$T/err" || return 1
+    [ "$(cat "$T/out")" = 2 ] || return 1
+}
+
+test_arch_no_bins() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/nobin
+    mkdir -p "$_src/usr/share/doc/nobin" || return 1
+    printf 'sin binarios\n' > "$_src/usr/share/doc/nobin/README" || return 1
+    mkdir -p "$T/mirror/extra/os/x86_64" || return 1
+    tar -cf "$_src.tar" -C "$_src" . || return 1
+    zstd -q -f "$_src.tar" \
+        -o "$T/mirror/extra/os/x86_64/nobin-1.0-1-x86_64.pkg.tar.zst" || return 1
+    _sha=$(t_sha "$T/mirror/extra/os/x86_64/nobin-1.0-1-x86_64.pkg.tar.zst")
+    mkdir -p "$T/mirror/.db/extra/nobin-1.0-1" || return 1
+    {
+        printf '%%FILENAME%%\nnobin-1.0-1-x86_64.pkg.tar.zst\n\n'
+        printf '%%NAME%%\nnobin\n\n%%VERSION%%\n1.0-1\n\n'
+        printf '%%SHA256SUM%%\n%s\n\n' "$_sha"
+    } > "$T/mirror/.db/extra/nobin-1.0-1/desc" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "nobin",\n]\n' | t_toml || return 1
+
+    if t_belka __dc-rebuild > /dev/null 2> "$T/err"; then
+        printf 'un paquete sin ejecutables deberia fallar\n' >&2
+        return 1
+    fi
+    grep -q 'no tiene ejecutables en usr/bin' "$T/err" || return 1
+    [ -d "$T/prefix/store/nobin/1.0-1/tree/usr/share/doc/nobin" ]
+}
+
+# --- Etapa B: dependencias de [arch] ----------------------------------------
+
+test_arch_deps_system_skipped() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,libsys.so=1-64' \
+        t_arch_pkg "$T/mirror" extra sysfoo 1.0-1 sysfoo || return 1
+    t_arch_lib "$T/mirror" extra libsys 1.0-1 'libsys.so=1-64' \
+        'libsub.so=1-64' || return 1
+    t_arch_lib "$T/mirror" extra libsub 1.0-1 'libsub.so=1-64' glibc ||
+        return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "sysfoo",\n]\n' | t_toml || return 1
+
+    T_LDCONFIG='libsys.so' t_belka switch > /dev/null 2>&1 || return 1
+    [ -e "$T/prefix/current/bin/sysfoo" ] || return 1
+    # Lo que ya tiene el sistema no se instala y no se sigue su arbol.
+    if [ -d "$T/prefix/store/libsys" ] || [ -d "$T/prefix/store/libsub" ]; then
+        printf 'no se debe instalar una dependencia que ya esta en el sistema\n' >&2
+        return 1
+    fi
+    if grep -q '^libsys' "$T/xdg/belka/belka.lock"; then
+        printf 'el lock no debe incluir dependencias del sistema\n' >&2
+        return 1
+    fi
+    # Sin dependencias instaladas el enlace sigue siendo un symlink.
+    [ -L "$T/prefix/current/bin/sysfoo" ]
+}
+
+test_arch_deps_versioned_provides() {
+    t_arch_can || return 0
+    # El sistema tiene libnettlish.so.8; el provide de Arch es 9-64. No alcanza.
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,nettlish' \
+        t_arch_pkg "$T/mirror" extra vfoo 1.0-1 vfoo || return 1
+    t_arch_lib "$T/mirror" extra nettlish 9.0-1 'libnettlish.so=9-64' \
+        glibc || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "vfoo",\n]\n' | t_toml || return 1
+    T_LDCONFIG='libnettlish.so.8' t_belka switch > /dev/null 2>&1 || return 1
+    [ -f "$T/prefix/store/nettlish/9.0-1/tree/usr/lib/libnettlish.so" ] ||
+        return 1
+    grep -q "^nettlish$(printf '\t')9.0-1" "$T/xdg/belka/belka.lock" ||
+        return 1
+
+    # Con el soname ABI exacto (.so.9) el sistema si satisface el provide.
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,nettlish' \
+        t_arch_pkg "$T/mirror" extra vfoo 1.0-1 vfoo || return 1
+    t_arch_lib "$T/mirror" extra nettlish 9.0-1 'libnettlish.so=9-64' \
+        glibc || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "vfoo",\n]\n' | t_toml || return 1
+    T_LDCONFIG='libnettlish.so.9' t_belka switch > /dev/null 2>&1 || return 1
+    if [ -d "$T/prefix/store/nettlish" ]; then
+        printf 'el provides .so.9 no debe instalarse si el sistema lo tiene\n' >&2
+        return 1
+    fi
+    [ -L "$T/prefix/current/bin/vfoo" ]
+}
+
+test_arch_deps_install_and_wrapper() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,libbelkadep.so=1-64' \
+        t_arch_pkg "$T/mirror" extra dfoo 1.0-1 dfoo || return 1
+    t_arch_lib "$T/mirror" extra belkadep 2.0-1 \
+        'libbelkadep.so=1-64' glibc || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "dfoo",\n]\n' | t_toml || return 1
+
+    t_belka switch > "$T/out" 2> "$T/err" || return 1
+    _dep_tree=$T/prefix/store/belkadep/2.0-1/tree
+    [ -f "$_dep_tree/usr/lib/libbelkadep.so" ] || return 1
+    grep -q "^belkadep$(printf '\t')2.0-1$(printf '\t')" \
+        "$T/xdg/belka/belka.lock" || return 1
+    grep -q 'dep de dfoo' "$T/out" || return 1
+    [ -x "$T/prefix/current/bin/dfoo" ] || return 1
+    if [ -L "$T/prefix/current/bin/dfoo" ]; then
+        printf 'con dependencias el lanzador debe ser un wrapper\n' >&2
+        return 1
+    fi
+    _link=$T/prefix/current/bin/dfoo
+    _libdir=$_dep_tree/usr/lib
+    _target=$T/prefix/store/dfoo/1.0-1/tree/usr/bin/dfoo
+    [ "$(sed -n '1p' "$_link")" = '#!/bin/sh' ] || return 1
+    t_line "$_link" "LD_LIBRARY_PATH='$_libdir'\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" ||
+        return 1
+    [ "$(sed -n '3p' "$_link")" = 'export LD_LIBRARY_PATH' ] || return 1
+    t_line "$_link" "exec '$_target' \"\$@\"" || return 1
+}
+
+test_arch_deps_chain() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,liba.so' \
+        t_arch_pkg "$T/mirror" extra cfoo 1.0-1 cfoo || return 1
+    t_arch_lib "$T/mirror" extra liba 1.1-1 'liba.so' 'libb.so' || return 1
+    t_arch_lib "$T/mirror" extra libb 2.2-1 'libb.so' glibc || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "cfoo",\n]\n' | t_toml || return 1
+
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -f "$T/prefix/store/liba/1.1-1/tree/usr/lib/liba.so" ] || return 1
+    [ -f "$T/prefix/store/libb/2.2-1/tree/usr/lib/libb.so" ] || return 1
+    _dirs="$T/prefix/store/liba/1.1-1/tree/usr/lib:$T/prefix/store/libb/2.2-1/tree/usr/lib"
+    _link=$T/prefix/current/bin/cfoo
+    t_line "$_link" "LD_LIBRARY_PATH='$_dirs'\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" ||
+        return 1
+}
+
+test_arch_deps_exclusion_abort() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,libGL.so.1' \
+        t_arch_pkg "$T/mirror" extra xfoo 1.0-1 xfoo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "xfoo",\n]\n' | t_toml || return 1
+
+    if t_belka switch > /dev/null 2> "$T/err"; then
+        printf 'una dependencia de exclusion faltante deberia abortar\n' >&2
+        return 1
+    fi
+    grep -q 'lista de exclusión' "$T/err" || return 1
+    [ ! -e "$T/xdg/belka/belka.lock" ] || return 1
+    [ ! -d "$T/prefix/store/xfoo" ]
+}
+
+test_arch_deps_exclude_config() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,libcustom.so.1' \
+        t_arch_pkg "$T/mirror" extra yfoo 1.0-1 yfoo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    {
+        printf '[arch]\npackages = [\n  "yfoo",\n]\n'
+        printf 'exclude = "   libcustom*    otromas  "\n'
+    } | t_toml || return 1
+
+    # El glob configurado entra en la lista de exclusión: falta y aborta.
+    if t_belka switch > /dev/null 2> "$T/err"; then
+        printf 'un glob de [arch] exclude deberia abortar si falta\n' >&2
+        return 1
+    fi
+    grep -q 'libcustom.so.1' "$T/err" || return 1
+    grep -q 'lista de exclusión' "$T/err" || return 1
+
+    # El parser expone la clave normalizada (espacios múltiples colapsados).
+    t_belka __dc-dump | grep -qxF 'arch.exclude	libcustom* otromas' || return 1
+}
+
+test_arch_deps_limit_abort() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,liba.so,libb.so' \
+        t_arch_pkg "$T/mirror" extra lfoo 1.0-1 lfoo || return 1
+    t_arch_lib "$T/mirror" extra liba 1.0-1 'liba.so' glibc || return 1
+    t_arch_lib "$T/mirror" extra libb 1.0-1 'libb.so' glibc || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "lfoo",\n]\n' | t_toml || return 1
+
+    if T_ARCH_DEPS_MAX=1 t_belka switch > /dev/null 2> "$T/err"; then
+        printf 'exceder el limite de dependencias deberia abortar\n' >&2
+        return 1
+    fi
+    grep -q 'más de 1 dependencias' "$T/err" || return 1
+    grep -q 'se traería:' "$T/err" || return 1
+    # Aborta antes de descargar nada.
+    [ ! -d "$T/prefix/store" ] || return 1
+    [ ! -e "$T/xdg/belka/belka.lock" ]
+}
+
+test_arch_deps_unresolved_warn_and_strict() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,belkaunres' \
+        t_arch_pkg "$T/mirror" extra ufoo 1.0-1 ufoo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "ufoo",\n]\n' | t_toml || return 1
+
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    grep -q 'Belka no instala intérpretes ni programas de Arch: belkaunres' \
+        "$T/err" || return 1
+    [ -L "$T/prefix/current/bin/ufoo" ] || return 1
+
+    printf '[arch]\npackages = [\n  "ufoo",\n]\n[arch.ufoo]\ndeps = "strict"\n' |
+        t_toml || return 1
+    if t_belka switch > /dev/null 2> "$T/err2"; then
+        printf 'con deps strict una dependencia no resuelta deberia abortar\n' >&2
+        return 1
+    fi
+    grep -q 'dependencia no resuelta: belkaunres' "$T/err2" || return 1
+}
+
+test_arch_deps_prefer_system_false() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,libsys.so' \
+        t_arch_pkg "$T/mirror" extra pfoo 1.0-1 pfoo || return 1
+    t_arch_lib "$T/mirror" extra pkgsys 3.0-1 'libsys.so' glibc || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    {
+        printf '[arch]\npackages = [\n  "pfoo",\n]\n'
+        printf 'prefer_system = false\n'
+    } | t_toml || return 1
+
+    # Aunque el sistema tenga el soname, con false se instala desde Arch.
+    T_LDCONFIG='libsys.so' t_belka switch > /dev/null 2>&1 || return 1
+    [ -f "$T/prefix/store/pkgsys/3.0-1/tree/usr/lib/libsys.so" ] || return 1
+    grep -q "^pkgsys$(printf '\t')3.0-1" "$T/xdg/belka/belka.lock" || return 1
+    _link=$T/prefix/current/bin/pfoo
+    [ -f "$_link" ] && [ ! -L "$_link" ] || return 1
+    t_line "$_link" \
+        "LD_LIBRARY_PATH='$T/prefix/store/pkgsys/3.0-1/tree/usr/lib'\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" ||
+        return 1
+}
+
+test_arch_deps_rm_orphan() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,libbelkadep.so' \
+        t_arch_pkg "$T/mirror" extra ofoo 1.0-1 ofoo || return 1
+    t_arch_lib "$T/mirror" extra belkadep 2.0-1 'libbelkadep.so' glibc ||
+        return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "ofoo",\n]\n' | t_toml || return 1
+
+    t_belka switch > /dev/null 2>&1 || return 1
+    grep -q "^belkadep$(printf '\t')" "$T/xdg/belka/belka.lock" || return 1
+
+    # Al quitar el unico paquete que la usaba, la dependencia sale de la
+    # generacion y del lock; el store lo limpiara 'belka gc' (pendiente).
+    printf '[arch]\npackages = [\n]\n' | t_toml || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+    if grep -q "^belkadep$(printf '\t')" "$T/xdg/belka/belka.lock"; then
+        printf 'la dependencia huerfana debe salir del lock\n' >&2
+        return 1
+    fi
+    [ ! -e "$T/prefix/current/bin/ofoo" ] || return 1
+    [ -d "$T/prefix/store/belkadep/2.0-1/tree" ]
+}
+
+test_arch_deps_no_deps() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,libbelkadep.so' \
+        t_arch_pkg "$T/mirror" extra nfoo 1.0-1 nfoo || return 1
+    t_arch_lib "$T/mirror" extra belkadep 2.0-1 'libbelkadep.so' glibc ||
+        return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "nfoo",\n]\n' | t_toml || return 1
+
+    t_belka switch --no-deps > /dev/null 2>&1 || return 1
+    if [ -d "$T/prefix/store/belkadep" ]; then
+        printf '%s\n' '--no-deps no debe instalar dependencias' >&2
+        return 1
+    fi
+    if grep -q '^belkadep' "$T/xdg/belka/belka.lock"; then
+        printf '%s\n' '--no-deps no debe fijar dependencias en el lock' >&2
+        return 1
+    fi
+    [ -L "$T/prefix/current/bin/nfoo" ]
+}
+
+test_arch_update_diff_rollback() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra upd 1.0-1 upd || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "upd",\n]\n' | t_toml || return 1
+
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -x "$T/prefix/current/bin/upd" ] || return 1
+    awk -F'\t' '$1 == "upd" { exit($2 == "1.0-1" ? 0 : 1) }' \
+        "$T/xdg/belka/belka.lock" || return 1
+
+    # El repo reemplaza la 1.0-1 por la 2.0-1.
+    t_arch_pkg "$T/mirror" extra upd 2.0-1 upd || return 1
+    rm -rf "$T/mirror/.db/extra/upd-1.0-1" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+
+    t_belka update > "$T/out" 2>&1 || return 1
+    grep -q 'upd' "$T/out" || return 1
+    grep -q '1.0-1 -> 2.0-1' "$T/out" || return 1
+    awk -F'\t' '$1 == "upd" { exit($2 == "2.0-1" ? 0 : 1) }' \
+        "$T/xdg/belka/belka.lock" || return 1
+    # update <nombre> tambien acepta paquetes de [arch].
+    t_belka update upd > /dev/null 2>&1 || return 1
+
+    t_belka diff > "$T/dout" 2>&1 || return 1
+    grep -q '\[U\]' "$T/dout" || return 1
+    grep -q '1.0-1 -> 2.0-1' "$T/dout" || return 1
+
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -x "$T/prefix/store/upd/2.0-1/tree/usr/bin/upd" ] || return 1
+    [ "$(readlink "$T/prefix/current")" = generations/2 ] || return 1
+
+    t_belka rollback > /dev/null 2>&1 || return 1
+    [ "$(readlink "$T/prefix/current")" = generations/1 ] || return 1
+    [ -x "$T/prefix/current/bin/upd" ]
+}
+
+test_arch_rollback_epoch() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra foo 1:1.0-1 foo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    {
+        printf '[arch]\npackages = [\n  "foo",\n]\n'
+        printf '[arch.foo]\nversion = "1:1.0-1"\n'
+    } | t_toml || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+
+    # El repo pasa a publicar solo la version nueva.
+    t_arch_pkg "$T/mirror" extra foo 1:2.0-1 foo || return 1
+    rm -rf "$T/mirror/.db/extra/foo-1:1.0-1"
+    t_arch_db "$T/mirror" extra || return 1
+
+    {
+        printf '[arch]\npackages = [\n  "foo",\n]\n'
+        printf '[arch.foo]\nversion = "1:2.0-1"\n'
+    } | t_toml || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -d "$T/prefix/store/foo/1_c2.0-1/tree" ] || return 1
+    [ "$(readlink "$T/prefix/current")" = generations/2 ] || return 1
+
+    t_belka rollback > /dev/null 2>&1 || return 1
+    [ "$(readlink "$T/prefix/current")" = generations/1 ] || return 1
+    [ "$(readlink "$T/prefix/generations/1/bin/foo")" = \
+        '../../../store/foo/1_c1.0-1/tree/usr/bin/foo' ]
+}
+
+test_arch_lock_stale_package() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra oldfoo 1.0-1 oldfoo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "oldfoo",\n]\n' | t_toml || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+    _lock=$T/xdg/belka/belka.lock
+    cp "$_lock" "$T/lock.orig" || return 1
+    _gen=$(readlink "$T/prefix/current") || return 1
+
+    # El repo reemplaza la version pineada por otra.
+    t_arch_pkg "$T/mirror" extra oldfoo 2.0-1 oldfoo || return 1
+    rm -rf "$T/mirror/.db/extra/oldfoo-1.0-1" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+
+    # Borrar el cache no puede cambiar el resultado de diff.
+    _rc1=0
+    t_belka diff > "$T/d1o" 2> "$T/d1e" || _rc1=$?
+    [ "$_rc1" -ne 0 ] || return 1
+    rm -rf "$T/cache" || return 1
+    _rc2=0
+    t_belka diff > "$T/d2o" 2> "$T/d2e" || _rc2=$?
+    [ "$_rc1" -eq "$_rc2" ] || return 1
+    cmp -s "$T/d1e" "$T/d2e" || return 1
+
+    for _wipe in 0 1; do
+        if [ "$_wipe" -eq 1 ]; then rm -rf "$T/cache"; fi
+        if t_belka switch > "$T/out" 2> "$T/err"; then
+            printf 'un lock vencido deberia abortar (wipe=%s)\n' "$_wipe" >&2
+            return 1
+        fi
+        grep -q 'solo conservan la versión actual' "$T/err" || return 1
+        grep -q 'belka update oldfoo' "$T/err" || return 1
+        cmp -s "$_lock" "$T/lock.orig" || {
+            printf 'el lock no debe cambiar si el switch aborta\n' >&2
+            return 1
+        }
+        [ "$(readlink "$T/prefix/current")" = "$_gen" ] || return 1
+        [ -d "$T/prefix/store/oldfoo/1.0-1/tree" ] || return 1
+        [ ! -e "$T/prefix/store/oldfoo/2.0-1" ] || return 1
+    done
+}
+
+test_arch_lock_stale_sha() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra shafoo 1.0-1 shafoo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "shafoo",\n]\n' | t_toml || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+    _lock=$T/xdg/belka/belka.lock
+    cp "$_lock" "$T/lock.orig" || return 1
+
+    # Misma version, contenido distinto: el sha del indice cambia.
+    mkdir -p "$T/mirror/.build/shafoo/usr/share/shafoo" || return 1
+    printf 'republicado\n' > "$T/mirror/.build/shafoo/usr/share/shafoo/nota" ||
+        return 1
+    t_arch_pkg "$T/mirror" extra shafoo 1.0-1 shafoo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+
+    for _wipe in 0 1; do
+        if [ "$_wipe" -eq 1 ]; then rm -rf "$T/cache"; fi
+        if t_belka switch > "$T/out" 2> "$T/err"; then
+            printf 'un sha cambiado deberia abortar (wipe=%s)\n' "$_wipe" >&2
+            return 1
+        fi
+        grep -q 'sha256 del índice cambió' "$T/err" || return 1
+        grep -q 'belka update shafoo' "$T/err" || return 1
+        cmp -s "$_lock" "$T/lock.orig" || return 1
+    done
+}
+
+test_arch_lock_stale_dep() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,libstale' \
+        t_arch_pkg "$T/mirror" extra depfoo 1.0-1 depfoo || return 1
+    t_arch_lib "$T/mirror" extra libstale 1.0-1 'libstale.so=1-64' glibc ||
+        return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "depfoo",\n]\n' | t_toml || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+    grep -q "^libstale$(printf '\t')1.0-1" "$T/xdg/belka/belka.lock" ||
+        return 1
+    _lock=$T/xdg/belka/belka.lock
+    cp "$_lock" "$T/lock.orig" || return 1
+    _gen=$(readlink "$T/prefix/current") || return 1
+
+    # La dependencia pineada desaparece del indice.
+    t_arch_lib "$T/mirror" extra libstale 2.0-1 'libstale.so=2-64' glibc ||
+        return 1
+    rm -rf "$T/mirror/.db/extra/libstale-1.0-1" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+
+    for _wipe in 0 1; do
+        if [ "$_wipe" -eq 1 ]; then rm -rf "$T/cache"; fi
+        if t_belka switch > "$T/out" 2> "$T/err"; then
+            printf 'una dependencia vencida deberia abortar (wipe=%s)\n' \
+                "$_wipe" >&2
+            return 1
+        fi
+        grep -q 'solo conservan la versión actual' "$T/err" || return 1
+        # El hint apunta al paquete declarado, no a la dependencia.
+        grep -q 'belka update depfoo' "$T/err" || return 1
+        cmp -s "$_lock" "$T/lock.orig" || return 1
+        [ "$(readlink "$T/prefix/current")" = "$_gen" ] || return 1
+        [ ! -e "$T/prefix/store/libstale/2.0-1" ] || return 1
+    done
+}
+
+test_arch_hostile_index() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra hostok 1.0-1 hostok || return 1
+    t_arch_lib "$T/mirror" extra libok 1.0-1 'libok.so' glibc || return 1
+
+    # Paquete real cuyas dependencias traen comilla, espacio, $(...) y ';'.
+    _src=$T/mirror/.build/hostdep
+    mkdir -p "$_src/usr/bin" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$_src/usr/bin/hostdep" || return 1
+    chmod +x "$_src/usr/bin/hostdep" || return 1
+    t_arch_publish "$T/mirror" extra hostdep 1.0-1 "$_src" || return 1
+    _desc=$T/mirror/.db/extra/hostdep-1.0-1/desc
+    {
+        printf '%%DEPENDS%%\n%s\n\n' 'libok.so'
+        printf '%%DEPENDS%%\n%s\n\n' "libx'; touch $T/pwn-dep; echo '"
+        printf '%%DEPENDS%%\n%s\n\n' '$(touch $T/pwn-dep2)'
+        printf '%%DEPENDS%%\n%s\n\n' 'liby so'
+        printf '%%DEPENDS%%\n%s\n\n' 'libz;rm -rf /'
+        printf '%%PROVIDES%%\n%s\n\n' 'libp.so=$(touch $T/pwn-pro)'
+    } >> "$_desc" || return 1
+
+    # Entradas con nombre, version o archivo hostiles: fila completa descartada.
+    mkdir -p "$T/mirror/.db/extra/badname-1.0-1" || return 1
+    {
+        printf '%%FILENAME%%\nbadname-1.0-1-x86_64.pkg.tar.zst\n\n'
+        printf '%%NAME%%\n%s\n\n' "badname'; touch $T/pwn-name; echo '"
+        printf '%%VERSION%%\n1.0-1\n\n'
+        printf '%%SHA256SUM%%\n%s\n\n' "$SHA_A"
+        printf '%%DEPENDS%%\nglibc\n\n'
+    } > "$T/mirror/.db/extra/badname-1.0-1/desc" || return 1
+    mkdir -p "$T/mirror/.db/extra/badver-1.0-1" || return 1
+    {
+        printf '%%FILENAME%%\nbadver-1.0-1-x86_64.pkg.tar.zst\n\n'
+        printf '%%NAME%%\nbadver\n\n'
+        printf '%%VERSION%%\n1.0/../../x\n\n'
+        printf '%%SHA256SUM%%\n%s\n\n' "$SHA_A"
+    } > "$T/mirror/.db/extra/badver-1.0-1/desc" || return 1
+    mkdir -p "$T/mirror/.db/extra/badfn-1.0-1" || return 1
+    _badfn='../$(touch '"$T"'/pwn-fn)-x86_64.pkg.tar.zst'
+    {
+        printf '%%FILENAME%%\n%s\n\n' "$_badfn"
+        printf '%%NAME%%\nbadfn\n\n'
+        printf '%%VERSION%%\n1.0-1\n\n'
+        printf '%%SHA256SUM%%\n%s\n\n' "$SHA_A"
+    } > "$T/mirror/.db/extra/badfn-1.0-1/desc" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+
+    printf '[arch]\npackages = [\n  "hostok",\n  "hostdep",\n]\n' | t_toml ||
+        return 1
+    t_belka switch > "$T/out" 2> "$T/err" || return 1
+
+    # Las dependencias hostiles nunca llegaron al indice ni al lanzador.
+    if grep -q 'touch' "$T/cache/dc/arch/extra.tsv"; then
+        printf 'el indice conserva datos hostiles\n' >&2
+        return 1
+    fi
+    _link=$T/prefix/current/bin/hostdep
+    [ -f "$_link" ] && [ ! -L "$_link" ] || return 1
+    t_line "$_link" \
+        "LD_LIBRARY_PATH='$T/prefix/store/libok/1.0-1/tree/usr/lib'\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" ||
+        return 1
+    if grep -q "touch\|rm -rf\|pwn" "$_link"; then
+        printf 'el lanzador conserva datos hostiles\n' >&2
+        return 1
+    fi
+    [ -z "$(find "$T" -maxdepth 1 -name 'pwn-*' 2>/dev/null)" ] || return 1
+    [ -z "$(find "$T/prefix" "$T/state" -name '*pwn*' 2>/dev/null)" ] ||
+        return 1
+    if grep -q "touch\|rm -rf" "$T/xdg/belka/belka.lock"; then
+        printf 'el lock conserva datos hostiles\n' >&2
+        return 1
+    fi
+    [ "$(ls "$T/prefix/store")" = "$(printf 'hostdep\nhostok\nlibok')" ] ||
+        return 1
+
+    # Las filas descartadas no existen para el resolvedor.
+    for _bad in badname badver badfn; do
+        printf '[arch]\npackages = [\n  "%s",\n]\n' "$_bad" | t_toml ||
+            return 1
+        if t_belka switch > /dev/null 2> "$T/err"; then
+            printf 'la entrada hostil %s no deberia existir\n' "$_bad" >&2
+            return 1
+        fi
+        grep -q 'no está en los repos oficiales de Arch' "$T/err" ||
+            return 1
+    done
+    [ -z "$(find "$T" -maxdepth 1 -name 'pwn-*' 2>/dev/null)" ]
+}
+
+test_arch_size_info() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra sizefoo 1.0-1 sizefoo || return 1
+    {
+        printf '%%CSIZE%%\n%s\n\n' 1048576
+        printf '%%ISIZE%%\n%s\n\n' 2097152
+    } >> "$T/mirror/.db/extra/sizefoo-1.0-1/desc" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "sizefoo",\n]\n' | t_toml || return 1
+
+    t_belka switch > "$T/out" 2> "$T/err" || return 1
+    grep -q 'Descarga: 1.0 MB, instalado: 2.0 MB' "$T/out" || return 1
+
+    # Con el store ya armado no se anuncia descarga.
+    t_belka switch > "$T/out2" 2>&1 || return 1
+    if grep -q 'Descarga:' "$T/out2"; then
+        printf 'no deberia anunciar descarga sin descargar\n' >&2
+        return 1
+    fi
+}
+
+test_arch_db_retry() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra retfoo 1.0-1 retfoo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "retfoo",\n]\n' | t_toml || return 1
+
+    # cp que falla una vez para los .db y despues anda (el mirror es file://).
+    {
+        printf '#!/bin/sh\n'
+        printf '_d=$(dirname "$0")\n'
+        printf 'case "$*" in\n'
+        printf '    *os/x86_64/*.db*)\n'
+        printf '        [ -f "$_d/once" ] || { : > "$_d/once"; exit 1; }\n'
+        printf '        ;;\n'
+        printf 'esac\n'
+        printf 'exec /bin/cp "$@"\n'
+    } > "$T/fakebin/cp" || return 1
+    chmod +x "$T/fakebin/cp" || return 1
+
+    _t0=$(date +%s)
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    _t1=$(date +%s)
+    [ $((_t1 - _t0)) -ge 2 ] || return 1
+    [ -x "$T/prefix/current/bin/retfoo" ] || return 1
+
+    # Si el .db nunca aparece, el mensaje sugiere reintentar o cambiar de mirror.
+    rm -rf "$T/cache/dc/arch" "$T/fakebin/once" || return 1
+    printf '#!/bin/sh\nexit 1\n' > "$T/fakebin/cp" || return 1
+    chmod +x "$T/fakebin/cp" || return 1
+    if t_belka switch > /dev/null 2> "$T/err"; then
+        printf 'sin .db deberia fallar\n' >&2
+        return 1
+    fi
+    grep -q 'el mirror puede estar sincronizando' "$T/err" || return 1
+    grep -q 'BELKA_ARCH_MIRROR' "$T/err"
+}
+
+test_arch_download_hint() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra lostfoo 1.0-1 lostfoo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "lostfoo",\n]\n' | t_toml || return 1
+    rm -f "$T/mirror/extra/os/x86_64/lostfoo-1.0-1-x86_64.pkg.tar.zst" ||
+        return 1
+
+    if t_belka switch > /dev/null 2> "$T/err"; then
+        printf 'un paquete ausente deberia fallar\n' >&2
+        return 1
+    fi
+    grep -q 'el mirror puede estar sincronizando' "$T/err" || return 1
+    grep -q 'BELKA_ARCH_MIRROR' "$T/err" || return 1
+    [ ! -d "$T/prefix/store/lostfoo/1.0-1/tree" ] || return 1
+    # Sin estado a medias: ni origen ni lock.
+    [ ! -e "$T/state/lostfoo" ] || return 1
+    [ ! -e "$T/xdg/belka/belka.lock" ]
+}
+
+test_arch_index_old_cache() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra oldcache 1.0-1 oldcache || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "oldcache",\n]\n' | t_toml || return 1
+
+    # Cache de formato anterior (6 columnas, sin tamanos): se re-parsea el .db.
+    mkdir -p "$T/cache/dc/arch" || return 1
+    {
+        printf 'oldcache\t1.0-1\toldcache-1.0-1-x86_64.pkg.tar.zst\t%s\tglibc\t\n' \
+            "$SHA_A"
+        printf 'coreplaceholder\t1.0-1\tx\t%s\t\t\n' "$SHA_A"
+    } > "$T/cache/dc/arch/extra.tsv" || return 1
+    cp "$T/cache/dc/arch/extra.tsv" "$T/cache/dc/arch/core.tsv" || return 1
+
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -x "$T/prefix/current/bin/oldcache" ] || return 1
+    [ "$(awk -F'\t' '$1 == "oldcache" { print NF }' \
+        "$T/cache/dc/arch/extra.tsv")" = 8 ] || return 1
+}
+
 t_run test_rebuild_tar
 t_run test_rebuild_appimage_local
 t_run test_rebuild_dry_run
@@ -3142,6 +4481,47 @@ t_run test_ui_streams_quiet_and_json
 t_run test_ui_shared_column_format
 t_run test_unknown_subcommand_and_help
 t_run test_switch_without_prefix_env_preserves_keep_count
+t_run test_arch_switch_basic
+t_run test_arch_fixed_version
+t_run test_arch_repo_auto
+t_run test_arch_unsupported_machine
+t_run test_arch_hash_mismatch
+t_run test_arch_epoch
+t_run test_arch_install_script_not_executed
+t_run test_arch_unsafe_symlink_rejected
+t_run test_arch_abs_symlink_internal
+t_run test_arch_abs_symlink_outside
+t_run test_arch_link_traversal
+t_run test_arch_desktop_symlink_skipped
+t_run test_arch_gpg_auto_warns_once
+t_run test_arch_gpg_require_and_off
+t_run test_arch_preflight_missing_lib
+t_run test_arch_preflight_glibc
+t_run test_arch_add_rm
+t_run test_arch_name_collision
+t_run test_arch_offline_reuse
+t_run test_arch_no_bins
+t_run test_arch_deps_system_skipped
+t_run test_arch_deps_versioned_provides
+t_run test_arch_deps_install_and_wrapper
+t_run test_arch_deps_chain
+t_run test_arch_deps_exclusion_abort
+t_run test_arch_deps_exclude_config
+t_run test_arch_deps_limit_abort
+t_run test_arch_deps_unresolved_warn_and_strict
+t_run test_arch_deps_prefer_system_false
+t_run test_arch_deps_rm_orphan
+t_run test_arch_deps_no_deps
+t_run test_arch_update_diff_rollback
+t_run test_arch_rollback_epoch
+t_run test_arch_lock_stale_package
+t_run test_arch_lock_stale_sha
+t_run test_arch_lock_stale_dep
+t_run test_arch_hostile_index
+t_run test_arch_size_info
+t_run test_arch_db_retry
+t_run test_arch_download_hint
+t_run test_arch_index_old_cache
 
 printf '\n%d tests, %d fallidos (%s)\n' "$TESTS_RUN" "$TESTS_FAIL" "$BELKA_SH"
 [ "$TESTS_FAIL" -eq 0 ]
