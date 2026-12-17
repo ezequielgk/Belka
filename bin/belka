@@ -3105,22 +3105,47 @@ belka_arch_parse_db() {
             ' "$_belka_arch_pd_f" >> "$_belka_arch_pd_out"
         done
     # Quita filas invalidas y duplicados por nombre (la db trae uno por paquete).
+    # Los campos del indice son datos externos: se aceptan solo los caracteres
+    # que Arch permite en cada uno. En depends/provides se descartan las
+    # entradas invalidas; si el nombre, la version, el archivo o el sha no son
+    # validos se descarta la fila completa.
     awk -F'\t' '
+        function okdep(s) {
+            return s ~ /^[A-Za-z0-9@._+-]+([<>=]+[A-Za-z0-9@._+:~-]+)?$/
+        }
+        function okpro(s) {
+            return s ~ /^[A-Za-z0-9@._+-]+(=[A-Za-z0-9@._+:~-]+)?$/
+        }
         NF < 6 || NF > 8 { next }
-        $1 !~ /^[A-Za-z0-9._+-]+$/ { next }
-        $2 == "" || $2 ~ /^\.+$/ { next }
-        $3 == "" || $3 ~ /\// || $3 ~ /^\.\.?$/ { next }
+        $1 !~ /^[A-Za-z0-9@._+-]+$/ { next }
+        $2 == "" || $2 !~ /^[A-Za-z0-9@._+:~-]+$/ || $2 ~ /^\.+$/ { next }
+        $3 == "" || $3 !~ /^[A-Za-z0-9@._+-:]+$/ || $3 ~ /^\.\.?$/ { next }
         $4 !~ /^[0-9A-Fa-f]+$/ || length($4) != 64 { next }
         {
-            dep = ($5 == "" ? "-" : $5)
-            pro = ($6 == "" ? "-" : $6)
+            dep = ""
+            if ($5 != "") {
+                n = split($5, d, ",")
+                for (i = 1; i <= n; i++) {
+                    if (d[i] == "" || !okdep(d[i])) continue
+                    dep = dep (dep == "" ? "" : ",") d[i]
+                }
+            }
+            pro = ""
+            if ($6 != "") {
+                n = split($6, p, ",")
+                for (i = 1; i <= n; i++) {
+                    if (p[i] == "" || !okpro(p[i])) continue
+                    pro = pro (pro == "" ? "" : ",") p[i]
+                }
+            }
             cs = ($7 ~ /^[0-9]+$/) ? $7 : ""
             is = ($8 ~ /^[0-9]+$/) ? $8 : ""
         }
-        !seen[$1]++ {
+        seen[$1]++ { next }
+        {
             # Los campos vacios se marcan con "-" para que 'read' con
             # IFS=<tabulador> no los colapse con el siguiente.
-            print $1 "\t" $2 "\t" $3 "\t" $4 "\t" dep "\t" pro "\t" cs "\t" is
+            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", $1, $2, $3, $4, (dep == "" ? "-" : dep), (pro == "" ? "-" : pro), cs, is
         }
     ' "$_belka_arch_pd_out" > "$_belka_arch_pd_out.uniq"
     _belka_arch_pd_rc=$?

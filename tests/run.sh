@@ -4228,6 +4228,96 @@ test_arch_lock_stale_dep() {
     done
 }
 
+test_arch_hostile_index() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra hostok 1.0-1 hostok || return 1
+    t_arch_lib "$T/mirror" extra libok 1.0-1 'libok.so' glibc || return 1
+
+    # Paquete real cuyas dependencias traen comilla, espacio, $(...) y ';'.
+    _src=$T/mirror/.build/hostdep
+    mkdir -p "$_src/usr/bin" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$_src/usr/bin/hostdep" || return 1
+    chmod +x "$_src/usr/bin/hostdep" || return 1
+    t_arch_publish "$T/mirror" extra hostdep 1.0-1 "$_src" || return 1
+    _desc=$T/mirror/.db/extra/hostdep-1.0-1/desc
+    {
+        printf '%%DEPENDS%%\n%s\n\n' 'libok.so'
+        printf '%%DEPENDS%%\n%s\n\n' "libx'; touch $T/pwn-dep; echo '"
+        printf '%%DEPENDS%%\n%s\n\n' '$(touch $T/pwn-dep2)'
+        printf '%%DEPENDS%%\n%s\n\n' 'liby so'
+        printf '%%DEPENDS%%\n%s\n\n' 'libz;rm -rf /'
+        printf '%%PROVIDES%%\n%s\n\n' 'libp.so=$(touch $T/pwn-pro)'
+    } >> "$_desc" || return 1
+
+    # Entradas con nombre, version o archivo hostiles: fila completa descartada.
+    mkdir -p "$T/mirror/.db/extra/badname-1.0-1" || return 1
+    {
+        printf '%%FILENAME%%\nbadname-1.0-1-x86_64.pkg.tar.zst\n\n'
+        printf '%%NAME%%\n%s\n\n' "badname'; touch $T/pwn-name; echo '"
+        printf '%%VERSION%%\n1.0-1\n\n'
+        printf '%%SHA256SUM%%\n%s\n\n' "$SHA_A"
+        printf '%%DEPENDS%%\nglibc\n\n'
+    } > "$T/mirror/.db/extra/badname-1.0-1/desc" || return 1
+    mkdir -p "$T/mirror/.db/extra/badver-1.0-1" || return 1
+    {
+        printf '%%FILENAME%%\nbadver-1.0-1-x86_64.pkg.tar.zst\n\n'
+        printf '%%NAME%%\nbadver\n\n'
+        printf '%%VERSION%%\n1.0/../../x\n\n'
+        printf '%%SHA256SUM%%\n%s\n\n' "$SHA_A"
+    } > "$T/mirror/.db/extra/badver-1.0-1/desc" || return 1
+    mkdir -p "$T/mirror/.db/extra/badfn-1.0-1" || return 1
+    _badfn='../$(touch '"$T"'/pwn-fn)-x86_64.pkg.tar.zst'
+    {
+        printf '%%FILENAME%%\n%s\n\n' "$_badfn"
+        printf '%%NAME%%\nbadfn\n\n'
+        printf '%%VERSION%%\n1.0-1\n\n'
+        printf '%%SHA256SUM%%\n%s\n\n' "$SHA_A"
+    } > "$T/mirror/.db/extra/badfn-1.0-1/desc" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+
+    printf '[arch]\npackages = [\n  "hostok",\n  "hostdep",\n]\n' | t_toml ||
+        return 1
+    t_belka switch > "$T/out" 2> "$T/err" || return 1
+
+    # Las dependencias hostiles nunca llegaron al indice ni al lanzador.
+    if grep -q 'touch' "$T/cache/dc/arch/extra.tsv"; then
+        printf 'el indice conserva datos hostiles\n' >&2
+        return 1
+    fi
+    _link=$T/prefix/current/bin/hostdep
+    [ -f "$_link" ] && [ ! -L "$_link" ] || return 1
+    t_line "$_link" \
+        "LD_LIBRARY_PATH='$T/prefix/store/libok/1.0-1/tree/usr/lib'\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" ||
+        return 1
+    if grep -q "touch\|rm -rf\|pwn" "$_link"; then
+        printf 'el lanzador conserva datos hostiles\n' >&2
+        return 1
+    fi
+    [ -z "$(find "$T" -maxdepth 1 -name 'pwn-*' 2>/dev/null)" ] || return 1
+    [ -z "$(find "$T/prefix" "$T/state" -name '*pwn*' 2>/dev/null)" ] ||
+        return 1
+    if grep -q "touch\|rm -rf" "$T/xdg/belka/belka.lock"; then
+        printf 'el lock conserva datos hostiles\n' >&2
+        return 1
+    fi
+    [ "$(ls "$T/prefix/store")" = "$(printf 'hostdep\nhostok\nlibok')" ] ||
+        return 1
+
+    # Las filas descartadas no existen para el resolvedor.
+    for _bad in badname badver badfn; do
+        printf '[arch]\npackages = [\n  "%s",\n]\n' "$_bad" | t_toml ||
+            return 1
+        if t_belka switch > /dev/null 2> "$T/err"; then
+            printf 'la entrada hostil %s no deberia existir\n' "$_bad" >&2
+            return 1
+        fi
+        grep -q 'no está en los repos oficiales de Arch' "$T/err" ||
+            return 1
+    done
+    [ -z "$(find "$T" -maxdepth 1 -name 'pwn-*' 2>/dev/null)" ]
+}
+
 test_arch_size_info() {
     t_arch_can || return 0
     T=$(t_sandbox)
@@ -4427,6 +4517,7 @@ t_run test_arch_rollback_epoch
 t_run test_arch_lock_stale_package
 t_run test_arch_lock_stale_sha
 t_run test_arch_lock_stale_dep
+t_run test_arch_hostile_index
 t_run test_arch_size_info
 t_run test_arch_db_retry
 t_run test_arch_download_hint
