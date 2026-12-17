@@ -4066,6 +4066,27 @@ EOF
         return $BELKA_EX_INSTALL
     fi
 
+    # Sin cache de dependencias se resuelve contra el indice; para que el
+    # resultado sea el mismo que con cache, se respeta lo que fija el lock.
+    if [ "${BELKA_ARCH_DEPS_GUARD:-0}" -eq 1 ] &&
+       belka_dc_lock_lookup "$_belka_arch_do_pkgname"; then
+        _belka_arch_do_root=${BELKA_ARCH_DEPS_ROOT:-$_belka_arch_do_parent}
+        if ! belka_dc_version_eq "$BELKA_ARCH_DEP_VERSION" \
+            "$BELKA_DC_LK_VERSION"; then
+            belka_log ERROR "$_belka_arch_do_pkgname: el lock pide $BELKA_DC_LK_VERSION y el índice tiene $BELKA_ARCH_DEP_VERSION"
+            belka_log ERROR "los mirrors de Arch solo conservan la versión actual"
+            belka_log ERROR "ejecutá: belka update $_belka_arch_do_root"
+            return $BELKA_EX_VERIFY
+        fi
+        if [ "$BELKA_ARCH_DEP_SHA" != "$BELKA_DC_LK_SHA" ]; then
+            belka_log ERROR "$_belka_arch_do_pkgname: el sha256 del índice cambió para la versión $BELKA_ARCH_DEP_VERSION"
+            belka_log ERROR "  en belka.lock: $(printf '%s' "$BELKA_DC_LK_SHA" | cut -c1-12)"
+            belka_log ERROR "  en el índice:  $(printf '%s' "$BELKA_ARCH_DEP_SHA" | cut -c1-12)"
+            belka_log ERROR "si el cambio es esperado, ejecutá: belka update $_belka_arch_do_root"
+            return $BELKA_EX_VERIFY
+        fi
+    fi
+
     _belka_arch_do_url=$(belka_arch_url "$BELKA_ARCH_DEP_REPO" \
         "$BELKA_ARCH_DEP_FILENAME")
     belka_dc_resolved_add "$_belka_arch_do_pkgname" "$BELKA_ARCH_DEP_VERSION" \
@@ -4102,6 +4123,60 @@ belka_arch_deps_finish() {
         "$BELKA_DC_DIR/arch.unresolved.tsv" | LC_ALL=C sort -u |
         tr '\n' ' ' | sed 's/ $//')
     ui_warn "Belka no instala intérpretes ni programas de Arch: $_belka_arch_df_list"
+    return 0
+}
+
+# 0 si corresponde contrastar el lock con el indice para este paquete.
+# Con 'belka update' (global o de ese paquete) se permite el cambio.
+belka_arch_lock_guard() {
+    _belka_arch_lg_root=${1:-}
+    [ -n "$_belka_arch_lg_root" ] || return 1
+    [ "${BELKA_DC_UPDATE:-0}" -eq 0 ] || return 1
+    if [ -n "${BELKA_DC_UPDATE_ONLY:-}" ] &&
+       [ "$BELKA_DC_UPDATE_ONLY" = "$_belka_arch_lg_root" ]; then
+        return 1
+    fi
+    return 0
+}
+
+# Contrasta una entrada del lock contra el indice actual antes de usarla.
+# Archivo: un paquete pineado que el mirror ya no tiene, o un sha distinto.
+# Argumentos: nombre version-lock sha-lock [paquete-declarado]
+belka_arch_lock_verify() {
+    _belka_arch_lv_name=$1
+    _belka_arch_lv_ver=$2
+    _belka_arch_lv_sha=$3
+    _belka_arch_lv_root=${4:-$_belka_arch_lv_name}
+    [ "${BELKA_DC_LOCK_LOADED:-0}" -eq 1 ] || return 0
+    [ "${BELKA_DC_OFFLINE:-0}" -eq 0 ] || return 0
+    belka_arch_lock_guard "$_belka_arch_lv_root" || return 0
+    _belka_arch_lv_found=0
+    for _belka_arch_lv_r in extra core; do
+        belka_arch_index_fetch "$_belka_arch_lv_r" || return $?
+        if belka_arch_lookup "$_belka_arch_lv_r" "$_belka_arch_lv_name"; then
+            _belka_arch_lv_found=1
+            break
+        fi
+    done
+    if [ "$_belka_arch_lv_found" -eq 0 ]; then
+        belka_log ERROR "$_belka_arch_lv_name: el índice de Arch ya no lo tiene (el lock pide $_belka_arch_lv_ver)"
+        belka_log ERROR "los mirrors de Arch solo conservan la versión actual"
+        belka_log ERROR "ejecutá: belka update $_belka_arch_lv_root"
+        return $BELKA_EX_VERIFY
+    fi
+    if ! belka_dc_version_eq "$BELKA_ARCH_VERSION" "$_belka_arch_lv_ver"; then
+        belka_log ERROR "$_belka_arch_lv_name: el lock pide $_belka_arch_lv_ver y el índice tiene $BELKA_ARCH_VERSION"
+        belka_log ERROR "los mirrors de Arch solo conservan la versión actual"
+        belka_log ERROR "ejecutá: belka update $_belka_arch_lv_root"
+        return $BELKA_EX_VERIFY
+    fi
+    if [ "$BELKA_ARCH_SHA" != "$_belka_arch_lv_sha" ]; then
+        belka_log ERROR "$_belka_arch_lv_name: el sha256 del índice cambió para la versión $_belka_arch_lv_ver"
+        belka_log ERROR "  en belka.lock: $(printf '%s' "$_belka_arch_lv_sha" | cut -c1-12)"
+        belka_log ERROR "  en el índice:  $(printf '%s' "$BELKA_ARCH_SHA" | cut -c1-12)"
+        belka_log ERROR "si el cambio es esperado, ejecutá: belka update $_belka_arch_lv_root"
+        return $BELKA_EX_VERIFY
+    fi
     return 0
 }
 
@@ -4180,6 +4255,8 @@ EOF
             */core/os/*) _belka_arch_dra_repo=core ;;
             *)           _belka_arch_dra_repo=extra ;;
         esac
+        belka_arch_lock_verify "$_belka_arch_dra_dep" "$BELKA_DC_LK_VERSION" \
+            "$BELKA_DC_LK_SHA" "${BELKA_ARCH_DEPS_ROOT:-$1}" || return $?
         belka_dc_resolved_add "$_belka_arch_dra_dep" "$BELKA_DC_LK_VERSION" \
             "$BELKA_DC_LK_SHA" "$BELKA_DC_LK_URL" arch \
             "arch:$_belka_arch_dra_repo" dep Utility N arch - - || return $?
@@ -4253,6 +4330,16 @@ belka_arch_deps_for() {
     [ "${BELKA_ARCH_NO_DEPS:-0}" -eq 0 ] || return 0
     [ "$_belka_arch_dff_mode" = none ] && return 0
     BELKA_ARCH_DEPS_MODE=$_belka_arch_dff_mode
+    BELKA_ARCH_DEPS_ROOT=$_belka_arch_dff_name
+    # Solo se contrastan las dependencias contra el lock si el paquete
+    # declarado se esta usando en la version que fija el lock.
+    BELKA_ARCH_DEPS_GUARD=0
+    if [ "${BELKA_DC_LOCK_LOADED:-0}" -eq 1 ] &&
+       belka_dc_lock_lookup "$_belka_arch_dff_name" &&
+       belka_dc_version_eq "$BELKA_DC_LK_VERSION" "$_belka_arch_dff_ver" &&
+       belka_arch_lock_guard "$_belka_arch_dff_name"; then
+        BELKA_ARCH_DEPS_GUARD=1
+    fi
     if [ -z "$_belka_arch_dff_deps" ]; then
         belka_arch_deps_cache_save "$_belka_arch_dff_name" \
             "$_belka_arch_dff_ver" "$_belka_arch_dff_mode"
@@ -4486,9 +4573,22 @@ belka_dc_resolve_arch() {
     # "-" significa: exponer todos los ejecutables de usr/bin.
     [ -n "$_belka_dc_ra_bins" ] || _belka_dc_ra_bins='-'
     BELKA_ARCH_PREFER=${BELKA_DC_ARCH_PREFER:-1}
+    BELKA_ARCH_DEPS_ROOT=$_belka_dc_ra_name
 
     belka_arch_check_arch || return $?
     _belka_dc_ra_source="arch:${_belka_dc_ra_repo:-auto}"
+    # Sin version fija, el lock manda aunque el cache de dependencias falte:
+    # borrar $BELKA_CACHE_DIR solo puede hacer mas lento el switch, no cambiar
+    # la version elegida.
+    _belka_dc_ra_locked=0
+    if [ -z "$_belka_dc_ra_ver" ] && [ "${BELKA_DC_LOCK_LOADED:-0}" -eq 1 ] &&
+       [ "${BELKA_DC_UPDATE:-0}" -eq 0 ] &&
+       { [ -z "${BELKA_DC_UPDATE_ONLY:-}" ] ||
+         [ "$BELKA_DC_UPDATE_ONLY" != "$_belka_dc_ra_name" ]; } &&
+       belka_dc_lock_lookup "$_belka_dc_ra_name"; then
+        _belka_dc_ra_ver=$BELKA_DC_LK_VERSION
+        _belka_dc_ra_locked=1
+    fi
     if belka_dc_lock_reuse "$_belka_dc_ra_name" arch \
         "$_belka_dc_ra_ver" "$_belka_dc_ra_source"; then
         _belka_dc_ra_reuse=1
@@ -4504,6 +4604,9 @@ belka_dc_resolve_arch() {
             _belka_dc_ra_reuse=0
         fi
         if [ "$_belka_dc_ra_reuse" -eq 1 ]; then
+            belka_arch_lock_verify "$_belka_dc_ra_name" \
+                "$BELKA_DC_LU_VERSION" "$BELKA_DC_LU_SHA" \
+                "$_belka_dc_ra_name" || return $?
             belka_dc_resolved_add "$_belka_dc_ra_name" "$BELKA_DC_LU_VERSION" \
                 "$BELKA_DC_LU_SHA" "$BELKA_DC_LU_URL" arch \
                 "$_belka_dc_ra_source" "$_belka_dc_ra_bins" Utility N arch - - ||
@@ -4537,6 +4640,12 @@ belka_dc_resolve_arch() {
         esac
     done
     if [ "$_belka_dc_ra_found" -eq 0 ]; then
+        if [ "$_belka_dc_ra_mismatch" -eq 1 ] && [ "$_belka_dc_ra_locked" -eq 1 ]; then
+            belka_log ERROR "$_belka_dc_ra_name: el lock pide $_belka_dc_ra_ver y el índice ya no lo tiene"
+            belka_log ERROR "los mirrors de Arch solo conservan la versión actual"
+            belka_log ERROR "ejecutá: belka update $_belka_dc_ra_name"
+            return $BELKA_EX_VERIFY
+        fi
         if [ "$_belka_dc_ra_mismatch" -eq 1 ]; then
             belka_log ERROR "$_belka_dc_ra_name: la versión $_belka_dc_ra_ver no está en los repos de Arch"
             belka_log ERROR "si querés la actual, quitá version = \"...\" de [arch.$_belka_dc_ra_name]"
@@ -4544,6 +4653,17 @@ belka_dc_resolve_arch() {
             belka_log ERROR "$_belka_dc_ra_name: no está en los repos oficiales de Arch (core/extra)"
         fi
         return $BELKA_EX_USAGE
+    fi
+    # Resolucion fresca de un paquete que el lock fija: si el mirror cambio el
+    # sha de la misma version, hay que abortar igual que con cache presente.
+    if [ "$_belka_dc_ra_locked" -eq 1 ] &&
+       belka_dc_lock_lookup "$_belka_dc_ra_name" &&
+       [ "$BELKA_ARCH_SHA" != "$BELKA_DC_LK_SHA" ]; then
+        belka_log ERROR "$_belka_dc_ra_name: el sha256 del índice cambió para la versión $BELKA_ARCH_VERSION"
+        belka_log ERROR "  en belka.lock: $(printf '%s' "$BELKA_DC_LK_SHA" | cut -c1-12)"
+        belka_log ERROR "  en el índice:  $(printf '%s' "$BELKA_ARCH_SHA" | cut -c1-12)"
+        belka_log ERROR "si el cambio es esperado, ejecutá: belka update $_belka_dc_ra_name"
+        return $BELKA_EX_VERIFY
     fi
     _belka_dc_ra_url=$(belka_arch_url "$_belka_dc_ra_used_repo" "$BELKA_ARCH_FILENAME")
     belka_dc_resolved_add "$_belka_dc_ra_name" "$BELKA_ARCH_VERSION" \
@@ -6055,6 +6175,35 @@ EOF
     fi
 }
 
+# Anota un origen para escribirlo recien cuando el rebuild haya terminado
+# bien. Asi una descarga fallida no deja estado de paquetes a medias.
+belka_dc_rebuild_origin_note() {
+    _belka_dc_ron_file=$1
+    shift
+    _belka_dc_ron_line=''
+    for _belka_dc_ron_v in "$@"; do
+        [ -n "$_belka_dc_ron_v" ] || _belka_dc_ron_v=-
+        _belka_dc_ron_line="$_belka_dc_ron_line$_belka_dc_ron_v$BELKA_TAB"
+    done
+    printf '%s\n' "${_belka_dc_ron_line%"$BELKA_TAB"}" >> "$_belka_dc_ron_file"
+}
+
+belka_dc_rebuild_origin_flush() {
+    _belka_dc_rof_file=$1
+    [ -f "$_belka_dc_rof_file" ] || return 0
+    while IFS=$BELKA_TAB read -r _belka_dc_rof_n _belka_dc_rof_k \
+        _belka_dc_rof_s _belka_dc_rof_v _belka_dc_rof_sha _belka_dc_rof_u \
+        _belka_dc_rof_e _belka_dc_rof_c _belka_dc_rof_t _belka_dc_rof_ty; do
+        [ -n "$_belka_dc_rof_n" ] || continue
+        belka_dc_origin_write "$_belka_dc_rof_n" "$_belka_dc_rof_k" \
+            "$_belka_dc_rof_s" "$_belka_dc_rof_v" "$_belka_dc_rof_sha" \
+            "$_belka_dc_rof_u" "$_belka_dc_rof_e" "$_belka_dc_rof_c" \
+            "$_belka_dc_rof_t" "$_belka_dc_rof_ty" || return 1
+    done < "$_belka_dc_rof_file"
+    rm -f "$_belka_dc_rof_file"
+    return 0
+}
+
 # Rebuild declarativo: resuelve, fija el lock y prepara store y generacion.
 belka_dc_rebuild() {
     belka_dc_resolve || return $?
@@ -6075,6 +6224,8 @@ belka_dc_rebuild() {
         return 0
     fi
 
+    _belka_dc_rb_origins=$BELKA_DC_DIR/rebuild.origins
+    : > "$_belka_dc_rb_origins" || return 1
     while IFS=$BELKA_TAB read -r _belka_dc_rb_name _belka_dc_rb_ver \
         _belka_dc_rb_sha _belka_dc_rb_url _belka_dc_rb_kind \
         _belka_dc_rb_source _belka_dc_rb_exec _belka_dc_rb_cat \
@@ -6097,13 +6248,15 @@ belka_dc_rebuild() {
            [ "$_belka_dc_rb_exec" = dep ]; then
             continue
         fi
-        belka_dc_origin_write "$_belka_dc_rb_name" "$_belka_dc_rb_kind" \
-            "$_belka_dc_rb_source" "$_belka_dc_rb_ver" "$_belka_dc_rb_sha" \
-            "$_belka_dc_rb_url" "$_belka_dc_rb_exec" "$_belka_dc_rb_cat" \
-            "$_belka_dc_rb_term" "$_belka_dc_rb_type" || return 1
+        belka_dc_rebuild_origin_note "$_belka_dc_rb_origins" \
+            "$_belka_dc_rb_name" "$_belka_dc_rb_kind" "$_belka_dc_rb_source" \
+            "$_belka_dc_rb_ver" "$_belka_dc_rb_sha" "$_belka_dc_rb_url" \
+            "$_belka_dc_rb_exec" "$_belka_dc_rb_cat" "$_belka_dc_rb_term" \
+            "$_belka_dc_rb_type" || return 1
     done < "$BELKA_DC_DIR/resolved.tsv"
 
     belka_arch_verify_set || return $?
+    belka_dc_rebuild_origin_flush "$_belka_dc_rb_origins" || return 1
 
     # El lock solo se fija cuando todas las descargas verificaron bien.
     belka_dc_lock_commit || return 1

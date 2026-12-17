@@ -4117,6 +4117,121 @@ test_arch_rollback_epoch() {
         '../../../store/foo/1_c1.0-1/tree/usr/bin/foo' ]
 }
 
+test_arch_lock_stale_package() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra oldfoo 1.0-1 oldfoo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "oldfoo",\n]\n' | t_toml || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+    _lock=$T/xdg/belka/belka.lock
+    cp "$_lock" "$T/lock.orig" || return 1
+    _gen=$(readlink "$T/prefix/current") || return 1
+
+    # El repo reemplaza la version pineada por otra.
+    t_arch_pkg "$T/mirror" extra oldfoo 2.0-1 oldfoo || return 1
+    rm -rf "$T/mirror/.db/extra/oldfoo-1.0-1" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+
+    # Borrar el cache no puede cambiar el resultado de diff.
+    _rc1=0
+    t_belka diff > "$T/d1o" 2> "$T/d1e" || _rc1=$?
+    [ "$_rc1" -ne 0 ] || return 1
+    rm -rf "$T/cache" || return 1
+    _rc2=0
+    t_belka diff > "$T/d2o" 2> "$T/d2e" || _rc2=$?
+    [ "$_rc1" -eq "$_rc2" ] || return 1
+    cmp -s "$T/d1e" "$T/d2e" || return 1
+
+    for _wipe in 0 1; do
+        if [ "$_wipe" -eq 1 ]; then rm -rf "$T/cache"; fi
+        if t_belka switch > "$T/out" 2> "$T/err"; then
+            printf 'un lock vencido deberia abortar (wipe=%s)\n' "$_wipe" >&2
+            return 1
+        fi
+        grep -q 'solo conservan la versión actual' "$T/err" || return 1
+        grep -q 'belka update oldfoo' "$T/err" || return 1
+        cmp -s "$_lock" "$T/lock.orig" || {
+            printf 'el lock no debe cambiar si el switch aborta\n' >&2
+            return 1
+        }
+        [ "$(readlink "$T/prefix/current")" = "$_gen" ] || return 1
+        [ -d "$T/prefix/store/oldfoo/1.0-1/tree" ] || return 1
+        [ ! -e "$T/prefix/store/oldfoo/2.0-1" ] || return 1
+    done
+}
+
+test_arch_lock_stale_sha() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra shafoo 1.0-1 shafoo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "shafoo",\n]\n' | t_toml || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+    _lock=$T/xdg/belka/belka.lock
+    cp "$_lock" "$T/lock.orig" || return 1
+
+    # Misma version, contenido distinto: el sha del indice cambia.
+    mkdir -p "$T/mirror/.build/shafoo/usr/share/shafoo" || return 1
+    printf 'republicado\n' > "$T/mirror/.build/shafoo/usr/share/shafoo/nota" ||
+        return 1
+    t_arch_pkg "$T/mirror" extra shafoo 1.0-1 shafoo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+
+    for _wipe in 0 1; do
+        if [ "$_wipe" -eq 1 ]; then rm -rf "$T/cache"; fi
+        if t_belka switch > "$T/out" 2> "$T/err"; then
+            printf 'un sha cambiado deberia abortar (wipe=%s)\n' "$_wipe" >&2
+            return 1
+        fi
+        grep -q 'sha256 del índice cambió' "$T/err" || return 1
+        grep -q 'belka update shafoo' "$T/err" || return 1
+        cmp -s "$_lock" "$T/lock.orig" || return 1
+    done
+}
+
+test_arch_lock_stale_dep() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,libstale' \
+        t_arch_pkg "$T/mirror" extra depfoo 1.0-1 depfoo || return 1
+    t_arch_lib "$T/mirror" extra libstale 1.0-1 'libstale.so=1-64' glibc ||
+        return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "depfoo",\n]\n' | t_toml || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+    grep -q "^libstale$(printf '\t')1.0-1" "$T/xdg/belka/belka.lock" ||
+        return 1
+    _lock=$T/xdg/belka/belka.lock
+    cp "$_lock" "$T/lock.orig" || return 1
+    _gen=$(readlink "$T/prefix/current") || return 1
+
+    # La dependencia pineada desaparece del indice.
+    t_arch_lib "$T/mirror" extra libstale 2.0-1 'libstale.so=2-64' glibc ||
+        return 1
+    rm -rf "$T/mirror/.db/extra/libstale-1.0-1" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+
+    for _wipe in 0 1; do
+        if [ "$_wipe" -eq 1 ]; then rm -rf "$T/cache"; fi
+        if t_belka switch > "$T/out" 2> "$T/err"; then
+            printf 'una dependencia vencida deberia abortar (wipe=%s)\n' \
+                "$_wipe" >&2
+            return 1
+        fi
+        grep -q 'solo conservan la versión actual' "$T/err" || return 1
+        # El hint apunta al paquete declarado, no a la dependencia.
+        grep -q 'belka update depfoo' "$T/err" || return 1
+        cmp -s "$_lock" "$T/lock.orig" || return 1
+        [ "$(readlink "$T/prefix/current")" = "$_gen" ] || return 1
+        [ ! -e "$T/prefix/store/libstale/2.0-1" ] || return 1
+    done
+}
+
+t_run test_arch_lock_stale_package
+t_run test_arch_lock_stale_sha
+t_run test_arch_lock_stale_dep
+
 t_run test_rebuild_tar
 t_run test_rebuild_appimage_local
 t_run test_rebuild_dry_run
