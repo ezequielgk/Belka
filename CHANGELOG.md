@@ -1,5 +1,51 @@
 # Changelog
 
+## 2.3.0
+
+### Novedades
+
+- Soporte para paquetes de los repositorios oficiales de Arch Linux (`core` y
+  `extra`) con la sección `[arch]` de `belka.toml`: `packages = ["ripgrep",
+  "extra/jq"]`, y subtablas `[arch.<paquete>]` para fijar `version`, elegir
+  `bin` o definir `deps`. `belka add --arch` y `belka rm --arch` editan la
+  configuración. Solo `x86_64`; sin AUR; requiere `zstd`; nunca ejecuta
+  scripts `.INSTALL`. El sha256 se verifica contra el índice oficial por
+  HTTPS y la firma GPG es opcional con `BELKA_ARCH_VERIFY` (`auto`, `1` o
+  `0`); sin llavero de Arch se avisa una vez.
+- Resolución de dependencias de `%DEPENDS%` (nunca `optdepends` ni
+  `makedepends`): lo que el sistema ya tiene (por soname/`ldconfig` o
+  ejecutable) se omite y no se sigue su árbol; lo que falta se instala desde
+  Arch como `dep` en la misma generación. `prefer_system = false` instala
+  desde Arch salvo la lista de exclusión; `[arch] exclude` y
+  `BELKA_ARCH_EXCLUDE` amplían esa lista (glibc, loader, pila gráfica,
+  gtk/qt/electron). `deps = "auto" | "none" | "strict"` y `--no-deps`.
+- Los paquetes con dependencias instaladas exponen un lanzador que prefija
+  `LD_LIBRARY_PATH` y hace `exec` del binario real; sin dependencias se
+  mantiene el symlink. La verificación final usa `readelf -d` (nunca corre
+  `ldd` sobre los binarios descargados).
+- `rebuild` y `switch` muestran "Descarga: X MB, instalado: Y MB" con
+  `%CSIZE%`/`%ISIZE%` del índice antes de descargar paquetes de Arch.
+
+### Correcciones
+
+- La verificación del lock contra el índice detecta un paquete o dependencia
+  cuyo archivo o sha256 ya no coincide con el índice actual (por ejemplo,
+  mirrors que solo conservan la versión vigente): aborta sin dejar estado a
+  medias e indica el paquete y `belka update <nombre>`. Borrar el caché no
+  cambia el resultado de `diff` ni de `switch`, solo la velocidad.
+- Los campos del índice (nombre, versión, dependencias, provides y archivo)
+  se validan contra los caracteres permitidos por Arch; las entradas
+  inválidas se descartan.
+- Ante un 404 o un sha256 incorrecto se sugiere reintentar o definir
+  `BELKA_ARCH_MIRROR`; los `.db` se reintentan una sola vez a los 2 segundos.
+- `[arch] exclude` acepta cualquier cantidad de espacios entre globs.
+
+### Notas
+
+- `belka upgrade` no actualiza paquetes `[arch]`: los cambios se aplican con
+  `belka switch`. `belka gc` todavía no limpia dependencias huérfanas del
+  store.
+
 ## 2.2.8
 
 ### Correcciones
