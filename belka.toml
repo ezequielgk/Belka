@@ -121,7 +121,8 @@ local = [
 #   Formato:  lista de "paquete" o "repo/paquete" (repo: core o extra)
 #   Notas:
 #     - Solo x86_64; el sha256 se verifica contra el índice oficial por HTTPS
-#     - Requiere zstd; no ejecuta .INSTALL ni resuelve dependencias (etapa A)
+#     - Requiere zstd; no ejecuta .INSTALL; resuelve las dependencias de
+#       %DEPENDS% (nunca optdepends ni makedepends)
 #     - Los programas que dependen de rutas fijas de /usr/share o de librerías
 #       de Arch pueden no funcionar
 [arch]
@@ -129,7 +130,8 @@ packages = [
   # "ripgrep",
   # "extra/jq",
 ]
-# true: si el sistema ya tiene el paquete, no se instala (etapa B)
+# true: si el sistema ya tiene una dependencia, no se instala;
+# false: se instala desde Arch (salvo la lista de exclusión)
 prefer_system = true
 # Globs de dependencias que Belka nunca instala (se asumen del sistema).
 # La lista base (glibc, loader, pila gráfica, gtk/qt) ya viene incluida.
@@ -139,7 +141,7 @@ prefer_system = true
 # [arch.neovim]
 # version = "0.11.4-1"   # fija la versión
 # bin = ["nvim"]         # ejecutables a exponer (por defecto, todo usr/bin)
-# deps = "auto"          # auto | none | strict (etapa B)
+# deps = "auto"          # auto | none | strict
 
 
 # Rebuild
