@@ -1179,16 +1179,19 @@ belka_dc_load() {
                     belka_log ERROR "clave duplicada en belka.toml: $_belka_dc_key"
                     return 1
                 }
-                if ! printf '%s\n' "$_belka_dc_val" | awk '
-                    { n = split($0, a, " ")
-                      for (i = 1; i <= n; i++)
-                          if (a[i] == "" || a[i] ~ /[^A-Za-z0-9._?*+-]/)
+                _belka_dc_arch_excl_norm=$(printf '%s\n' "$_belka_dc_val" | awk '
+                    { out = ""; n = split($0, a, /[ \t]+/)
+                      for (i = 1; i <= n; i++) {
+                          if (a[i] == "") continue
+                          if (a[i] ~ /[^A-Za-z0-9._?*+-]/)
                               exit 1
-                      exit 0 }'; then
+                          out = out (out == "" ? "" : " ") a[i]
+                      }
+                      print out; exit 0 }') || {
                     belka_log ERROR "belka.toml: arch.exclude admite globs separados por espacios"
                     return 1
-                fi
-                _belka_dc_arch_exclude=$_belka_dc_val
+                }
+                _belka_dc_arch_exclude=$_belka_dc_arch_excl_norm
                 _belka_dc_seen_arch_exclude=1
                 ;;
             arch.*)
@@ -3062,7 +3065,7 @@ belka_arch_index_tsv() {
 }
 
 # Extrae un .db de pacman (tar.gz con un <pkg>/desc por paquete) a un TSV.
-# Columnas: nombre, version, archivo, sha256, depends, provides.
+# Columnas: nombre, version, archivo, sha256, depends, provides, csize, isize.
 # Argumentos: repo archivo-db archivo-tsv-salida
 belka_arch_parse_db() {
     _belka_arch_pd_repo=$1
@@ -3084,7 +3087,7 @@ belka_arch_parse_db() {
     find "$_belka_arch_pd_dir" -type f -name desc -print 2>/dev/null |
         LC_ALL=C sort | while IFS= read -r _belka_arch_pd_f; do
             awk '
-                BEGIN { name = ""; ver = ""; fn = ""; sha = ""; dep = ""; pro = ""; sec = "" }
+                BEGIN { name = ""; ver = ""; fn = ""; sha = ""; dep = ""; pro = ""; cs = ""; is = ""; sec = "" }
                 /^%[A-Z0-9]+%$/ { sec = substr($0, 2, length($0) - 2); next }
                 $0 == "" { next }
                 sec == "NAME" && name == "" { name = $0; next }
@@ -3093,19 +3096,32 @@ belka_arch_parse_db() {
                 sec == "SHA256SUM" { sha = $0; next }
                 sec == "DEPENDS" { dep = dep (dep == "" ? "" : ",") $0; next }
                 sec == "PROVIDES" { pro = pro (pro == "" ? "" : ",") $0; next }
+                sec == "CSIZE" { cs = $0; next }
+                sec == "ISIZE" { is = $0; next }
                 END {
                     if (name != "" && ver != "" && fn != "" && sha != "")
-                        printf "%s\t%s\t%s\t%s\t%s\t%s\n", name, ver, fn, sha, dep, pro
+                        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", name, ver, fn, sha, dep, pro, cs, is
                 }
             ' "$_belka_arch_pd_f" >> "$_belka_arch_pd_out"
         done
     # Quita filas invalidas y duplicados por nombre (la db trae uno por paquete).
     awk -F'\t' '
-        NF < 6 { next }
+        NF < 6 || NF > 8 { next }
         $1 !~ /^[A-Za-z0-9._+-]+$/ { next }
+        $2 == "" || $2 ~ /^\.+$/ { next }
         $3 == "" || $3 ~ /\// || $3 ~ /^\.\.?$/ { next }
         $4 !~ /^[0-9A-Fa-f]+$/ || length($4) != 64 { next }
-        !seen[$1]++ { print }
+        {
+            dep = ($5 == "" ? "-" : $5)
+            pro = ($6 == "" ? "-" : $6)
+            cs = ($7 ~ /^[0-9]+$/) ? $7 : ""
+            is = ($8 ~ /^[0-9]+$/) ? $8 : ""
+        }
+        !seen[$1]++ {
+            # Los campos vacios se marcan con "-" para que 'read' con
+            # IFS=<tabulador> no los colapse con el siguiente.
+            print $1 "\t" $2 "\t" $3 "\t" $4 "\t" dep "\t" pro "\t" cs "\t" is
+        }
     ' "$_belka_arch_pd_out" > "$_belka_arch_pd_out.uniq"
     _belka_arch_pd_rc=$?
     rm -rf "$_belka_arch_pd_dir"
@@ -3134,6 +3150,13 @@ belka_arch_index_fetch() {
             ;;
     esac
     _belka_arch_if_tsv=$(belka_arch_index_tsv "$_belka_arch_if_repo")
+    # Un indice cacheado de formato anterior (sin tamanos) se descarta para
+    # re-parsear el .db.
+    if [ -s "$_belka_arch_if_tsv" ] &&
+       ! awk -F'\t' 'NR == 1 { exit(NF == 8 ? 0 : 1) }' \
+           "$_belka_arch_if_tsv" 2>/dev/null; then
+        rm -f "$_belka_arch_if_tsv"
+    fi
     if belka_index_fresh "$_belka_arch_if_tsv"; then
         return 0
     fi
@@ -3152,10 +3175,15 @@ belka_arch_index_fetch() {
         return 1
     }
     if ! belka_download "$_belka_arch_if_url" "$_belka_arch_if_db"; then
-        rm -f "$_belka_arch_if_db"
-        belka_log ERROR "no se pudo descargar $_belka_arch_if_url"
-        belka_log ERROR "probá otro mirror con BELKA_ARCH_MIRROR"
-        return $BELKA_EX_DOWNLOAD
+        # Un solo reintento: los mirrors suelen devolver 404 mientras
+        # sincronizan el .db.
+        sleep 2
+        if ! belka_download "$_belka_arch_if_url" "$_belka_arch_if_db"; then
+            rm -f "$_belka_arch_if_db"
+            belka_log ERROR "no se pudo descargar $_belka_arch_if_url"
+            belka_log ERROR "el mirror puede estar sincronizando; probá de nuevo o definí BELKA_ARCH_MIRROR"
+            return $BELKA_EX_DOWNLOAD
+        fi
     fi
     _belka_arch_if_new=$_belka_arch_if_tsv.tmp.$$
     if ! belka_arch_parse_db "$_belka_arch_if_repo" "$_belka_arch_if_db" "$_belka_arch_if_new"; then
@@ -3187,9 +3215,12 @@ belka_arch_lookup() {
     ' "$_belka_arch_lk_tsv")
     if [ -n "$_belka_arch_lk_line" ]; then
         IFS=$BELKA_TAB read -r _belka_arch_lk_name BELKA_ARCH_VERSION \
-            BELKA_ARCH_FILENAME BELKA_ARCH_SHA _belka_arch_lk_dep _belka_arch_lk_pro <<EOF
+            BELKA_ARCH_FILENAME BELKA_ARCH_SHA _belka_arch_lk_dep _belka_arch_lk_pro \
+            BELKA_ARCH_CSIZE BELKA_ARCH_ISIZE <<EOF
 $_belka_arch_lk_line
 EOF
+        [ "$_belka_arch_lk_dep" = - ] && _belka_arch_lk_dep=''
+        [ "$_belka_arch_lk_pro" = - ] && _belka_arch_lk_pro=''
         return 0
     fi
     if awk -F'\t' -v n="$_belka_arch_lk_name" '$1 == n { found = 1; exit } END { exit(found ? 0 : 1) }' "$_belka_arch_lk_tsv"; then
@@ -3737,9 +3768,12 @@ belka_arch_dep_lookup() {
         BELKA_ARCH_DEP_REPO=$_belka_arch_dl2_r
         IFS=$BELKA_TAB read -r _belka_arch_dl2_x BELKA_ARCH_DEP_VERSION \
             BELKA_ARCH_DEP_FILENAME BELKA_ARCH_DEP_SHA \
-            BELKA_ARCH_DEP_DEPS BELKA_ARCH_DEP_PRO <<EOF
+            BELKA_ARCH_DEP_DEPS BELKA_ARCH_DEP_PRO \
+            BELKA_ARCH_CSIZE BELKA_ARCH_ISIZE <<EOF
 $_belka_arch_dl2_line
 EOF
+        [ "$BELKA_ARCH_DEP_DEPS" = - ] && BELKA_ARCH_DEP_DEPS=''
+        [ "$BELKA_ARCH_DEP_PRO" = - ] && BELKA_ARCH_DEP_PRO=''
         BELKA_ARCH_DEP_NAME=$_belka_arch_dl2_name
         return 0
     done
@@ -4126,6 +4160,24 @@ belka_arch_deps_finish() {
     return 0
 }
 
+# Paquete declarado del que depende un paquete (para sugerir 'belka update').
+belka_arch_root_for() {
+    _belka_arch_rf_cur=$1
+    _belka_arch_rf_i=0
+    while [ "$_belka_arch_rf_i" -lt "${BELKA_ARCH_DEP_DEPTH:-8}" ]; do
+        belka_arch_dep_declared "$_belka_arch_rf_cur" && {
+            printf '%s\n' "$_belka_arch_rf_cur"
+            return 0
+        }
+        _belka_arch_rf_p=$(belka_arch_dep_parents "$_belka_arch_rf_cur" |
+            cut -d, -f1)
+        [ -n "$_belka_arch_rf_p" ] || break
+        _belka_arch_rf_cur=$_belka_arch_rf_p
+        _belka_arch_rf_i=$((_belka_arch_rf_i + 1))
+    done
+    printf '%s\n' "$1"
+}
+
 # 0 si corresponde contrastar el lock con el indice para este paquete.
 # Con 'belka update' (global o de ese paquete) se permite el cambio.
 belka_arch_lock_guard() {
@@ -4178,6 +4230,46 @@ belka_arch_lock_verify() {
         return $BELKA_EX_VERIFY
     fi
     return 0
+}
+
+# Mensaje cuando falla la descarga de un paquete de Arch.
+belka_arch_download_hint() {
+    _belka_arch_dh_name=$1
+    _belka_arch_dh_ver=${2:-}
+    if [ -n "$_belka_arch_dh_ver" ]; then
+        _belka_arch_dh_label="$_belka_arch_dh_name $_belka_arch_dh_ver"
+    else
+        _belka_arch_dh_label=$_belka_arch_dh_name
+    fi
+    belka_log ERROR "$_belka_arch_dh_label: el mirror puede estar sincronizando"
+    belka_log ERROR "probá de nuevo o definí BELKA_ARCH_MIRROR"
+    [ "${BELKA_DC_LOCK_LOADED:-0}" -eq 1 ] || return 0
+    belka_dc_lock_lookup "$_belka_arch_dh_name" || return 0
+    _belka_arch_dh_root=$(belka_arch_root_for "$_belka_arch_dh_name")
+    belka_log ERROR "los mirrors de Arch solo conservan la versión actual"
+    belka_log ERROR "si la versión cambió, ejecutá: belka update $_belka_arch_dh_root"
+    return 0
+}
+
+# Tamano en MB con un decimal (el indice lo publica en bytes).
+belka_arch_size_mb() {
+    awk -v n="$1" 'BEGIN { printf "%.1f", n / 1048576 }'
+}
+
+# Texto "Descarga: X MB, instalado: Y MB" si el indice tiene los tamanos.
+belka_arch_size_info() {
+    _belka_arch_si_name=$1
+    _belka_arch_si_ver=$2
+    for _belka_arch_si_r in extra core; do
+        belka_arch_lookup "$_belka_arch_si_r" "$_belka_arch_si_name" \
+            "$_belka_arch_si_ver" || continue
+        [ -n "$BELKA_ARCH_CSIZE" ] && [ -n "$BELKA_ARCH_ISIZE" ] || continue
+        printf 'Descarga: %s MB, instalado: %s MB' \
+            "$(belka_arch_size_mb "$BELKA_ARCH_CSIZE")" \
+            "$(belka_arch_size_mb "$BELKA_ARCH_ISIZE")"
+        return 0
+    done
+    return 1
 }
 
 belka_arch_deps_cache_file() {
@@ -4925,7 +5017,14 @@ belka_dc_store_ensure() {
         return 0
     fi
 
-    belka_dc_blob_fetch "$_belka_dc_se_url" "$_belka_dc_se_sha" || return $?
+    belka_dc_blob_fetch "$_belka_dc_se_url" "$_belka_dc_se_sha"
+    _belka_dc_se_rc=$?
+    if [ "$_belka_dc_se_rc" -ne 0 ]; then
+        if [ "$_belka_dc_se_type" = arch ]; then
+            belka_arch_download_hint "$_belka_dc_se_name" "$_belka_dc_se_ver"
+        fi
+        return $_belka_dc_se_rc
+    fi
 
     if [ "$_belka_dc_se_type" = arch ]; then
         if belka_arch_verify_decide; then
@@ -6235,6 +6334,11 @@ belka_dc_rebuild() {
         _belka_dc_rb_tree=$(belka_dc_store_tree "$_belka_dc_rb_name" "$_belka_dc_rb_ver" "$_belka_dc_rb_type")
         if [ "${BELKA_DC_INTERNAL:-0}" -eq 0 ] && [ ! -d "$_belka_dc_rb_tree" ]; then
             ui_step "Descargando $_belka_dc_rb_name $_belka_dc_rb_ver"
+            if [ "$_belka_dc_rb_type" = arch ] &&
+               _belka_dc_rb_size=$(belka_arch_size_info "$_belka_dc_rb_name" \
+                   "$_belka_dc_rb_ver"); then
+                ui_info "$_belka_dc_rb_size"
+            fi
         fi
         belka_dc_store_ensure "$_belka_dc_rb_name" "$_belka_dc_rb_ver" \
             "$_belka_dc_rb_sha" "$_belka_dc_rb_url" "$_belka_dc_rb_type" ||

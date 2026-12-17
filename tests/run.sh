@@ -3921,7 +3921,7 @@ test_arch_deps_exclude_config() {
     t_arch_db "$T/mirror" extra || return 1
     {
         printf '[arch]\npackages = [\n  "yfoo",\n]\n'
-        printf 'exclude = "libcustom*"\n'
+        printf 'exclude = "   libcustom*    otromas  "\n'
     } | t_toml || return 1
 
     # El glob configurado entra en la lista de exclusión: falta y aborta.
@@ -3932,8 +3932,8 @@ test_arch_deps_exclude_config() {
     grep -q 'libcustom.so.1' "$T/err" || return 1
     grep -q 'lista de exclusión' "$T/err" || return 1
 
-    # El parser expone la clave normalizada.
-    t_belka __dc-dump | grep -qxF 'arch.exclude	libcustom*' || return 1
+    # El parser expone la clave normalizada (espacios múltiples colapsados).
+    t_belka __dc-dump | grep -qxF 'arch.exclude	libcustom* otromas' || return 1
 }
 
 test_arch_deps_limit_abort() {
@@ -4228,9 +4228,108 @@ test_arch_lock_stale_dep() {
     done
 }
 
-t_run test_arch_lock_stale_package
-t_run test_arch_lock_stale_sha
-t_run test_arch_lock_stale_dep
+test_arch_size_info() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra sizefoo 1.0-1 sizefoo || return 1
+    {
+        printf '%%CSIZE%%\n%s\n\n' 1048576
+        printf '%%ISIZE%%\n%s\n\n' 2097152
+    } >> "$T/mirror/.db/extra/sizefoo-1.0-1/desc" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "sizefoo",\n]\n' | t_toml || return 1
+
+    t_belka switch > "$T/out" 2> "$T/err" || return 1
+    grep -q 'Descarga: 1.0 MB, instalado: 2.0 MB' "$T/out" || return 1
+
+    # Con el store ya armado no se anuncia descarga.
+    t_belka switch > "$T/out2" 2>&1 || return 1
+    if grep -q 'Descarga:' "$T/out2"; then
+        printf 'no deberia anunciar descarga sin descargar\n' >&2
+        return 1
+    fi
+}
+
+test_arch_db_retry() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra retfoo 1.0-1 retfoo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "retfoo",\n]\n' | t_toml || return 1
+
+    # cp que falla una vez para los .db y despues anda (el mirror es file://).
+    {
+        printf '#!/bin/sh\n'
+        printf '_d=$(dirname "$0")\n'
+        printf 'case "$*" in\n'
+        printf '    *os/x86_64/*.db*)\n'
+        printf '        [ -f "$_d/once" ] || { : > "$_d/once"; exit 1; }\n'
+        printf '        ;;\n'
+        printf 'esac\n'
+        printf 'exec /bin/cp "$@"\n'
+    } > "$T/fakebin/cp" || return 1
+    chmod +x "$T/fakebin/cp" || return 1
+
+    _t0=$(date +%s)
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    _t1=$(date +%s)
+    [ $((_t1 - _t0)) -ge 2 ] || return 1
+    [ -x "$T/prefix/current/bin/retfoo" ] || return 1
+
+    # Si el .db nunca aparece, el mensaje sugiere reintentar o cambiar de mirror.
+    rm -rf "$T/cache/dc/arch" "$T/fakebin/once" || return 1
+    printf '#!/bin/sh\nexit 1\n' > "$T/fakebin/cp" || return 1
+    chmod +x "$T/fakebin/cp" || return 1
+    if t_belka switch > /dev/null 2> "$T/err"; then
+        printf 'sin .db deberia fallar\n' >&2
+        return 1
+    fi
+    grep -q 'el mirror puede estar sincronizando' "$T/err" || return 1
+    grep -q 'BELKA_ARCH_MIRROR' "$T/err"
+}
+
+test_arch_download_hint() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra lostfoo 1.0-1 lostfoo || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "lostfoo",\n]\n' | t_toml || return 1
+    rm -f "$T/mirror/extra/os/x86_64/lostfoo-1.0-1-x86_64.pkg.tar.zst" ||
+        return 1
+
+    if t_belka switch > /dev/null 2> "$T/err"; then
+        printf 'un paquete ausente deberia fallar\n' >&2
+        return 1
+    fi
+    grep -q 'el mirror puede estar sincronizando' "$T/err" || return 1
+    grep -q 'BELKA_ARCH_MIRROR' "$T/err" || return 1
+    [ ! -d "$T/prefix/store/lostfoo/1.0-1/tree" ] || return 1
+    # Sin estado a medias: ni origen ni lock.
+    [ ! -e "$T/state/lostfoo" ] || return 1
+    [ ! -e "$T/xdg/belka/belka.lock" ]
+}
+
+test_arch_index_old_cache() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra oldcache 1.0-1 oldcache || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "oldcache",\n]\n' | t_toml || return 1
+
+    # Cache de formato anterior (6 columnas, sin tamanos): se re-parsea el .db.
+    mkdir -p "$T/cache/dc/arch" || return 1
+    {
+        printf 'oldcache\t1.0-1\toldcache-1.0-1-x86_64.pkg.tar.zst\t%s\tglibc\t\n' \
+            "$SHA_A"
+        printf 'coreplaceholder\t1.0-1\tx\t%s\t\t\n' "$SHA_A"
+    } > "$T/cache/dc/arch/extra.tsv" || return 1
+    cp "$T/cache/dc/arch/extra.tsv" "$T/cache/dc/arch/core.tsv" || return 1
+
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -x "$T/prefix/current/bin/oldcache" ] || return 1
+    [ "$(awk -F'\t' '$1 == "oldcache" { print NF }' \
+        "$T/cache/dc/arch/extra.tsv")" = 8 ] || return 1
+}
 
 t_run test_rebuild_tar
 t_run test_rebuild_appimage_local
@@ -4325,6 +4424,13 @@ t_run test_arch_deps_rm_orphan
 t_run test_arch_deps_no_deps
 t_run test_arch_update_diff_rollback
 t_run test_arch_rollback_epoch
+t_run test_arch_lock_stale_package
+t_run test_arch_lock_stale_sha
+t_run test_arch_lock_stale_dep
+t_run test_arch_size_info
+t_run test_arch_db_retry
+t_run test_arch_download_hint
+t_run test_arch_index_old_cache
 
 printf '\n%d tests, %d fallidos (%s)\n' "$TESTS_RUN" "$TESTS_FAIL" "$BELKA_SH"
 [ "$TESTS_FAIL" -eq 0 ]
