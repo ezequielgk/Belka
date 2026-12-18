@@ -234,11 +234,13 @@ watchexec	watchexec/watchexec	watchexec-.*_64-unknown-linux-gnu\.tar\.xz	Execute
 xh	ducaale/xh	xh-v.*_64-unknown-linux-musl\.tar\.gz	Friendly and fast tool for sending HTTP requests	xh	Utility	N
 xournalpp	https://github.com/xournalpp/xournalpp	xournalpp-.*_64\.tar\.gz	Xournal++ is a handwriting notetaking software with PDF annotation support. Written in C++ with GTK3, supporting Linux (e.g. Ubuntu, Debian, Arch, SUSE), macOS and Windows 10. Supports pen input from devices such as Wacom Tablets.	xournalpp	Utility	N
 xq	sibprogrammer/xq	xq_.*_linux_amd64\.tar\.gz	Command-line XML and HTML beautifier and content extractor	xq	Utility	N
+yapfast	https://github.com/yapfast/yapfast	yapfast-.*_64.pkg\.tar\.zst$	A lightweight Discord client without the web browser. Native, written in Rust, about 30 MB of RAM idle.	yapfast	Network	Y
 yazi	sxyazi/yazi	yazi-x86_64-unknown-linux-gnu\.zip	💥 Blazing fast terminal file manager written in Rust, based on async I/O.	yazi	Utility	Y
 yj	sclevine/yj	yj-linux-amd64	CLI - Convert between YAML, TOML, JSON, and HCL. Preserves map order.	yj	Utility	Y
 yq	mikefarah/yq	yq_freebsd_amd64\.tar\.gz	yq is a portable command-line YAML, JSON, XML, CSV, TOML, HCL  and properties processor	yq	Utility	N
 yt-dlp	yt-dlp/yt-dlp	yt-dlp_linux\.zip	A feature-rich command-line audio/video downloader	yt-dlp	Audio	N
 ytmgo	https://github.com/anas1412/ytmgo	ytmgo_Linux_x86_64\.tar\.gz	YT Music from Terminal - written in GO	ytmgo	Audio	Y
+zapzap	https://github.com/rafatosta/zapzap	ZapZap-.*\.snap$	WhatsApp desktop application written in PyQt6 + PyQt6-WebEngine.	zapzap	Network	N
 zed	https://github.com/zed-industries/zed	zed-linux-x86_64\.tar\.gz	Code at the speed of thought – Zed is a high-performance, multiplayer code editor from the creators of Atom and Tree-sitter.	zed	Audio	N
 zellij	zellij-org/zellij	zellij-no-web-x86_64-unknown-linux-musl\.tar\.gz	A terminal workspace with batteries included	zellij	Utility	Y
 zen-browser	zen-browser/desktop	zen\.linux-x86_64\.tar\.xz	Welcome to a calmer internet	zen-browser	Network	N
