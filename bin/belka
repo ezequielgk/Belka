@@ -4415,29 +4415,108 @@ EOF
     printf '%s' "$_belka_arch_dd_out" | LC_ALL=C sort -u
 }
 
+# Directorios del entorno de un paquete [arch] y sus dependencias.
+# Argumentos: paquete tipo (xdg|gschema|qt|gi)
+# Imprime un directorio existente por linea, empezando por el paquete.
+belka_arch_env_dirs() {
+    _belka_arch_ed_pkg=$1
+    _belka_arch_ed_kind=$2
+    _belka_arch_ed_roots=$_belka_arch_ed_pkg
+    _belka_arch_ed_cl=$(belka_arch_dep_closure "$_belka_arch_ed_pkg" 2>/dev/null) ||
+        _belka_arch_ed_cl=''
+    [ -z "$_belka_arch_ed_cl" ] ||
+        _belka_arch_ed_roots="$_belka_arch_ed_roots
+$_belka_arch_ed_cl"
+    while IFS= read -r _belka_arch_ed_p; do
+        [ -n "$_belka_arch_ed_p" ] || continue
+        _belka_arch_ed_ver=$(awk -F'\t' -v n="$_belka_arch_ed_p" \
+            '$1 == n && $10 == "arch" { print $2; exit }' \
+            "$BELKA_DC_DIR/resolved.tsv" 2>/dev/null)
+        [ -n "$_belka_arch_ed_ver" ] || continue
+        _belka_arch_ed_tree=$(belka_dc_store_tree "$_belka_arch_ed_p" \
+            "$_belka_arch_ed_ver" arch)
+        [ -d "$_belka_arch_ed_tree" ] || continue
+        case $_belka_arch_ed_kind in
+            xdg)
+                [ -d "$_belka_arch_ed_tree/usr/share" ] &&
+                    printf '%s\n' "$_belka_arch_ed_tree/usr/share"
+                ;;
+            gschema)
+                [ -d "$_belka_arch_ed_tree/usr/share/glib-2.0/schemas" ] &&
+                    printf '%s\n' \
+                        "$_belka_arch_ed_tree/usr/share/glib-2.0/schemas"
+                ;;
+            qt)
+                for _belka_arch_ed_q in qt6/plugins qt/plugins qt5/plugins; do
+                    [ -d "$_belka_arch_ed_tree/usr/lib/$_belka_arch_ed_q" ] &&
+                        printf '%s\n' \
+                            "$_belka_arch_ed_tree/usr/lib/$_belka_arch_ed_q"
+                done
+                ;;
+            gi)
+                [ -d "$_belka_arch_ed_tree/usr/lib/girepository-1.0" ] &&
+                    printf '%s\n' \
+                        "$_belka_arch_ed_tree/usr/lib/girepository-1.0"
+                ;;
+        esac
+    done <<EOF
+$_belka_arch_ed_roots
+EOF
+    return 0
+}
+
 # Comillas simples seguras para un script sh.
 belka_sh_quote() {
     printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
-# Escribe un lanzador que antepone LD_LIBRARY_PATH y ejecuta el binario real.
+# Agrega al script una variable con directorios separados por ':'.
+# Argumentos: variable lista-de-directorios-una-por-linea
+belka_dc_gen_wrapper_export() {
+    _belka_arch_wwe_var=$1
+    _belka_arch_wwe_dirs=$2
+    [ -n "$_belka_arch_wwe_dirs" ] || return 0
+    _belka_arch_wwe_join=$(printf '%s\n' "$_belka_arch_wwe_dirs" |
+        awk 'NF { printf "%s%s", (n++ ? ":" : ""), $0 }')
+    [ -n "$_belka_arch_wwe_join" ] || return 0
+    _belka_arch_wwe_q=$(belka_sh_quote "$_belka_arch_wwe_join") || return 1
+    printf '%s=%s${%s:+:$%s}\n' "$_belka_arch_wwe_var" \
+        "$_belka_arch_wwe_q" "$_belka_arch_wwe_var" "$_belka_arch_wwe_var"
+    printf 'export %s\n' "$_belka_arch_wwe_var"
+}
+
+# Escribe un lanzador con el entorno del paquete y ejecuta el binario real.
+# Argumentos: archivo destino dirs-libs dirs-xdg dirs-gsettings dirs-qt dirs-gi
 belka_dc_gen_wrapper_write() {
     _belka_arch_ww_file=$1
     _belka_arch_ww_target=$2
-    _belka_arch_ww_dirs=$3
-    _belka_arch_ww_join=$(printf '%s\n' "$_belka_arch_ww_dirs" |
-        awk 'NF { printf "%s%s", (n++ ? ":" : ""), $0 }')
-    [ -n "$_belka_arch_ww_join" ] || return 1
-    _belka_arch_ww_q=$(belka_sh_quote "$_belka_arch_ww_join") || return 1
-    _belka_arch_ww_qt=$(belka_sh_quote "$_belka_arch_ww_target") || return 1
-    {
+    _belka_arch_ww_lib=${3:-}
+    _belka_arch_ww_xdg=${4:-}
+    _belka_arch_ww_gs=${5:-}
+    _belka_arch_ww_qt=${6:-}
+    _belka_arch_ww_gi=${7:-}
+    [ -n "$_belka_arch_ww_lib$_belka_arch_ww_xdg$_belka_arch_ww_gs$_belka_arch_ww_qt$_belka_arch_ww_gi" ] ||
+        return 1
+    _belka_arch_ww_qtgt=$(belka_sh_quote "$_belka_arch_ww_target") || return 1
+    if ! (
         printf '#!/bin/sh\n'
-        printf 'LD_LIBRARY_PATH=%s${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\n' \
-            "$_belka_arch_ww_q"
-        printf 'export LD_LIBRARY_PATH\n'
-        printf 'exec %s "$@"\n' "$_belka_arch_ww_qt"
-    } > "$_belka_arch_ww_file" || return 1
-    chmod 755 "$_belka_arch_ww_file"
+        belka_dc_gen_wrapper_export LD_LIBRARY_PATH "$_belka_arch_ww_lib" ||
+            exit 1
+        belka_dc_gen_wrapper_export XDG_DATA_DIRS "$_belka_arch_ww_xdg" ||
+            exit 1
+        belka_dc_gen_wrapper_export GSETTINGS_SCHEMA_DIR "$_belka_arch_ww_gs" ||
+            exit 1
+        belka_dc_gen_wrapper_export QT_PLUGIN_PATH "$_belka_arch_ww_qt" ||
+            exit 1
+        belka_dc_gen_wrapper_export GI_TYPELIB_PATH "$_belka_arch_ww_gi" ||
+            exit 1
+        printf 'exec %s "$@"\n' "$_belka_arch_ww_qtgt"
+    ) > "$_belka_arch_ww_file"; then
+        rm -f "$_belka_arch_ww_file"
+        return 1
+    fi
+    chmod 755 "$_belka_arch_ww_file" || return 1
+    return 0
 }
 
 # Resuelve las dependencias de un paquete declarado.
@@ -5320,14 +5399,23 @@ belka_dc_gen_add_link() {
             "$_belka_dc_gal_target" || return 1
     elif _belka_dc_gal_pkg=$(belka_dc_gen_store_pkg "$_belka_dc_gal_target") &&
          [ -n "$_belka_dc_gal_pkg" ] &&
-         belka_dc_gen_is_arch_pkg "$_belka_dc_gal_pkg" &&
-         [ -n "${BELKA_DC_DIR:-}" ] &&
-         [ -f "$BELKA_DC_DIR/arch.edges.tsv" ] &&
-         _belka_dc_gal_dirs=$(belka_arch_dep_dirs "$_belka_dc_gal_pkg") &&
-         [ -n "$_belka_dc_gal_dirs" ]; then
-        belka_dc_gen_wrapper_write \
-            "$_belka_dc_gal_stage/bin/$_belka_dc_gal_name" \
-            "$_belka_dc_gal_target" "$_belka_dc_gal_dirs" || return 1
+         belka_dc_gen_is_arch_pkg "$_belka_dc_gal_pkg"; then
+        _belka_dc_gal_libs=$(belka_arch_dep_dirs "$_belka_dc_gal_pkg" \
+            2>/dev/null) || _belka_dc_gal_libs=''
+        _belka_dc_gal_xdg=$(belka_arch_env_dirs "$_belka_dc_gal_pkg" xdg)
+        _belka_dc_gal_gs=$(belka_arch_env_dirs "$_belka_dc_gal_pkg" gschema)
+        _belka_dc_gal_qt=$(belka_arch_env_dirs "$_belka_dc_gal_pkg" qt)
+        _belka_dc_gal_gi=$(belka_arch_env_dirs "$_belka_dc_gal_pkg" gi)
+        if [ -n "$_belka_dc_gal_libs$_belka_dc_gal_xdg$_belka_dc_gal_gs$_belka_dc_gal_qt$_belka_dc_gal_gi" ]; then
+            belka_dc_gen_wrapper_write \
+                "$_belka_dc_gal_stage/bin/$_belka_dc_gal_name" \
+                "$_belka_dc_gal_target" "$_belka_dc_gal_libs" \
+                "$_belka_dc_gal_xdg" "$_belka_dc_gal_gs" \
+                "$_belka_dc_gal_qt" "$_belka_dc_gal_gi" || return 1
+        else
+            ln -s "$_belka_dc_gal_link" \
+                "$_belka_dc_gal_stage/bin/$_belka_dc_gal_name"
+        fi
     else
         ln -s "$_belka_dc_gal_link" "$_belka_dc_gal_stage/bin/$_belka_dc_gal_name"
     fi

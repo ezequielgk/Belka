@@ -3311,6 +3311,54 @@ test_arch_wrapper_gate() {
     T_DC_DIR=''
 }
 
+test_arch_wrapper_env() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+
+    _rsrc=$T/mirror/.build/envapp
+    mkdir -p "$_rsrc/usr/share/glib-2.0/schemas" \
+        "$_rsrc/usr/lib/qt6/plugins" "$_rsrc/usr/lib/qt/plugins" \
+        "$_rsrc/usr/lib/qt5/plugins" "$_rsrc/usr/lib/girepository-1.0" ||
+        return 1
+    printf 'x\n' > "$_rsrc/usr/share/glib-2.0/schemas/org.test.app.gschema.xml" ||
+        return 1
+    T_ARCH_DEPENDS='glibc,envdep' \
+        t_arch_pkg "$T/mirror" extra envapp 1.0-1 envapp || return 1
+
+    _dsrc=$T/mirror/.build/envdep
+    mkdir -p "$_dsrc/usr/share/glib-2.0/schemas" \
+        "$_dsrc/usr/lib/qt6/plugins" || return 1
+    printf 'x\n' > "$_dsrc/usr/share/glib-2.0/schemas/org.test.dep.gschema.xml" ||
+        return 1
+    t_arch_lib "$T/mirror" extra envdep 1.0-1 'libenvdep.so' glibc ||
+        return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "envapp",\n]\n' | t_toml || return 1
+
+    t_belka switch > /dev/null 2>&1 || return 1
+    _root=$T/prefix/store/envapp/1.0-1/tree
+    _dep=$T/prefix/store/envdep/1.0-1/tree
+    _wrap=$T/prefix/current/bin/envapp
+    [ -f "$_wrap" ] && [ ! -L "$_wrap" ] || return 1
+    t_line "$_wrap" "LD_LIBRARY_PATH='$_dep/usr/lib'\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" ||
+        return 1
+    t_line "$_wrap" \
+        "XDG_DATA_DIRS='$_root/usr/share:$_dep/usr/share'\${XDG_DATA_DIRS:+:\$XDG_DATA_DIRS}" ||
+        return 1
+    t_line "$_wrap" \
+        "GSETTINGS_SCHEMA_DIR='$_root/usr/share/glib-2.0/schemas:$_dep/usr/share/glib-2.0/schemas'\${GSETTINGS_SCHEMA_DIR:+:\$GSETTINGS_SCHEMA_DIR}" ||
+        return 1
+    t_line "$_wrap" \
+        "QT_PLUGIN_PATH='$_root/usr/lib/qt6/plugins:$_root/usr/lib/qt/plugins:$_root/usr/lib/qt5/plugins:$_dep/usr/lib/qt6/plugins'\${QT_PLUGIN_PATH:+:\$QT_PLUGIN_PATH}" ||
+        return 1
+    t_line "$_wrap" \
+        "GI_TYPELIB_PATH='$_root/usr/lib/girepository-1.0'\${GI_TYPELIB_PATH:+:\$GI_TYPELIB_PATH}" ||
+        return 1
+    t_line "$_wrap" 'export GSETTINGS_SCHEMA_DIR' || return 1
+    t_line "$_wrap" 'export QT_PLUGIN_PATH' || return 1
+    t_line "$_wrap" 'export GI_TYPELIB_PATH' || return 1
+}
+
 test_arch_switch_basic() {
     t_arch_can || return 0
     T=$(t_sandbox)
@@ -3323,7 +3371,16 @@ test_arch_switch_basic() {
     [ -x "$_tree/usr/bin/foo" ] || return 1
     [ ! -e "$_tree/bin" ] || return 1
     [ ! -e "$_tree/.PKGINFO" ] || return 1
-    [ -L "$T/prefix/generations/1/bin/bar" ] || return 1
+    [ -f "$T/prefix/generations/1/bin/bar" ] &&
+        [ ! -L "$T/prefix/generations/1/bin/bar" ] || return 1
+    t_line "$T/prefix/generations/1/bin/bar" \
+        "XDG_DATA_DIRS='$_tree/usr/share'\${XDG_DATA_DIRS:+:\$XDG_DATA_DIRS}" ||
+        return 1
+    if grep -q '^LD_LIBRARY_PATH=\|^GSETTINGS_SCHEMA_DIR=\|^QT_PLUGIN_PATH=\|^GI_TYPELIB_PATH=' \
+        "$T/prefix/generations/1/bin/bar"; then
+        printf 'el wrapper no debe exportar variables sin directorios\n' >&2
+        return 1
+    fi
     [ -L "$T/prefix/bin/foo" ] || return 1
     _sha=$(t_sha "$T/mirror/extra/os/x86_64/foo-1.0-1-x86_64.pkg.tar.zst")
     t_line "$T/xdg/belka/belka.lock" \
@@ -3844,8 +3901,14 @@ test_arch_deps_system_skipped() {
         printf 'el lock no debe incluir dependencias del sistema\n' >&2
         return 1
     fi
-    # Sin dependencias instaladas el enlace sigue siendo un symlink.
-    [ -L "$T/prefix/current/bin/sysfoo" ]
+    # Sin dependencias instaladas no hay LD_LIBRARY_PATH, pero el wrapper
+    # exporta el entorno del paquete (su usr/share).
+    [ -f "$T/prefix/current/bin/sysfoo" ] &&
+        [ ! -L "$T/prefix/current/bin/sysfoo" ] || return 1
+    if grep -q '^LD_LIBRARY_PATH=' "$T/prefix/current/bin/sysfoo"; then
+        printf 'no debe exportar LD_LIBRARY_PATH sin deps instaladas\n' >&2
+        return 1
+    fi
 }
 
 test_arch_deps_versioned_provides() {
@@ -3877,7 +3940,12 @@ test_arch_deps_versioned_provides() {
         printf 'el provides .so.9 no debe instalarse si el sistema lo tiene\n' >&2
         return 1
     fi
-    [ -L "$T/prefix/current/bin/vfoo" ]
+    [ -f "$T/prefix/current/bin/vfoo" ] &&
+        [ ! -L "$T/prefix/current/bin/vfoo" ] || return 1
+    if grep -q '^LD_LIBRARY_PATH=' "$T/prefix/current/bin/vfoo"; then
+        printf 'no debe exportar LD_LIBRARY_PATH sin deps instaladas\n' >&2
+        return 1
+    fi
 }
 
 test_arch_deps_install_and_wrapper() {
@@ -4002,7 +4070,12 @@ test_arch_deps_unresolved_warn_and_strict() {
     t_belka switch > /dev/null 2> "$T/err" || return 1
     grep -q 'Belka no instala intérpretes ni programas de Arch: belkaunres' \
         "$T/err" || return 1
-    [ -L "$T/prefix/current/bin/ufoo" ] || return 1
+    [ -f "$T/prefix/current/bin/ufoo" ] &&
+        [ ! -L "$T/prefix/current/bin/ufoo" ] || return 1
+    if grep -q '^LD_LIBRARY_PATH=' "$T/prefix/current/bin/ufoo"; then
+        printf 'no debe exportar LD_LIBRARY_PATH sin deps instaladas\n' >&2
+        return 1
+    fi
 
     printf '[arch]\npackages = [\n  "ufoo",\n]\n[arch.ufoo]\ndeps = "strict"\n' |
         t_toml || return 1
@@ -4080,7 +4153,12 @@ test_arch_deps_no_deps() {
         printf '%s\n' '--no-deps no debe fijar dependencias en el lock' >&2
         return 1
     fi
-    [ -L "$T/prefix/current/bin/nfoo" ]
+    [ -f "$T/prefix/current/bin/nfoo" ] &&
+        [ ! -L "$T/prefix/current/bin/nfoo" ] || return 1
+    if grep -q '^LD_LIBRARY_PATH=' "$T/prefix/current/bin/nfoo"; then
+        printf '%s\n' '--no-deps no debe exportar LD_LIBRARY_PATH' >&2
+        return 1
+    fi
 }
 
 test_arch_update_diff_rollback() {
@@ -4147,8 +4225,10 @@ test_arch_rollback_epoch() {
 
     t_belka rollback > /dev/null 2>&1 || return 1
     [ "$(readlink "$T/prefix/current")" = generations/1 ] || return 1
-    [ "$(readlink "$T/prefix/generations/1/bin/foo")" = \
-        '../../../store/foo/1_c1.0-1/tree/usr/bin/foo' ]
+    _wrap=$T/prefix/generations/1/bin/foo
+    [ -f "$_wrap" ] && [ ! -L "$_wrap" ] || return 1
+    t_line "$_wrap" \
+        "exec '$T/prefix/store/foo/1_c1.0-1/tree/usr/bin/foo' \"\$@\""
 }
 
 test_arch_lock_stale_package() {
@@ -4516,6 +4596,7 @@ t_run test_ui_shared_column_format
 t_run test_unknown_subcommand_and_help
 t_run test_switch_without_prefix_env_preserves_keep_count
 t_run test_arch_wrapper_gate
+t_run test_arch_wrapper_env
 t_run test_arch_switch_basic
 t_run test_arch_fixed_version
 t_run test_arch_repo_auto
