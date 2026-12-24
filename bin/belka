@@ -5275,6 +5275,17 @@ belka_dc_gen_store_pkg() {
     return 1
 }
 
+# true si el paquete resuelto es un paquete declarado de [arch].
+belka_dc_gen_is_arch_pkg() {
+    _belka_dc_gia_pkg=$1
+    [ -n "$_belka_dc_gia_pkg" ] || return 1
+    [ -n "${BELKA_DC_DIR:-}" ] || return 1
+    [ -f "$BELKA_DC_DIR/resolved.tsv" ] || return 1
+    awk -F'\t' -v n="$_belka_dc_gia_pkg" '
+        $1 == n && $10 == "arch" && $7 != "dep" { f = 1; exit }
+        END { exit !f }' "$BELKA_DC_DIR/resolved.tsv"
+}
+
 belka_dc_gen_add_link() {
     _belka_dc_gal_stage=$1
     _belka_dc_gal_name=$2
@@ -5309,6 +5320,7 @@ belka_dc_gen_add_link() {
             "$_belka_dc_gal_target" || return 1
     elif _belka_dc_gal_pkg=$(belka_dc_gen_store_pkg "$_belka_dc_gal_target") &&
          [ -n "$_belka_dc_gal_pkg" ] &&
+         belka_dc_gen_is_arch_pkg "$_belka_dc_gal_pkg" &&
          [ -n "${BELKA_DC_DIR:-}" ] &&
          [ -f "$BELKA_DC_DIR/arch.edges.tsv" ] &&
          _belka_dc_gal_dirs=$(belka_arch_dep_dirs "$_belka_dc_gal_pkg") &&

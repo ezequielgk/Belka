@@ -143,6 +143,7 @@ t_belka() {
         BELKA_ARCH_SYS_LIBDIRS="$T/syslib" \
         BELKA_ARCH_VERIFY="${T_ARCH_VERIFY:-auto}" \
         BELKA_ARCH_MIRROR="${T_ARCH_MIRROR:-file://$T/mirror}" \
+        BELKA_DC_DIR="${T_DC_DIR:-}" \
         "$BELKA_SH" "$BELKA_BIN" "$@"
 }
 
@@ -3277,6 +3278,39 @@ t_run test_gen_origin
 # 12) Paquetes de Arch ([arch], etapa A)
 # --------------------------------------------------------------------------
 
+test_arch_wrapper_gate() {
+    T=$(t_sandbox)
+    _dc=$T/dc
+    _tree=$T/prefix/store/pkg/1.0/tree
+    _deptree=$T/prefix/store/dep/1.0/tree
+    mkdir -p "$_dc" "$_tree/usr/bin" "$_deptree/usr/lib" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$_tree/usr/bin/pkg" || return 1
+    printf 'lib\n' > "$_deptree/usr/lib/libdep.so" || return 1
+    printf 'dep\tpkg\n' > "$_dc/arch.edges.tsv" || return 1
+    printf 'pkg\t1.0\t%s\thttps://x/pkg\ttar\trepo\tdep\tUtility\tN\ttar\t-\t-\n' \
+        "$SHA_A" > "$_dc/resolved.tsv" || return 1
+    printf 'dep\t1.0\t%s\thttps://x/dep\ttar\trepo\t-\tUtility\tN\ttar\t-\t-\n' \
+        "$SHA_A" >> "$_dc/resolved.tsv" || return 1
+    T_DC_DIR=$_dc
+    _stage=$(t_gen begin) || return 1
+    t_gen add-link "$_stage" pkg "$_tree/usr/bin/pkg" || return 1
+    # Un paquete que no es de [arch] no debe envolverse aunque haya aristas.
+    [ -L "$_stage/bin/pkg" ] || return 1
+
+    # El mismo paquete declarado como arch sí se envuelve con dependencias.
+    printf 'pkg\t1.0\t%s\thttps://x/pkg\tarch\tarch:extra\tpkg\tUtility\tN\tarch\t-\t-\n' \
+        "$SHA_A" > "$_dc/resolved.tsv" || return 1
+    printf 'dep\t1.0\t%s\thttps://x/dep\tarch\tarch:extra\tdep\tUtility\tN\tarch\t-\t-\n' \
+        "$SHA_A" >> "$_dc/resolved.tsv" || return 1
+    _stage=$(t_gen begin) || return 1
+    t_gen add-link "$_stage" pkg "$_tree/usr/bin/pkg" || return 1
+    [ -f "$_stage/bin/pkg" ] && [ ! -L "$_stage/bin/pkg" ] || return 1
+    t_line "$_stage/bin/pkg" \
+        "LD_LIBRARY_PATH='$_deptree/usr/lib'\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" ||
+        return 1
+    T_DC_DIR=''
+}
+
 test_arch_switch_basic() {
     t_arch_can || return 0
     T=$(t_sandbox)
@@ -4481,6 +4515,7 @@ t_run test_ui_streams_quiet_and_json
 t_run test_ui_shared_column_format
 t_run test_unknown_subcommand_and_help
 t_run test_switch_without_prefix_env_preserves_keep_count
+t_run test_arch_wrapper_gate
 t_run test_arch_switch_basic
 t_run test_arch_fixed_version
 t_run test_arch_repo_auto
