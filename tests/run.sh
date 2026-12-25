@@ -3768,6 +3768,60 @@ test_arch_install_script_not_executed() {
     [ ! -e "$T/prefix/store/inst/1.0-1/tree/.INSTALL" ]
 }
 
+test_arch_warnings_user_local() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/badpkg
+    mkdir -p "$_src/usr/bin" "$_src/usr/lib/systemd/system" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$_src/usr/bin/badpkg" || return 1
+    chmod 4755 "$_src/usr/bin/badpkg" || return 1
+    printf '[Unit]\nDescription=test\n' \
+        > "$_src/usr/lib/systemd/system/badpkg.service" || return 1
+    cat > "$_src/.INSTALL" <<'EOF'
+post_install() {
+    ldconfig
+    update-mime-database usr/share/mime
+    gtk-update-icon-cache -q usr/share/icons/hicolor
+}
+EOF
+    chmod +x "$_src/.INSTALL" || return 1
+    t_arch_publish "$T/mirror" extra badpkg 1.0-1 "$_src" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "badpkg",\n]\n' | t_toml || return 1
+
+    t_belka switch > "$T/out" 2> "$T/err" || return 1
+    [ -d "$T/prefix/store/badpkg/1.0-1/tree" ] || return 1
+    [ ! -e "$T/prefix/store/badpkg/1.0-1/tree/.INSTALL" ] || return 1
+    _wf=$T/prefix/generations/1/meta/arch.warnings.tsv
+    [ -f "$_wf" ] || return 1
+    for _pat in 'setuid' 'unidades systemd' 'ldconfig' \
+        'update-mime-database' 'gtk-update-icon-cache'; do
+        grep -q "$_pat" "$_wf" || return 1
+        grep -q "probablemente no funcione user-local:.*$_pat" "$T/err" ||
+            return 1
+    done
+    if awk -F'\t' 'NF != 3 { bad = 1 } END { exit(bad ? 1 : 0) }' "$_wf"; then
+        :
+    else
+        printf 'arch.warnings.tsv debe tener 3 columnas por linea\n' >&2
+        return 1
+    fi
+
+    t_belka info badpkg > "$T/iout" 2> "$T/ierr" || return 1
+    grep -q 'probablemente no funcione user-local:.*setuid' "$T/ierr" ||
+        return 1
+    t_belka info -j badpkg > "$T/ijson" 2> "$T/ijerr" || return 1
+    grep -q '"warnings":\[".*setuid' "$T/ijson" || return 1
+
+    # Un segundo switch reutiliza el store (no reextrae) y conserva avisos.
+    t_belka switch > /dev/null 2> "$T/err2" || return 1
+    _wf2=$T/prefix/generations/2/meta/arch.warnings.tsv
+    [ -f "$_wf2" ] || return 1
+    grep -q 'setuid' "$_wf2" || return 1
+    grep -q 'probablemente no funcione user-local:.*setuid' "$T/err2" ||
+        return 1
+}
+
 test_arch_unsafe_symlink_rejected() {
     t_arch_can || return 0
     T=$(t_sandbox)
@@ -4861,6 +4915,7 @@ t_run test_arch_unsupported_machine
 t_run test_arch_hash_mismatch
 t_run test_arch_epoch
 t_run test_arch_install_script_not_executed
+t_run test_arch_warnings_user_local
 t_run test_arch_unsafe_symlink_rejected
 t_run test_arch_abs_symlink_internal
 t_run test_arch_abs_symlink_outside

@@ -3423,12 +3423,148 @@ belka_arch_fix_links() {
     return 0
 }
 
-# Extrae un .pkg.tar.zst al staging, sin normalizar y sin ejecutar .INSTALL.
+# Registra una advertencia de paquete [arch] en el acumulador de la corrida.
+# Argumentos: nombre version mensaje
+belka_arch_warning_add() {
+    _belka_arch_wa_name=$1
+    _belka_arch_wa_ver=${2:--}
+    _belka_arch_wa_msg=$3
+    [ -n "${BELKA_DC_DIR:-}" ] || return 0
+    [ -d "$BELKA_DC_DIR" ] || mkdir -p "$BELKA_DC_DIR" 2>/dev/null || return 0
+    _belka_arch_wa_file=$BELKA_DC_DIR/arch.warnings.tsv
+    if [ -f "$_belka_arch_wa_file" ] &&
+       awk -F'\t' -v n="$_belka_arch_wa_name" -v v="$_belka_arch_wa_ver" \
+           -v m="$_belka_arch_wa_msg" \
+           '$1 == n && $2 == v && $3 == m { f = 1 }
+            END { exit(f ? 0 : 1) }' "$_belka_arch_wa_file"; then
+        return 0
+    fi
+    printf '%s\t%s\t%s\n' "$_belka_arch_wa_name" "$_belka_arch_wa_ver" \
+        "$_belka_arch_wa_msg" >> "$_belka_arch_wa_file"
+}
+
+# Detecta en un tree extraido caracteristicas que no funcionan user-local.
+# Debe llamarse antes de borrar .INSTALL. No bloquea la instalacion.
+# Argumentos: stage nombre version
+belka_arch_warnings_detect() {
+    _belka_arch_wd_stage=$1
+    _belka_arch_wd_name=$2
+    _belka_arch_wd_ver=${3:--}
+    [ -n "$_belka_arch_wd_name" ] || return 0
+    if [ "${BELKA_TAR_HAS_SETUID:-0}" -eq 1 ] ||
+       [ -n "$(find "$_belka_arch_wd_stage" -perm -4000 -print 2>/dev/null |
+           head -n 1)" ]; then
+        belka_arch_warning_add "$_belka_arch_wd_name" "$_belka_arch_wd_ver" \
+            "probablemente no funcione user-local: contiene binarios setuid"
+    fi
+    _belka_arch_wd_sd=$_belka_arch_wd_stage/usr/lib/systemd/system
+    if [ -d "$_belka_arch_wd_sd" ] &&
+       [ -n "$(find "$_belka_arch_wd_sd" -mindepth 1 -print 2>/dev/null |
+           head -n 1)" ]; then
+        belka_arch_warning_add "$_belka_arch_wd_name" "$_belka_arch_wd_ver" \
+            "probablemente no funcione user-local: incluye unidades systemd en usr/lib/systemd/system"
+    fi
+    _belka_arch_wd_ins=$_belka_arch_wd_stage/.INSTALL
+    if [ -f "$_belka_arch_wd_ins" ]; then
+        if grep -q 'ldconfig' "$_belka_arch_wd_ins" 2>/dev/null; then
+            belka_arch_warning_add "$_belka_arch_wd_name" \
+                "$_belka_arch_wd_ver" \
+                "probablemente no funcione user-local: .INSTALL ejecuta ldconfig (Belka no ejecuta scripts de instalación)"
+        fi
+        if grep -q 'update-mime-database' "$_belka_arch_wd_ins" 2>/dev/null; then
+            belka_arch_warning_add "$_belka_arch_wd_name" \
+                "$_belka_arch_wd_ver" \
+                "probablemente no funcione user-local: .INSTALL usa update-mime-database (Belka no ejecuta .INSTALL; la caché MIME se genera al activar)"
+        fi
+        if grep -q 'update-desktop-database' "$_belka_arch_wd_ins" 2>/dev/null; then
+            belka_arch_warning_add "$_belka_arch_wd_name" \
+                "$_belka_arch_wd_ver" \
+                "probablemente no funcione user-local: .INSTALL usa update-desktop-database (Belka no ejecuta .INSTALL; la caché de escritorio se genera al activar)"
+        fi
+        if grep -q 'gtk-update-icon-cache' "$_belka_arch_wd_ins" 2>/dev/null; then
+            belka_arch_warning_add "$_belka_arch_wd_name" \
+                "$_belka_arch_wd_ver" \
+                "probablemente no funcione user-local: .INSTALL usa gtk-update-icon-cache (Belka no ejecuta .INSTALL ni genera caché de iconos)"
+        fi
+    fi
+    return 0
+}
+
+# Copia al meta de la generacion las advertencias de los paquetes [arch]
+# resueltos, incluyendo las detectadas en corridas previas para el mismo
+# nombre y version.
+# Argumentos: ruta del staging de la generacion
+belka_arch_warnings_collect() {
+    _belka_arch_wc_stage=$1
+    _belka_arch_wc_out=$_belka_arch_wc_stage/meta/arch.warnings.tsv
+    [ -f "$BELKA_DC_DIR/resolved.tsv" ] || return 0
+    _belka_arch_wc_tmp=$BELKA_TMPDIR/arch-warnings.$$
+    : > "$_belka_arch_wc_tmp" || return 1
+    _belka_arch_wc_cur=$(belka_dc_gen_current 2>/dev/null) ||
+        _belka_arch_wc_cur=''
+    for _belka_arch_wc_src in "$BELKA_DC_DIR/arch.warnings.tsv" \
+        "${_belka_arch_wc_cur:+$BELKA_DC_GENS/$_belka_arch_wc_cur/meta/arch.warnings.tsv}"; do
+        [ -n "$_belka_arch_wc_src" ] || continue
+        [ -f "$_belka_arch_wc_src" ] || continue
+        while IFS=$BELKA_TAB read -r _belka_arch_wc_n _belka_arch_wc_v \
+            _belka_arch_wc_m; do
+            [ -n "$_belka_arch_wc_n" ] && [ -n "$_belka_arch_wc_m" ] ||
+                continue
+            [ -n "$_belka_arch_wc_v" ] || _belka_arch_wc_v=-
+            if ! awk -F'\t' -v n="$_belka_arch_wc_n" \
+                -v v="$_belka_arch_wc_v" '
+                $1 == n && $2 == v && $10 == "arch" { f = 1 }
+                END { exit(f ? 0 : 1) }' "$BELKA_DC_DIR/resolved.tsv"; then
+                continue
+            fi
+            printf '%s\t%s\t%s\n' "$_belka_arch_wc_n" \
+                "$_belka_arch_wc_v" "$_belka_arch_wc_m" \
+                >> "$_belka_arch_wc_tmp"
+        done < "$_belka_arch_wc_src"
+    done
+    if [ -s "$_belka_arch_wc_tmp" ]; then
+        LC_ALL=C sort -u "$_belka_arch_wc_tmp" \
+            > "$_belka_arch_wc_out" || {
+            rm -f "$_belka_arch_wc_tmp"
+            return 1
+        }
+    else
+        rm -f "$_belka_arch_wc_out"
+    fi
+    rm -f "$_belka_arch_wc_tmp"
+    return 0
+}
+
+# Muestra advertencias persistidas en un archivo arch.warnings.tsv.
+# Argumentos: archivo
+belka_arch_warnings_show() {
+    _belka_arch_ws_file=$1
+    [ -f "$_belka_arch_ws_file" ] || return 0
+    while IFS=$BELKA_TAB read -r _belka_arch_ws_n _belka_arch_ws_v \
+        _belka_arch_ws_m; do
+        [ -n "$_belka_arch_ws_n" ] && [ -n "$_belka_arch_ws_m" ] || continue
+        ui_warn "$_belka_arch_ws_n: $_belka_arch_ws_m"
+    done < "$_belka_arch_ws_file"
+    return 0
+}
+
+# Imprime las advertencias persistidas de un paquete dado.
 # Argumentos: archivo nombre
+belka_arch_warnings_for_pkg() {
+    _belka_arch_wp_file=$1
+    _belka_arch_wp_name=$2
+    [ -f "$_belka_arch_wp_file" ] || return 0
+    awk -F'\t' -v n="$_belka_arch_wp_name" \
+        '$1 == n && $3 != "" { print $3 }' "$_belka_arch_wp_file"
+}
+
+# Extrae un .pkg.tar.zst al staging, sin normalizar y sin ejecutar .INSTALL.
+# Argumentos: archivo nombre [version]
 belka_arch_extract() {
     _belka_arch_ex_blob=$1
     _belka_arch_ex_stage=$2
     _belka_arch_ex_name=$3
+    _belka_arch_ex_ver=${4:--}
     if ! command -v zstd >/dev/null 2>&1; then
         belka_log ERROR "se necesita 'zstd' para extraer paquetes de Arch (.pkg.tar.zst)"
         belka_log ERROR "instalá el paquete 'zstd' y volvé a intentar"
@@ -3445,6 +3581,8 @@ belka_arch_extract() {
     if [ -e "$_belka_arch_ex_stage/.INSTALL" ]; then
         ui_warn "$_belka_arch_ex_name: el paquete trae .INSTALL; Belka no ejecuta scripts de instalación"
     fi
+    belka_arch_warnings_detect "$_belka_arch_ex_stage" \
+        "$_belka_arch_ex_name" "$_belka_arch_ex_ver"
     rm -f "$_belka_arch_ex_stage/.PKGINFO" \
         "$_belka_arch_ex_stage/.MTREE" \
         "$_belka_arch_ex_stage/.BUILDINFO" \
@@ -5269,7 +5407,7 @@ belka_dc_store_ensure() {
     if [ "$_belka_dc_se_type" = arch ]; then
         # Los paquetes de Arch ya traen "usr/" en la raiz: no se normaliza.
         if ! belka_arch_extract "$BELKA_DC_BLOB_PATH" "$_belka_dc_se_stage" \
-            "$_belka_dc_se_name"; then
+            "$_belka_dc_se_name" "$_belka_dc_se_ver"; then
             rm -rf "$_belka_dc_se_stage"
             return 1
         fi
@@ -6263,6 +6401,7 @@ belka_dc_gen_build_from_resolved() {
     # La cache se arma en el staging: si el commit falla no queda activa y,
     # al vivir dentro de la generacion, rollback y poda la conservan o borran.
     belka_arch_cache_build "$_belka_dc_gbr_stage" || :
+    belka_arch_warnings_collect "$_belka_dc_gbr_stage" || :
     _belka_dc_gbr_fail=0
     _belka_dc_gbr_failed_n=0
     _belka_dc_gbr_failed=''
@@ -6580,6 +6719,8 @@ belka_dc_rebuild() {
         return 0
     fi
 
+    # Las advertencias de [arch] de esta corrida se acumulan en BELKA_DC_DIR.
+    : > "$BELKA_DC_DIR/arch.warnings.tsv" 2>/dev/null || :
     _belka_dc_rb_origins=$BELKA_DC_DIR/rebuild.origins
     : > "$_belka_dc_rb_origins" || return 1
     while IFS=$BELKA_TAB read -r _belka_dc_rb_name _belka_dc_rb_ver \
@@ -6777,6 +6918,11 @@ belka_dc_cmd_switch() {
         return 0
     fi
     belka_dc_switch || return $?
+    if [ -n "${BELKA_DC_SWITCH_GEN:-}" ]; then
+        belka_arch_warnings_show \
+            "$BELKA_DC_GENS/$BELKA_DC_SWITCH_GEN/meta/arch.warnings.tsv" || :
+    fi
+    return 0
 }
 
 # Comando interno: rollback de generaciones (para pruebas y para el CLI).
@@ -6833,6 +6979,10 @@ belka_cmd_switch() {
         belka_dc_render_diff "$_belka_cs_base" \
             "$BELKA_DC_GENS/$BELKA_DC_SWITCH_GEN/meta/packages.tsv" \
             "${BELKA_DC_PRUNE:-0}" '' 0
+    fi
+    if [ -n "$BELKA_DC_SWITCH_GEN" ]; then
+        belka_arch_warnings_show \
+            "$BELKA_DC_GENS/$BELKA_DC_SWITCH_GEN/meta/arch.warnings.tsv" || :
     fi
     rm -f "$_belka_cs_base"
     [ -n "$BELKA_DC_SWITCH_GEN" ] &&
@@ -8523,6 +8673,7 @@ belka_write_manifest() {
 belka_tar_check_safe() {
     _belka_tcs_file=$1
     _belka_tcs_zstd=${2:-0}
+    BELKA_TAR_HAS_SETUID=0
     if [ "$_belka_tcs_zstd" -eq 1 ]; then
         _belka_tcs_toc=$(zstd -dc "$_belka_tcs_file" 2>/dev/null |
             tar -tf - 2>/dev/null || true)
@@ -8538,6 +8689,11 @@ belka_tar_check_safe() {
         _belka_tcs_tv=$(zstd -dc "$_belka_tcs_file" 2>/dev/null | tar -tvf - 2>/dev/null)
     else
         _belka_tcs_tv=$(LC_ALL=C tar -tvf "$_belka_tcs_file" 2>/dev/null)
+    fi
+    if printf '%s\n' "$_belka_tcs_tv" |
+       awk 'substr($1, 4, 1) ~ /[sS]/ { f = 1; exit }
+            END { exit(f ? 0 : 1) }'; then
+        BELKA_TAR_HAS_SETUID=1
     fi
     printf '%s\n' "$_belka_tcs_tv" | awk '
         function esc(path,   n, p, i, k) {
@@ -10876,6 +11032,9 @@ belka_cmd_info() {
     if [ "$_belka_in_any" -eq 0 ] && [ "$_belka_in_idx" -eq 0 ]; then
         belka_die $BELKA_EX_USAGE "paquete desconocido: $_belka_in_name"
     fi
+    _belka_in_wn=$(belka_arch_warnings_for_pkg \
+        "$BELKA_PREFIX/current/meta/arch.warnings.tsv" "$_belka_in_name" \
+        2>/dev/null) || _belka_in_wn=''
 
     if [ "$BELKA_JSON" -eq 1 ]; then
         printf '{"name":"%s","installed":%s' "$(belka_jesc "$_belka_in_name")" \
@@ -10889,6 +11048,19 @@ belka_cmd_info() {
             printf ',"available_version":"%s","url":"%s","sha256":"%s","description":"%s"' \
                 "$(belka_jesc "$BELKA_L_VERSION")" "$(belka_jesc "$BELKA_L_URL")" \
                 "$(belka_jesc "$BELKA_L_SHA")" "$(belka_jesc "$BELKA_L_DESC")"
+        fi
+        if [ -n "$_belka_in_wn" ]; then
+            printf ',"warnings":['
+            _belka_in_wfirst=1
+            while IFS= read -r _belka_in_wline; do
+                [ -n "$_belka_in_wline" ] || continue
+                [ "$_belka_in_wfirst" -eq 1 ] || printf ','
+                printf '"%s"' "$(belka_jesc "$_belka_in_wline")"
+                _belka_in_wfirst=0
+            done <<EOF
+$_belka_in_wn
+EOF
+            printf ']'
         fi
         printf '}\n'
         exit $BELKA_EX_OK
@@ -10905,6 +11077,14 @@ belka_cmd_info() {
         printf 'instalado:    %s (%s)\n' "$BELKA_M_VERSION" "$BELKA_M_DATE"
         printf 'prefijo:      %s\n' "$BELKA_M_PREFIX"
         printf 'checksum:     %s\n' "$BELKA_M_SHA"
+        if [ -n "$_belka_in_wn" ]; then
+            while IFS= read -r _belka_in_wline; do
+                [ -n "$_belka_in_wline" ] || continue
+                ui_warn "$_belka_in_name: $_belka_in_wline"
+            done <<EOF
+$_belka_in_wn
+EOF
+        fi
     else
         printf 'instalado:    no\n'
     fi
