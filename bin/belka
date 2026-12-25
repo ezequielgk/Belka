@@ -4415,12 +4415,123 @@ EOF
     printf '%s' "$_belka_arch_dd_out" | LC_ALL=C sort -u
 }
 
+# Avisa una sola vez por ejecucion que falta una herramienta de cache.
+# Argumentos: herramienta descripcion
+belka_arch_cache_tool_missing() {
+    _belka_arch_ctm_tool=$1
+    _belka_arch_ctm_desc=$2
+    case " ${BELKA_ARCH_CACHE_WARNED:-} " in
+        *" $_belka_arch_ctm_tool "*) return 0 ;;
+    esac
+    BELKA_ARCH_CACHE_WARNED="${BELKA_ARCH_CACHE_WARNED:-} $_belka_arch_ctm_tool"
+    ui_warn "no se encontró '$_belka_arch_ctm_tool'; $_belka_arch_ctm_desc"
+}
+
+# Genera en el staging de la generacion la cache post-instalacion de cada
+# paquete [arch]: schemas GSettings, base MIME y base de escritorio.
+# Las herramientas faltantes degradan con aviso; nunca falla el paquete.
+# Argumentos: ruta del staging
+belka_arch_cache_build() {
+    _belka_arch_cb_stage=$1
+    _belka_arch_cb_root=$_belka_arch_cb_stage/arch-cache
+    BELKA_ARCH_CACHE_WARNED=''
+    [ -f "$BELKA_DC_DIR/resolved.tsv" ] || return 0
+    while IFS=$BELKA_TAB read -r _belka_arch_cb_name _belka_arch_cb_ver \
+        _belka_arch_cb_sha _belka_arch_cb_url _belka_arch_cb_kind \
+        _belka_arch_cb_source _belka_arch_cb_exec _belka_arch_cb_cat \
+        _belka_arch_cb_term _belka_arch_cb_type _belka_arch_cb_asset \
+        _belka_arch_cb_local; do
+        [ -n "$_belka_arch_cb_name" ] || continue
+        [ "$_belka_arch_cb_type" = arch ] || continue
+        _belka_arch_cb_tree=$(belka_dc_store_tree "$_belka_arch_cb_name" \
+            "$_belka_arch_cb_ver" arch)
+        [ -d "$_belka_arch_cb_tree" ] || continue
+        _belka_arch_cb_cache=$_belka_arch_cb_root/$_belka_arch_cb_name
+
+        # Schemas GSettings: glib-compile-schemas escribe gschemas.compiled.
+        _belka_arch_cb_src=$_belka_arch_cb_tree/usr/share/glib-2.0/schemas
+        if [ -d "$_belka_arch_cb_src" ]; then
+            _belka_arch_cb_has=0
+            for _belka_arch_cb_f in "$_belka_arch_cb_src"/*.gschema.xml; do
+                [ -f "$_belka_arch_cb_f" ] && { _belka_arch_cb_has=1; break; }
+            done
+            if [ "$_belka_arch_cb_has" -eq 1 ]; then
+                if command -v glib-compile-schemas >/dev/null 2>&1; then
+                    _belka_arch_cb_out=$_belka_arch_cb_cache/glib-2.0/schemas
+                    if mkdir -p "$_belka_arch_cb_out" &&
+                       glib-compile-schemas --targetdir="$_belka_arch_cb_out" \
+                           "$_belka_arch_cb_src" >/dev/null 2>&1; then
+                        :
+                    else
+                        ui_warn "$_belka_arch_cb_name: glib-compile-schemas falló; no se generó la caché de esquemas"
+                        rm -rf "$_belka_arch_cb_cache/glib-2.0"
+                        rmdir "$_belka_arch_cb_cache" 2>/dev/null || :
+                    fi
+                else
+                    belka_arch_cache_tool_missing glib-compile-schemas \
+                        "los esquemas GSettings de [arch] se usan sin compilar"
+                fi
+            fi
+        fi
+
+        # Base MIME: se copia al cache para no escribir dentro del store.
+        _belka_arch_cb_src=$_belka_arch_cb_tree/usr/share/mime
+        if [ -d "$_belka_arch_cb_src" ] &&
+           [ -n "$(find "$_belka_arch_cb_src" -type f -print 2>/dev/null |
+               head -n 1)" ]; then
+            if command -v update-mime-database >/dev/null 2>&1; then
+                if mkdir -p "$_belka_arch_cb_cache" &&
+                   cp -R "$_belka_arch_cb_src" \
+                       "$_belka_arch_cb_cache/mime" &&
+                   update-mime-database "$_belka_arch_cb_cache/mime" \
+                       >/dev/null 2>&1; then
+                    :
+                else
+                    ui_warn "$_belka_arch_cb_name: update-mime-database falló; no se generó la caché MIME"
+                    rm -rf "$_belka_arch_cb_cache/mime"
+                    rmdir "$_belka_arch_cb_cache" 2>/dev/null || :
+                fi
+            else
+                belka_arch_cache_tool_missing update-mime-database \
+                    "la caché MIME de [arch] no se genera"
+            fi
+        fi
+
+        # Base de escritorio: copia applications y genera mimeinfo.cache.
+        _belka_arch_cb_src=$_belka_arch_cb_tree/usr/share/applications
+        if [ -d "$_belka_arch_cb_src" ] &&
+           [ -n "$(find "$_belka_arch_cb_src" -type f -name '*.desktop' \
+               -print 2>/dev/null | head -n 1)" ]; then
+            if command -v update-desktop-database >/dev/null 2>&1; then
+                if mkdir -p "$_belka_arch_cb_cache" &&
+                   cp -R "$_belka_arch_cb_src" \
+                       "$_belka_arch_cb_cache/applications" &&
+                   update-desktop-database \
+                       "$_belka_arch_cb_cache/applications" \
+                       >/dev/null 2>&1; then
+                    :
+                else
+                    ui_warn "$_belka_arch_cb_name: update-desktop-database falló; no se generó la caché de escritorio"
+                    rm -rf "$_belka_arch_cb_cache/applications"
+                    rmdir "$_belka_arch_cb_cache" 2>/dev/null || :
+                fi
+            else
+                belka_arch_cache_tool_missing update-desktop-database \
+                    "la caché de escritorio de [arch] no se genera"
+            fi
+        fi
+    done < "$BELKA_DC_DIR/resolved.tsv"
+    rmdir "$_belka_arch_cb_root" 2>/dev/null || :
+    return 0
+}
+
 # Directorios del entorno de un paquete [arch] y sus dependencias.
-# Argumentos: paquete tipo (xdg|gschema|qt|gi)
+# Argumentos: paquete tipo (xdg|gschema|qt|gi) [staging-generacion]
 # Imprime un directorio existente por linea, empezando por el paquete.
 belka_arch_env_dirs() {
     _belka_arch_ed_pkg=$1
     _belka_arch_ed_kind=$2
+    _belka_arch_ed_stage=${3:-}
     _belka_arch_ed_roots=$_belka_arch_ed_pkg
     _belka_arch_ed_cl=$(belka_arch_dep_closure "$_belka_arch_ed_pkg" 2>/dev/null) ||
         _belka_arch_ed_cl=''
@@ -4438,13 +4549,24 @@ $_belka_arch_ed_cl"
         [ -d "$_belka_arch_ed_tree" ] || continue
         case $_belka_arch_ed_kind in
             xdg)
+                if [ -n "$_belka_arch_ed_stage" ] &&
+                   { [ -d "$_belka_arch_ed_stage/arch-cache/$_belka_arch_ed_p/mime" ] ||
+                     [ -d "$_belka_arch_ed_stage/arch-cache/$_belka_arch_ed_p/applications" ]; }; then
+                    printf '%s\n' \
+                        "$BELKA_PREFIX/current/arch-cache/$_belka_arch_ed_p"
+                fi
                 [ -d "$_belka_arch_ed_tree/usr/share" ] &&
                     printf '%s\n' "$_belka_arch_ed_tree/usr/share"
                 ;;
             gschema)
-                [ -d "$_belka_arch_ed_tree/usr/share/glib-2.0/schemas" ] &&
+                if [ -n "$_belka_arch_ed_stage" ] &&
+                   [ -d "$_belka_arch_ed_stage/arch-cache/$_belka_arch_ed_p/glib-2.0/schemas" ]; then
+                    printf '%s\n' \
+                        "$BELKA_PREFIX/current/arch-cache/$_belka_arch_ed_p/glib-2.0/schemas"
+                elif [ -d "$_belka_arch_ed_tree/usr/share/glib-2.0/schemas" ]; then
                     printf '%s\n' \
                         "$_belka_arch_ed_tree/usr/share/glib-2.0/schemas"
+                fi
                 ;;
             qt)
                 for _belka_arch_ed_q in qt6/plugins qt/plugins qt5/plugins; do
@@ -5402,10 +5524,14 @@ belka_dc_gen_add_link() {
          belka_dc_gen_is_arch_pkg "$_belka_dc_gal_pkg"; then
         _belka_dc_gal_libs=$(belka_arch_dep_dirs "$_belka_dc_gal_pkg" \
             2>/dev/null) || _belka_dc_gal_libs=''
-        _belka_dc_gal_xdg=$(belka_arch_env_dirs "$_belka_dc_gal_pkg" xdg)
-        _belka_dc_gal_gs=$(belka_arch_env_dirs "$_belka_dc_gal_pkg" gschema)
-        _belka_dc_gal_qt=$(belka_arch_env_dirs "$_belka_dc_gal_pkg" qt)
-        _belka_dc_gal_gi=$(belka_arch_env_dirs "$_belka_dc_gal_pkg" gi)
+        _belka_dc_gal_xdg=$(belka_arch_env_dirs "$_belka_dc_gal_pkg" xdg \
+            "$_belka_dc_gal_stage")
+        _belka_dc_gal_gs=$(belka_arch_env_dirs "$_belka_dc_gal_pkg" gschema \
+            "$_belka_dc_gal_stage")
+        _belka_dc_gal_qt=$(belka_arch_env_dirs "$_belka_dc_gal_pkg" qt \
+            "$_belka_dc_gal_stage")
+        _belka_dc_gal_gi=$(belka_arch_env_dirs "$_belka_dc_gal_pkg" gi \
+            "$_belka_dc_gal_stage")
         if [ -n "$_belka_dc_gal_libs$_belka_dc_gal_xdg$_belka_dc_gal_gs$_belka_dc_gal_qt$_belka_dc_gal_gi" ]; then
             belka_dc_gen_wrapper_write \
                 "$_belka_dc_gal_stage/bin/$_belka_dc_gal_name" \
@@ -6133,6 +6259,9 @@ belka_dc_cmd_gen() {
 belka_dc_gen_build_from_resolved() {
     belka_dc_gen_begin || return 1
     _belka_dc_gbr_stage=$BELKA_DC_GEN_STAGE
+    # La cache se arma en el staging: si el commit falla no queda activa y,
+    # al vivir dentro de la generacion, rollback y poda la conservan o borran.
+    belka_arch_cache_build "$_belka_dc_gbr_stage" || :
     _belka_dc_gbr_fail=0
     _belka_dc_gbr_failed_n=0
     _belka_dc_gbr_failed=''

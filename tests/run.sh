@@ -124,7 +124,7 @@ EOF
 }
 
 t_belka() {
-    env -i PATH="$T/fakebin:$PATH" HOME="$T/home" \
+    env -i PATH="${T_PATH:-$T/fakebin:$PATH}" HOME="$T/home" \
         XDG_CONFIG_HOME="$T/xdg" XDG_DATA_HOME="$T/xdgdata" \
         XDG_CACHE_HOME="$T/cache" TMPDIR="$T/tmp" \
         BELKA_PREFIX="$T/prefix" BELKA_STATE_DIR="$T/state" \
@@ -290,6 +290,78 @@ t_arch_lib() {
         [ -z "$_t_al_provides" ] ||
             printf '%%PROVIDES%%\n%s\n\n' "$_t_al_provides" | tr ',' '\n'
     } > "$_t_al_db/desc" || return 1
+}
+
+# Stubs de las herramientas de cache post-instalacion de [arch].
+# Argumentos: directorio fakebin archivo-log
+t_arch_cache_stubs() {
+    _t_acs_bin=$1
+    _t_acs_log=$2
+    cat > "$_t_acs_bin/glib-compile-schemas" <<EOF
+#!/bin/sh
+printf 'glib-compile-schemas %s\\n' "\$*" >> "$_t_acs_log"
+_out=''
+for _a in "\$@"; do
+    case \$_a in
+        --targetdir=*) _out=\${_a#--targetdir=} ;;
+        --targetdir) shift; _out=\$1 ;;
+    esac
+done
+[ -n "\$_out" ] || exit 1
+mkdir -p "\$_out" || exit 1
+: > "\$_out/gschemas.compiled"
+EOF
+    cat > "$_t_acs_bin/update-mime-database" <<EOF
+#!/bin/sh
+printf 'update-mime-database %s\\n' "\$*" >> "$_t_acs_log"
+_dir=\${1:-}
+[ -d "\$_dir" ] || exit 1
+: > "\$_dir/mime.cache"
+EOF
+    cat > "$_t_acs_bin/update-desktop-database" <<EOF
+#!/bin/sh
+printf 'update-desktop-database %s\\n' "\$*" >> "$_t_acs_log"
+_dir=\${1:-}
+[ -d "\$_dir" ] || exit 1
+: > "\$_dir/mimeinfo.cache"
+EOF
+    chmod +x "$_t_acs_bin/glib-compile-schemas" \
+        "$_t_acs_bin/update-mime-database" \
+        "$_t_acs_bin/update-desktop-database"
+    cat > "$_t_acs_bin/gtk-update-icon-cache" <<EOF
+#!/bin/sh
+printf 'gtk-update-icon-cache %s\\n' "\$*" >> "$_t_acs_log"
+exit 1
+EOF
+    chmod +x "$_t_acs_bin/gtk-update-icon-cache"
+}
+
+# Arma un PATH sin las herramientas de cache de [arch], conservando el resto.
+# Argumentos: directorio-destino
+t_arch_path_without_cache_tools() {
+    _t_apw_out=$1
+    mkdir -p "$_t_apw_out" || return 1
+    _t_apw_oldifs=$IFS
+    IFS=:
+    for _t_apw_d in $PATH; do
+        [ -d "$_t_apw_d" ] || continue
+        for _t_apw_f in "$_t_apw_d"/*; do
+            [ -f "$_t_apw_f" ] && [ -x "$_t_apw_f" ] || continue
+            _t_apw_b=${_t_apw_f##*/}
+            case $_t_apw_b in
+                glib-compile-schemas|update-mime-database|update-desktop-database)
+                    continue
+                    ;;
+            esac
+            [ -e "$_t_apw_out/$_t_apw_b" ] ||
+                ln -s "$_t_apw_f" "$_t_apw_out/$_t_apw_b" || {
+                IFS=$_t_apw_oldifs
+                return 1
+            }
+        done
+    done
+    IFS=$_t_apw_oldifs
+    return 0
 }
 
 # Empaqueta las entradas de índice de un repo y deja <repo>.db en el mirror.
@@ -3320,7 +3392,7 @@ test_arch_wrapper_env() {
         "$_rsrc/usr/lib/qt6/plugins" "$_rsrc/usr/lib/qt/plugins" \
         "$_rsrc/usr/lib/qt5/plugins" "$_rsrc/usr/lib/girepository-1.0" ||
         return 1
-    printf 'x\n' > "$_rsrc/usr/share/glib-2.0/schemas/org.test.app.gschema.xml" ||
+    printf 'x\n' > "$_rsrc/usr/share/glib-2.0/schemas/README" ||
         return 1
     T_ARCH_DEPENDS='glibc,envdep' \
         t_arch_pkg "$T/mirror" extra envapp 1.0-1 envapp || return 1
@@ -3328,7 +3400,7 @@ test_arch_wrapper_env() {
     _dsrc=$T/mirror/.build/envdep
     mkdir -p "$_dsrc/usr/share/glib-2.0/schemas" \
         "$_dsrc/usr/lib/qt6/plugins" || return 1
-    printf 'x\n' > "$_dsrc/usr/share/glib-2.0/schemas/org.test.dep.gschema.xml" ||
+    printf 'x\n' > "$_dsrc/usr/share/glib-2.0/schemas/README" ||
         return 1
     t_arch_lib "$T/mirror" extra envdep 1.0-1 'libenvdep.so' glibc ||
         return 1
@@ -3342,9 +3414,9 @@ test_arch_wrapper_env() {
     [ -f "$_wrap" ] && [ ! -L "$_wrap" ] || return 1
     t_line "$_wrap" "LD_LIBRARY_PATH='$_dep/usr/lib'\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" ||
         return 1
-    t_line "$_wrap" \
-        "XDG_DATA_DIRS='$_root/usr/share:$_dep/usr/share'\${XDG_DATA_DIRS:+:\$XDG_DATA_DIRS}" ||
+    grep -q "XDG_DATA_DIRS=.*$_root/usr/share:$_dep/usr/share" "$_wrap" ||
         return 1
+    grep -q '${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}' "$_wrap" || return 1
     t_line "$_wrap" \
         "GSETTINGS_SCHEMA_DIR='$_root/usr/share/glib-2.0/schemas:$_dep/usr/share/glib-2.0/schemas'\${GSETTINGS_SCHEMA_DIR:+:\$GSETTINGS_SCHEMA_DIR}" ||
         return 1
@@ -3357,6 +3429,175 @@ test_arch_wrapper_env() {
     t_line "$_wrap" 'export GSETTINGS_SCHEMA_DIR' || return 1
     t_line "$_wrap" 'export QT_PLUGIN_PATH' || return 1
     t_line "$_wrap" 'export GI_TYPELIB_PATH' || return 1
+}
+
+test_arch_cache_generation() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/cachepkg
+    mkdir -p "$_src/usr/share/glib-2.0/schemas" \
+        "$_src/usr/share/mime/packages" || return 1
+    printf '<schemalist/>\n' > \
+        "$_src/usr/share/glib-2.0/schemas/org.test.cache.gschema.xml" ||
+        return 1
+    printf '<mime-info/>\n' > "$_src/usr/share/mime/packages/test.xml" ||
+        return 1
+    t_arch_pkg "$T/mirror" extra cachepkg 1.0-1 cachepkg || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "cachepkg",\n]\n' | t_toml || return 1
+    t_arch_cache_stubs "$T/fakebin" "$T/tools.log" || return 1
+
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    _cache=$T/prefix/generations/1/arch-cache/cachepkg
+    [ -f "$_cache/glib-2.0/schemas/gschemas.compiled" ] || return 1
+    [ -f "$_cache/mime/mime.cache" ] || return 1
+    [ -f "$_cache/mime/packages/test.xml" ] || return 1
+    [ -f "$_cache/applications/mimeinfo.cache" ] || return 1
+    [ -f "$_cache/applications/cachepkg.desktop" ] || return 1
+    for _tool in glib-compile-schemas update-mime-database \
+        update-desktop-database; do
+        [ "$(grep -c "^$_tool " "$T/tools.log" 2>/dev/null)" -eq 1 ] ||
+            return 1
+    done
+    if grep -q 'gtk-update-icon-cache' "$T/tools.log"; then
+        printf 'no se debe usar gtk-update-icon-cache\n' >&2
+        return 1
+    fi
+    _wrap=$T/prefix/generations/1/bin/cachepkg
+    _tree=$T/prefix/store/cachepkg/1.0-1/tree
+    t_line "$_wrap" \
+        "GSETTINGS_SCHEMA_DIR='$T/prefix/current/arch-cache/cachepkg/glib-2.0/schemas'\${GSETTINGS_SCHEMA_DIR:+:\$GSETTINGS_SCHEMA_DIR}" ||
+        return 1
+    t_line "$_wrap" \
+        "XDG_DATA_DIRS='$T/prefix/current/arch-cache/cachepkg:$_tree/usr/share'\${XDG_DATA_DIRS:+:\$XDG_DATA_DIRS}" ||
+        return 1
+    if grep -q 'glib-compile-schemas\|update-mime-database\|update-desktop-database' \
+        "$_wrap"; then
+        printf 'el wrapper no debe ejecutar herramientas de caché\n' >&2
+        return 1
+    fi
+}
+
+test_arch_cache_rebuild_dry_run() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/cachedry
+    mkdir -p "$_src/usr/share/glib-2.0/schemas" || return 1
+    printf '<schemalist/>\n' > \
+        "$_src/usr/share/glib-2.0/schemas/org.test.dry.gschema.xml" ||
+        return 1
+    t_arch_pkg "$T/mirror" extra cachedry 1.0-1 cachedry || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "cachedry",\n]\n' | t_toml || return 1
+    t_arch_cache_stubs "$T/fakebin" "$T/tools.log" || return 1
+
+    t_belka rebuild --dry-run > /dev/null 2> "$T/err" || return 1
+    if [ -e "$T/prefix/generations" ] || [ -s "$T/tools.log" ]; then
+        printf 'dry-run no debe crear generaciones ni caché\n' >&2
+        return 1
+    fi
+    t_belka rebuild > /dev/null 2> "$T/err" || return 1
+    _cache=$T/prefix/generations/1/arch-cache/cachedry
+    [ -f "$_cache/glib-2.0/schemas/gschemas.compiled" ] || return 1
+    [ -f "$_cache/applications/mimeinfo.cache" ] || return 1
+    [ ! -e "$T/prefix/current" ] || return 1
+}
+
+test_arch_cache_rollback() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/cacheroll
+    mkdir -p "$_src/usr/share/glib-2.0/schemas" || return 1
+    printf '<schemalist/>\n' > \
+        "$_src/usr/share/glib-2.0/schemas/org.test.roll.gschema.xml" ||
+        return 1
+    t_arch_pkg "$T/mirror" extra cacheroll 1.0-1 cacheroll || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "cacheroll",\n]\n' | t_toml || return 1
+    t_arch_cache_stubs "$T/fakebin" "$T/tools.log" || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -f "$T/prefix/generations/1/arch-cache/cacheroll/glib-2.0/schemas/gschemas.compiled" ] ||
+        return 1
+
+    t_arch_pkg "$T/mirror" extra cacheroll 2.0-1 cacheroll || return 1
+    rm -rf "$T/mirror/.db/extra/cacheroll-1.0-1" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    t_belka update > /dev/null 2>&1 || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ "$(readlink "$T/prefix/current")" = generations/2 ] || return 1
+    [ -f "$T/prefix/generations/2/arch-cache/cacheroll/glib-2.0/schemas/gschemas.compiled" ] ||
+        return 1
+
+    t_belka rollback > /dev/null 2>&1 || return 1
+    [ "$(readlink "$T/prefix/current")" = generations/1 ] || return 1
+    [ "$(cd "$T/prefix/current/arch-cache" && pwd -P)" = \
+        "$(cd "$T/prefix/generations/1/arch-cache" && pwd -P)" ] || return 1
+    [ -f "$T/prefix/current/arch-cache/cacheroll/glib-2.0/schemas/gschemas.compiled" ]
+}
+
+test_arch_cache_tool_failure() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/cachefail
+    mkdir -p "$_src/usr/share/glib-2.0/schemas" || return 1
+    printf '<schemalist/>\n' > \
+        "$_src/usr/share/glib-2.0/schemas/org.test.fail.gschema.xml" ||
+        return 1
+    t_arch_pkg "$T/mirror" extra cachefail 1.0-1 cachefail || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "cachefail",\n]\n' | t_toml || return 1
+    cat > "$T/fakebin/glib-compile-schemas" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+    chmod +x "$T/fakebin/glib-compile-schemas" || return 1
+
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    grep -q 'glib-compile-schemas falló' "$T/err" || return 1
+    if [ -e "$T/prefix/generations/1/arch-cache/cachefail/glib-2.0" ]; then
+        printf 'no debe quedar una caché de esquemas fallida\n' >&2
+        return 1
+    fi
+    _tree=$T/prefix/store/cachefail/1.0-1/tree
+    t_line "$T/prefix/generations/1/bin/cachefail" \
+        "GSETTINGS_SCHEMA_DIR='$_tree/usr/share/glib-2.0/schemas'\${GSETTINGS_SCHEMA_DIR:+:\$GSETTINGS_SCHEMA_DIR}" ||
+        return 1
+}
+
+test_arch_cache_tools_missing() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/cachemiss
+    mkdir -p "$_src/usr/share/glib-2.0/schemas" \
+        "$_src/usr/share/mime/packages" || return 1
+    printf '<schemalist/>\n' > \
+        "$_src/usr/share/glib-2.0/schemas/org.test.miss.gschema.xml" ||
+        return 1
+    printf '<mime-info/>\n' > "$_src/usr/share/mime/packages/miss.xml" ||
+        return 1
+    t_arch_pkg "$T/mirror" extra cachemiss 1.0-1 cachemiss || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "cachemiss",\n]\n' | t_toml || return 1
+    t_arch_path_without_cache_tools "$T/path" || return 1
+
+    T_PATH="$T/fakebin:$T/path" t_belka switch > /dev/null 2> "$T/err" ||
+        return 1
+    for _tool in glib-compile-schemas update-mime-database \
+        update-desktop-database; do
+        grep -q "no se encontró '$_tool'" "$T/err" || return 1
+    done
+    if [ -e "$T/prefix/generations/1/arch-cache" ]; then
+        printf 'sin herramientas no debe quedar arch-cache\n' >&2
+        return 1
+    fi
+    _wrap=$T/prefix/generations/1/bin/cachemiss
+    _tree=$T/prefix/store/cachemiss/1.0-1/tree
+    t_line "$_wrap" \
+        "GSETTINGS_SCHEMA_DIR='$_tree/usr/share/glib-2.0/schemas'\${GSETTINGS_SCHEMA_DIR:+:\$GSETTINGS_SCHEMA_DIR}" ||
+        return 1
+    t_line "$_wrap" \
+        "XDG_DATA_DIRS='$_tree/usr/share'\${XDG_DATA_DIRS:+:\$XDG_DATA_DIRS}" ||
+        return 1
 }
 
 test_arch_switch_basic() {
@@ -3373,9 +3614,10 @@ test_arch_switch_basic() {
     [ ! -e "$_tree/.PKGINFO" ] || return 1
     [ -f "$T/prefix/generations/1/bin/bar" ] &&
         [ ! -L "$T/prefix/generations/1/bin/bar" ] || return 1
-    t_line "$T/prefix/generations/1/bin/bar" \
-        "XDG_DATA_DIRS='$_tree/usr/share'\${XDG_DATA_DIRS:+:\$XDG_DATA_DIRS}" ||
-        return 1
+    grep -q "XDG_DATA_DIRS=.*$_tree/usr/share" \
+        "$T/prefix/generations/1/bin/bar" || return 1
+    grep -q '${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}' \
+        "$T/prefix/generations/1/bin/bar" || return 1
     if grep -q '^LD_LIBRARY_PATH=\|^GSETTINGS_SCHEMA_DIR=\|^QT_PLUGIN_PATH=\|^GI_TYPELIB_PATH=' \
         "$T/prefix/generations/1/bin/bar"; then
         printf 'el wrapper no debe exportar variables sin directorios\n' >&2
@@ -4597,6 +4839,11 @@ t_run test_unknown_subcommand_and_help
 t_run test_switch_without_prefix_env_preserves_keep_count
 t_run test_arch_wrapper_gate
 t_run test_arch_wrapper_env
+t_run test_arch_cache_generation
+t_run test_arch_cache_rebuild_dry_run
+t_run test_arch_cache_rollback
+t_run test_arch_cache_tool_failure
+t_run test_arch_cache_tools_missing
 t_run test_arch_switch_basic
 t_run test_arch_fixed_version
 t_run test_arch_repo_auto
