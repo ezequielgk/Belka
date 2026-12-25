@@ -3613,6 +3613,7 @@ EOF
             }
             BEGIN { exit(gt(a, b) ? 0 : 1) }'; then
             belka_log ERROR "$_belka_arch_pf_name: requiere glibc >= $_belka_arch_pf_req, este sistema tiene $_belka_arch_pf_sys"
+            belka_log ERROR "para usarlo: actualizá el sistema o instalá una variante AppImage/tarball compatible como [external]"
             return $BELKA_EX_INSTALL
         fi
     fi

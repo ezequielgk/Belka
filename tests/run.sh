@@ -3998,11 +3998,21 @@ test_arch_preflight_glibc() {
     t_arch_db "$T/mirror" extra || return 1
     printf '[arch]\npackages = [\n  "gfoo",\n]\n' | t_toml || return 1
 
-    if T_READELF_GLIBC=99.0 t_belka __dc-rebuild > /dev/null 2> "$T/err"; then
-        printf 'con glibc insuficiente rebuild deberia fallar\n' >&2
+    _rc=0
+    T_READELF_GLIBC=99.0 t_belka __dc-rebuild > /dev/null 2> "$T/err" ||
+        _rc=$?
+    if [ "$_rc" -ne 4 ]; then
+        printf 'glibc insuficiente debe devolver BELKA_EX_INSTALL (4), dio %s\n' \
+            "$_rc" >&2
         return 1
     fi
     grep -q 'requiere glibc >= 99.0' "$T/err" || return 1
+    grep -q 'actualizá el sistema' "$T/err" || return 1
+    grep -q 'AppImage/tarball' "$T/err" || return 1
+    if grep -qi -e bubblewrap -e bwrap -e sandbox "$T/err"; then
+        printf 'el error de glibc no debe sugerir bubblewrap/sandbox\n' >&2
+        return 1
+    fi
     [ ! -e "$T/xdg/belka/belka.lock" ]
 }
 
