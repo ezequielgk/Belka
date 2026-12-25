@@ -536,8 +536,23 @@ local = [
 #     - Solo x86_64; el sha256 se verifica contra el índice oficial por HTTPS
 #     - Requiere zstd; no ejecuta .INSTALL; resuelve las dependencias de
 #       %DEPENDS% (nunca optdepends ni makedepends)
-#     - Los programas que dependen de rutas fijas de /usr/share o de librerías
-#       de Arch pueden no funcionar
+#     - Soporte honesto:
+#       * Consola con glibc/loader del sistema: sí
+#       * GTK/Qt/GI simples: sí; el wrapper exporta XDG_DATA_DIRS,
+#         GSETTINGS_SCHEMA_DIR, QT_PLUGIN_PATH y GI_TYPELIB_PATH
+#       * Caché post-instalación (schemas GSettings, MIME y escritorio): se
+#         genera en cada switch/rebuild si existen glib-compile-schemas,
+#         update-mime-database y update-desktop-database; nunca en el wrapper
+#       * Setuid, unidades systemd y hooks .INSTALL (ldconfig,
+#         update-mime-database, update-desktop-database o
+#         gtk-update-icon-cache): probablemente no funcione user-local; se
+#         instala igual y se avisa en switch e info
+#       * Rutas fijas /etc, /usr/share fuera de XDG y base de pacman: no
+#         garantizado
+#       * glibc más nueva que la del sistema: no; el preflight falla con un
+#         error accionable (usar AppImage/tarball como [external] o
+#         actualizar el sistema)
+#       * Aislamiento/sandbox: no incluido en esta versión
 [arch]
 packages = [
   # "ripgrep",
@@ -11320,6 +11335,17 @@ belka_usage() {
         '    --color <modo>'          'Color: auto, always o never (gana sobre BELKA_COLOR)' \
         '-h, --help'                  'Muestra este menú de ayuda' \
         '-V, --version'               'Imprime la versión actual'
+    printf '\n'
+
+    ui_head 'SOPORTE DE [arch]'
+    printf '  %-28s %s\n' \
+        'Consola con glibc del sistema' 'sí (dependencias de Arch resueltas como dep)' \
+        'GTK/Qt/GI simples' 'sí; el wrapper exporta datos, schemas, plugins Qt y GI' \
+        'Caché post-instalación' 'schemas, MIME y escritorio en cada switch/rebuild' \
+        'Setuid, systemd, hooks .INSTALL' 'probablemente no funcione user-local; aviso en switch e info' \
+        'Rutas fijas /etc o /usr/share' 'no garantizado fuera de XDG' \
+        'glibc más nueva que el sistema' 'no; preflight aborta: AppImage/tarball [external] o actualizar' \
+        'Aislamiento/sandbox' 'no incluido en esta versión'
     printf '\n'
 
     ui_head 'ENTORNO'
