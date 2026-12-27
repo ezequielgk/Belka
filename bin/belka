@@ -538,7 +538,9 @@ local = [
 #       %DEPENDS% (nunca optdepends ni makedepends)
 #     - Soporte honesto:
 #       * Consola con glibc/loader del sistema: sí
-#       * GTK/Qt/GI simples: sí; el wrapper exporta XDG_DATA_DIRS,
+#       * GTK/Qt/GI simples: sí; el wrapper exporta LD_LIBRARY_PATH (librerías
+#         propias, RPATH/RUNPATH /usr o /opt reescritos y dependencias),
+#         XDG_DATA_DIRS (base /usr/local/share:/usr/share si no estaba),
 #         GSETTINGS_SCHEMA_DIR, QT_PLUGIN_PATH y GI_TYPELIB_PATH
 #       * Caché post-instalación (schemas GSettings, MIME y escritorio): se
 #         genera en cada switch/rebuild si existen glib-compile-schemas,
@@ -548,7 +550,8 @@ local = [
 #         gtk-update-icon-cache): probablemente no funcione user-local; se
 #         instala igual y se avisa en switch e info
 #       * Rutas fijas /etc, /usr/share fuera de XDG y base de pacman: no
-#         garantizado
+#         garantizado; se avisa si usr/bin menciona /usr/share/<paquete>
+#         (por ejemplo galculator)
 #       * glibc más nueva que la del sistema: no; el preflight falla con un
 #         error accionable (usar AppImage/tarball como [external] o
 #         actualizar el sistema)
@@ -562,7 +565,8 @@ packages = [
 # false: se instala desde Arch (salvo la lista de exclusión)
 prefer_system = true
 # Globs de dependencias que Belka nunca instala (se asumen del sistema).
-# La lista base (glibc, loader, pila gráfica, gtk/qt) ya viene incluida.
+# La lista base (glibc, loader, pila gráfica, gtk2/3/4, qt5/6-base,
+# libadwaita, electron*) ya viene incluida.
 # exclude = "libfoo* myspecialdep"
 
 # Arch con más control (todos los campos son opcionales)
@@ -3502,6 +3506,25 @@ belka_arch_warnings_detect() {
                 "probablemente no funcione user-local: .INSTALL usa gtk-update-icon-cache (Belka no ejecuta .INSTALL ni genera caché de iconos)"
         fi
     fi
+    _belka_arch_wd_bin=$_belka_arch_wd_stage/usr/bin
+    if [ -d "$_belka_arch_wd_bin" ]; then
+        _belka_arch_wd_fixed=0
+        while IFS= read -r _belka_arch_wd_f; do
+            [ -f "$_belka_arch_wd_f" ] || continue
+            if grep -a -q -F -- "/usr/share/$_belka_arch_wd_name" \
+                "$_belka_arch_wd_f" 2>/dev/null; then
+                _belka_arch_wd_fixed=1
+                break
+            fi
+        done <<EOF
+$(find "$_belka_arch_wd_bin" -type f -print 2>/dev/null)
+EOF
+        if [ "$_belka_arch_wd_fixed" -eq 1 ]; then
+            belka_arch_warning_add "$_belka_arch_wd_name" \
+                "$_belka_arch_wd_ver" \
+                "puede usar rutas fijas en /usr/share; podría no funcionar fuera de Arch"
+        fi
+    fi
     return 0
 }
 
@@ -3876,7 +3899,7 @@ belka_arch_excluded() {
         ld-linux*|ld64.so*) return 0 ;;
         libGL*|libEGL*|libvulkan*|libdrm*|libgbm*|libnvidia*)
             return 0 ;;
-        mesa|mesa-*|gtk|gtk2|gtk3|gtk4|gtk*|qt*|electron)
+        mesa|mesa-*|gtk2|gtk3|gtk4|qt5-base|qt6-base|libadwaita|electron*)
             return 0 ;;
     esac
     # Los globs no deben expandirse contra archivos del directorio actual.
@@ -4157,13 +4180,18 @@ belka_arch_deps_one() {
 
     # Lista de exclusion: siempre del sistema, nunca desde Arch.
     if belka_arch_excluded "$_belka_arch_do_name"; then
+        _belka_arch_do_msgpkg=''
         if belka_arch_is_soname "$_belka_arch_do_name"; then
             if belka_arch_sys_lib "$_belka_arch_do_name"; then
                 belka_arch_dep_mark_system "$_belka_arch_do_name" \
                     "$_belka_arch_do_parent"
                 return 0
             fi
+            _belka_arch_do_msgpkg=$(belka_arch_provider_for_soname \
+                "$_belka_arch_do_name" 2>/dev/null) ||
+                _belka_arch_do_msgpkg=''
         else
+            _belka_arch_do_msgpkg=$_belka_arch_do_name
             _belka_arch_do_lrc=0
             belka_arch_dep_lookup "$_belka_arch_do_name" ||
                 _belka_arch_do_lrc=$?
@@ -4193,8 +4221,14 @@ EOF
                 return 0
             fi
         fi
-        belka_log ERROR "$_belka_arch_do_parent: falta $_belka_arch_do_name y está en la lista de exclusión"
-        belka_log ERROR "las librerías base y la pila gráfica siempre se toman del sistema"
+        belka_log ERROR "$_belka_arch_do_parent: falta $_belka_arch_do_name"
+        if [ -n "$_belka_arch_do_msgpkg" ]; then
+            belka_log ERROR "el paquete $_belka_arch_do_msgpkg está en la lista de exclusión de [arch] (es del sistema)"
+            belka_log ERROR "instalá $_belka_arch_do_msgpkg en el sistema o añadí o quitá globs con [arch] exclude"
+        else
+            belka_log ERROR "$_belka_arch_do_name está en la lista de exclusión de [arch] (es del sistema)"
+            belka_log ERROR "instalá el paquete del sistema que provee $_belka_arch_do_name o añadí o quitá globs con [arch] exclude"
+        fi
         return $BELKA_EX_INSTALL
     fi
 
@@ -4569,6 +4603,59 @@ EOF
     printf '%s' "$_belka_arch_dd_out" | LC_ALL=C sort -u
 }
 
+# Directorios de librerias propias de un paquete [arch]: su tree/usr/lib si
+# contiene .so*, y las rutas absolutas /usr o /opt de RPATH/RUNPATH de sus
+# ELF leidas con readelf -d, reescritas dentro del tree. Imprime un
+# directorio por linea, sin repetidos y en orden.
+# Argumentos: paquete
+belka_arch_own_lib_dirs() {
+    _belka_arch_old_pkg=$1
+    _belka_arch_old_ver=$(awk -F'\t' -v n="$_belka_arch_old_pkg" \
+        '$1 == n && $10 == "arch" { print $2; exit }' \
+        "$BELKA_DC_DIR/resolved.tsv" 2>/dev/null)
+    [ -n "$_belka_arch_old_ver" ] || return 0
+    _belka_arch_old_tree=$(belka_dc_store_tree "$_belka_arch_old_pkg" \
+        "$_belka_arch_old_ver" arch)
+    [ -d "$_belka_arch_old_tree" ] || return 0
+    _belka_arch_old_out=''
+    _belka_arch_old_ul=$_belka_arch_old_tree/usr/lib
+    if [ -d "$_belka_arch_old_ul" ] &&
+       [ -n "$(find "$_belka_arch_old_ul" -maxdepth 1 \
+           \( -type f -o -type l \) -name '*.so*' -print 2>/dev/null |
+           head -n 1)" ]; then
+        _belka_arch_old_out="$_belka_arch_old_ul
+"
+    fi
+    if command -v readelf >/dev/null 2>&1; then
+        _belka_arch_old_rp=$(find "$_belka_arch_old_tree" -type f \
+            \( -perm -100 -o -name '*.so' -o -name '*.so.*' \) \
+            -print 2>/dev/null |
+            while IFS= read -r _belka_arch_old_f; do
+                readelf -d "$_belka_arch_old_f" 2>/dev/null |
+                    sed -n -e 's/.*(RPATH).*\[\(.*\)\].*/\1/p' \
+                        -e 's/.*(RUNPATH).*\[\(.*\)\].*/\1/p'
+            done | tr ':' '\n')
+        if [ -n "$_belka_arch_old_rp" ]; then
+            while IFS= read -r _belka_arch_old_p; do
+                [ -n "$_belka_arch_old_p" ] || continue
+                _belka_arch_old_p=${_belka_arch_old_p%/}
+                case $_belka_arch_old_p in
+                    /usr|/usr/*|/opt|/opt/*) ;;
+                    *) continue ;;
+                esac
+                _belka_arch_old_dir=$_belka_arch_old_tree$_belka_arch_old_p
+                [ -d "$_belka_arch_old_dir" ] || continue
+                _belka_arch_old_out="$_belka_arch_old_out$_belka_arch_old_dir
+"
+            done <<EOF
+$_belka_arch_old_rp
+EOF
+        fi
+    fi
+    [ -n "$_belka_arch_old_out" ] || return 0
+    printf '%s' "$_belka_arch_old_out" | awk 'NF && !seen[$0]++'
+}
+
 # Avisa una sola vez por ejecucion que falta una herramienta de cache.
 # Argumentos: herramienta descripcion
 belka_arch_cache_tool_missing() {
@@ -4747,17 +4834,32 @@ belka_sh_quote() {
 }
 
 # Agrega al script una variable con directorios separados por ':'.
-# Argumentos: variable lista-de-directorios-una-por-linea
+# Si se indica un fallback, se usa cuando la variable no existe o esta vacia.
+# Argumentos: variable lista-de-directorios-una-por-linea [fallback]
 belka_dc_gen_wrapper_export() {
     _belka_arch_wwe_var=$1
     _belka_arch_wwe_dirs=$2
+    _belka_arch_wwe_fb=${3:-}
     [ -n "$_belka_arch_wwe_dirs" ] || return 0
     _belka_arch_wwe_join=$(printf '%s\n' "$_belka_arch_wwe_dirs" |
         awk 'NF { printf "%s%s", (n++ ? ":" : ""), $0 }')
     [ -n "$_belka_arch_wwe_join" ] || return 0
     _belka_arch_wwe_q=$(belka_sh_quote "$_belka_arch_wwe_join") || return 1
-    printf '%s=%s${%s:+:$%s}\n' "$_belka_arch_wwe_var" \
-        "$_belka_arch_wwe_q" "$_belka_arch_wwe_var" "$_belka_arch_wwe_var"
+    if [ -n "$_belka_arch_wwe_fb" ]; then
+        _belka_arch_wwe_fq=$(belka_sh_quote \
+            "$_belka_arch_wwe_join:$_belka_arch_wwe_fb") || return 1
+        printf 'if [ -n "${%s:-}" ]; then\n' "$_belka_arch_wwe_var"
+        printf '    %s=%s${%s:+:$%s}\n' "$_belka_arch_wwe_var" \
+            "$_belka_arch_wwe_q" "$_belka_arch_wwe_var" \
+            "$_belka_arch_wwe_var"
+        printf 'else\n'
+        printf '    %s=%s\n' "$_belka_arch_wwe_var" "$_belka_arch_wwe_fq"
+        printf 'fi\n'
+    else
+        printf '%s=%s${%s:+:$%s}\n' "$_belka_arch_wwe_var" \
+            "$_belka_arch_wwe_q" "$_belka_arch_wwe_var" \
+            "$_belka_arch_wwe_var"
+    fi
     printf 'export %s\n' "$_belka_arch_wwe_var"
 }
 
@@ -4778,8 +4880,8 @@ belka_dc_gen_wrapper_write() {
         printf '#!/bin/sh\n'
         belka_dc_gen_wrapper_export LD_LIBRARY_PATH "$_belka_arch_ww_lib" ||
             exit 1
-        belka_dc_gen_wrapper_export XDG_DATA_DIRS "$_belka_arch_ww_xdg" ||
-            exit 1
+        belka_dc_gen_wrapper_export XDG_DATA_DIRS "$_belka_arch_ww_xdg" \
+            "/usr/local/share:/usr/share" || exit 1
         belka_dc_gen_wrapper_export GSETTINGS_SCHEMA_DIR "$_belka_arch_ww_gs" ||
             exit 1
         belka_dc_gen_wrapper_export QT_PLUGIN_PATH "$_belka_arch_ww_qt" ||
@@ -4932,19 +5034,25 @@ EOF
         _belka_arch_vs_fail=0
         while IFS= read -r _belka_arch_vs_so; do
             [ -n "$_belka_arch_vs_so" ] || continue
+            _belka_arch_vs_pkg=$(belka_arch_provider_for_soname \
+                "$_belka_arch_vs_so" 2>/dev/null) || _belka_arch_vs_pkg=''
             if belka_arch_excluded "$_belka_arch_vs_so"; then
                 if belka_arch_sys_lib "$_belka_arch_vs_so"; then
                     continue
                 fi
-                belka_log ERROR "falta $_belka_arch_vs_so y está en la lista de exclusión"
-                belka_log ERROR "las librerías base y la pila gráfica siempre se toman del sistema"
+                if [ -n "$_belka_arch_vs_pkg" ]; then
+                    belka_log ERROR "falta $_belka_arch_vs_so: el paquete $_belka_arch_vs_pkg está en la lista de exclusión de [arch] (es del sistema)"
+                    belka_log ERROR "instalá $_belka_arch_vs_pkg en el sistema o añadí o quitá globs con [arch] exclude"
+                else
+                    belka_log ERROR "falta $_belka_arch_vs_so: está en la lista de exclusión de [arch] (es del sistema)"
+                    belka_log ERROR "instalá el paquete del sistema que provee $_belka_arch_vs_so o añadí o quitá globs con [arch] exclude"
+                fi
                 return $BELKA_EX_INSTALL
             fi
-            _belka_arch_vs_pkg=$(belka_arch_provider_for_soname \
-                "$_belka_arch_vs_so" 2>/dev/null) || _belka_arch_vs_pkg=''
             [ -n "$_belka_arch_vs_pkg" ] || continue
             if belka_arch_excluded "$_belka_arch_vs_pkg"; then
-                belka_log ERROR "falta $_belka_arch_vs_so y su proveedor $_belka_arch_vs_pkg está en la lista de exclusión"
+                belka_log ERROR "falta $_belka_arch_vs_so: el paquete $_belka_arch_vs_pkg está en la lista de exclusión de [arch] (es del sistema)"
+                belka_log ERROR "instalá $_belka_arch_vs_pkg en el sistema o añadí o quitá globs con [arch] exclude"
                 return $BELKA_EX_INSTALL
             fi
             if belka_arch_dep_declared "$_belka_arch_vs_pkg" ||
@@ -5676,8 +5784,16 @@ belka_dc_gen_add_link() {
     elif _belka_dc_gal_pkg=$(belka_dc_gen_store_pkg "$_belka_dc_gal_target") &&
          [ -n "$_belka_dc_gal_pkg" ] &&
          belka_dc_gen_is_arch_pkg "$_belka_dc_gal_pkg"; then
-        _belka_dc_gal_libs=$(belka_arch_dep_dirs "$_belka_dc_gal_pkg" \
-            2>/dev/null) || _belka_dc_gal_libs=''
+        _belka_dc_gal_own=$(belka_arch_own_lib_dirs "$_belka_dc_gal_pkg" \
+            2>/dev/null) || _belka_dc_gal_own=''
+        _belka_dc_gal_dep=$(belka_arch_dep_dirs "$_belka_dc_gal_pkg" \
+            2>/dev/null) || _belka_dc_gal_dep=''
+        _belka_dc_gal_libs=''
+        if [ -n "$_belka_dc_gal_own$_belka_dc_gal_dep" ]; then
+            _belka_dc_gal_libs=$(printf '%s\n%s\n' \
+                "$_belka_dc_gal_own" "$_belka_dc_gal_dep" |
+                awk 'NF && !seen[$0]++')
+        fi
         _belka_dc_gal_xdg=$(belka_arch_env_dirs "$_belka_dc_gal_pkg" xdg \
             "$_belka_dc_gal_stage")
         _belka_dc_gal_gs=$(belka_arch_env_dirs "$_belka_dc_gal_pkg" gschema \
@@ -11340,10 +11456,10 @@ belka_usage() {
     ui_head 'SOPORTE DE [arch]'
     printf '  %-28s %s\n' \
         'Consola con glibc del sistema' 'sí (dependencias de Arch resueltas como dep)' \
-        'GTK/Qt/GI simples' 'sí; el wrapper exporta datos, schemas, plugins Qt y GI' \
+        'GTK/Qt/GI simples' 'sí; wrapper con libs propias/RPATH, datos, schemas, Qt y GI' \
         'Caché post-instalación' 'schemas, MIME y escritorio en cada switch/rebuild' \
         'Setuid, systemd, hooks .INSTALL' 'probablemente no funcione user-local; aviso en switch e info' \
-        'Rutas fijas /etc o /usr/share' 'no garantizado fuera de XDG' \
+        'Rutas fijas /etc o /usr/share' 'no garantizado fuera de XDG; aviso si usr/bin menciona /usr/share/<paquete>' \
         'glibc más nueva que el sistema' 'no; preflight aborta: AppImage/tarball [external] o actualizar' \
         'Aislamiento/sandbox' 'no incluido en esta versión'
     printf '\n'

@@ -97,6 +97,10 @@ if [ "$_d" = 1 ]; then
     for _n in ${FAKE_READELF_NEEDED:-}; do
         printf ' 0x0000000000000001 (NEEDED)             Shared library: [%s]\n' "$_n"
     done
+    [ -n "${FAKE_READELF_RPATH:-}" ] &&
+        printf ' 0x000000000000000f (RPATH)              Library rpath: [%s]\n' "$FAKE_READELF_RPATH"
+    [ -n "${FAKE_READELF_RUNPATH:-}" ] &&
+        printf ' 0x000000000000001d (RUNPATH)            Library runpath: [%s]\n' "$FAKE_READELF_RUNPATH"
     exit 0
 fi
 exit 0
@@ -134,6 +138,8 @@ t_belka() {
         FAKE_UNAME_M="${T_UNAME_M:-x86_64}" \
         FAKE_READELF_NEEDED="${T_READELF_NEEDED:-}" \
         FAKE_READELF_GLIBC="${T_READELF_GLIBC:-}" \
+        FAKE_READELF_RPATH="${T_READELF_RPATH:-}" \
+        FAKE_READELF_RUNPATH="${T_READELF_RUNPATH:-}" \
         FAKE_LDD_TRAP="${T_LDD_TRAP:-}" \
         FAKE_LDD_MODE="${T_LDD_MODE:-}" \
         FAKE_LDCONFIG="${T_LDCONFIG:-}" \
@@ -389,7 +395,7 @@ t_arch_publish() {
         printf '%%NAME%%\n%s\n\n' "$_t_pb_name"
         printf '%%VERSION%%\n%s\n\n' "$_t_pb_ver"
         printf '%%SHA256SUM%%\n%s\n\n' "$_t_pb_sha"
-        printf '%%DEPENDS%%\nglibc\n\n'
+        printf '%%DEPENDS%%\n%s\n\n' "${T_ARCH_PUBLISH_DEPENDS:-glibc}"
     } > "$_t_pb_db/desc" || return 1
 }
 
@@ -3431,6 +3437,93 @@ test_arch_wrapper_env() {
     t_line "$_wrap" 'export GI_TYPELIB_PATH' || return 1
 }
 
+test_arch_wrapper_own_libs_rpath() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/rpathapp
+    mkdir -p "$_src/usr/bin" "$_src/usr/lib/rpathapp" \
+        "$_src/usr/lib/gedit" "$_src/opt/rpathapp/plugins" \
+        "$_src/usr/share/applications" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$_src/usr/bin/rpathapp" || return 1
+    chmod +x "$_src/usr/bin/rpathapp" || return 1
+    printf 'lib\n' > "$_src/usr/lib/librpathapp.so" || return 1
+    printf 'lib\n' > "$_src/usr/lib/rpathapp/librp.so" || return 1
+    printf 'lib\n' > "$_src/usr/lib/gedit/libgedit-rp.so" || return 1
+    printf 'plugin\n' > "$_src/opt/rpathapp/plugins/plugin.so" || return 1
+    printf '[Desktop Entry]\nType=Application\nName=rpathapp\nExec=/usr/bin/rpathapp\n' \
+        > "$_src/usr/share/applications/rpathapp.desktop" || return 1
+    T_ARCH_PUBLISH_DEPENDS='glibc,librdep.so' \
+        t_arch_publish "$T/mirror" extra rpathapp 1.0-1 "$_src" || return 1
+    t_arch_lib "$T/mirror" extra rdep 2.0-1 'librdep.so' glibc || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "rpathapp",\n]\n' | t_toml || return 1
+
+    T_READELF_RUNPATH='/usr/lib/gedit:/opt/rpathapp/plugins:/etc/ignored:/opt/absent' \
+    T_READELF_RPATH='/usr/lib/rpathapp' \
+        t_belka switch > /dev/null 2> "$T/err" || return 1
+    _wrap=$T/prefix/current/bin/rpathapp
+    [ -f "$_wrap" ] && [ ! -L "$_wrap" ] || return 1
+    _tree=$T/prefix/store/rpathapp/1.0-1/tree
+    _dep=$T/prefix/store/rdep/2.0-1/tree
+    _libs="$_tree/usr/lib:$_tree/usr/lib/rpathapp:$_tree/usr/lib/gedit:$_tree/opt/rpathapp/plugins:$_dep/usr/lib"
+    t_line "$_wrap" \
+        "LD_LIBRARY_PATH='$_libs'\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" ||
+        return 1
+    if grep -qF '/etc/ignored' "$_wrap" ||
+       grep -qF "$_tree/opt/absent" "$_wrap"; then
+        printf 'RPATH/RUNPATH fuera de /usr o /opt o inexistente no debe exportarse\n' >&2
+        return 1
+    fi
+}
+
+test_arch_xdg_data_fallback() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra xdgapp 1.0-1 xdgapp || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "xdgapp",\n]\n' | t_toml || return 1
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    _wrap=$T/prefix/current/bin/xdgapp
+    _tree=$T/prefix/store/xdgapp/1.0-1/tree
+    [ -f "$_wrap" ] && [ ! -L "$_wrap" ] || return 1
+    grep -q "XDG_DATA_DIRS=.*$_tree/usr/share:/usr/local/share:/usr/share" \
+        "$_wrap" || return 1
+    printf '#!/bin/sh\nprintf "%%s\\n" "${XDG_DATA_DIRS-}"\n' \
+        > "$_tree/usr/bin/xdgapp" || return 1
+    chmod +x "$_tree/usr/bin/xdgapp" || return 1
+    _out=$(env -u XDG_DATA_DIRS "$_wrap") || return 1
+    case $_out in
+        *"$_tree/usr/share:/usr/local/share:/usr/share") ;;
+        *)
+            printf 'sin XDG_DATA_DIRS debe incluir la base: %s\n' "$_out" >&2
+            return 1
+            ;;
+    esac
+    _out=$(env XDG_DATA_DIRS= "$_wrap") || return 1
+    case $_out in
+        *"$_tree/usr/share:/usr/local/share:/usr/share") ;;
+        *)
+            printf 'con XDG_DATA_DIRS vacía debe incluir la base: %s\n' "$_out" >&2
+            return 1
+            ;;
+    esac
+    _out=$(env XDG_DATA_DIRS=/personal/share "$_wrap") || return 1
+    case $_out in
+        *":/personal/share") ;;
+        *)
+            printf 'con XDG_DATA_DIRS definida debe conservarla: %s\n' "$_out" >&2
+            return 1
+            ;;
+    esac
+    case $_out in
+        *:/usr/local/share:/usr/share*)
+            printf 'no debe forzar la base si XDG_DATA_DIRS ya está definida: %s\n' \
+                "$_out" >&2
+            return 1
+            ;;
+    esac
+}
+
 test_arch_cache_generation() {
     t_arch_can || return 0
     T=$(t_sandbox)
@@ -3469,7 +3562,10 @@ test_arch_cache_generation() {
         "GSETTINGS_SCHEMA_DIR='$T/prefix/current/arch-cache/cachepkg/glib-2.0/schemas'\${GSETTINGS_SCHEMA_DIR:+:\$GSETTINGS_SCHEMA_DIR}" ||
         return 1
     t_line "$_wrap" \
-        "XDG_DATA_DIRS='$T/prefix/current/arch-cache/cachepkg:$_tree/usr/share'\${XDG_DATA_DIRS:+:\$XDG_DATA_DIRS}" ||
+        "    XDG_DATA_DIRS='$T/prefix/current/arch-cache/cachepkg:$_tree/usr/share'\${XDG_DATA_DIRS:+:\$XDG_DATA_DIRS}" ||
+        return 1
+    t_line "$_wrap" \
+        "    XDG_DATA_DIRS='$T/prefix/current/arch-cache/cachepkg:$_tree/usr/share:/usr/local/share:/usr/share'" ||
         return 1
     if grep -q 'glib-compile-schemas\|update-mime-database\|update-desktop-database' \
         "$_wrap"; then
@@ -3596,7 +3692,7 @@ test_arch_cache_tools_missing() {
         "GSETTINGS_SCHEMA_DIR='$_tree/usr/share/glib-2.0/schemas'\${GSETTINGS_SCHEMA_DIR:+:\$GSETTINGS_SCHEMA_DIR}" ||
         return 1
     t_line "$_wrap" \
-        "XDG_DATA_DIRS='$_tree/usr/share'\${XDG_DATA_DIRS:+:\$XDG_DATA_DIRS}" ||
+        "    XDG_DATA_DIRS='$_tree/usr/share'\${XDG_DATA_DIRS:+:\$XDG_DATA_DIRS}" ||
         return 1
 }
 
@@ -3820,6 +3916,43 @@ EOF
     grep -q 'setuid' "$_wf2" || return 1
     grep -q 'probablemente no funcione user-local:.*setuid' "$T/err2" ||
         return 1
+}
+
+test_arch_warning_fixed_usr_share() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/fixshare
+    mkdir -p "$_src/usr/bin" || return 1
+    {
+        printf '#!/bin/sh\n'
+        printf 'cat /usr/share/fixshare/data.txt\n'
+    } > "$_src/usr/bin/fixshare" || return 1
+    chmod +x "$_src/usr/bin/fixshare" || return 1
+    t_arch_publish "$T/mirror" extra fixshare 1.0-1 "$_src" || return 1
+    _src=$T/mirror/.build/cleanapp
+    mkdir -p "$_src/usr/bin" || return 1
+    {
+        printf '#!/bin/sh\n'
+        printf 'cat /usr/share/otroapp/data.txt\n'
+    } > "$_src/usr/bin/cleanapp" || return 1
+    chmod +x "$_src/usr/bin/cleanapp" || return 1
+    t_arch_publish "$T/mirror" extra cleanapp 1.0-1 "$_src" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    {
+        printf '[arch]\npackages = [\n  "fixshare",\n  "cleanapp",\n]\n'
+    } | t_toml || return 1
+
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    _wf=$T/prefix/generations/1/meta/arch.warnings.tsv
+    [ -f "$_wf" ] || return 1
+    grep -qxF "$(printf 'fixshare\t1.0-1\tpuede usar rutas fijas en /usr/share; podría no funcionar fuera de Arch')" \
+        "$_wf" || return 1
+    if grep -q '^cleanapp' "$_wf"; then
+        printf 'no debe avisar si la ruta no es la del paquete\n' >&2
+        return 1
+    fi
+    grep -q 'fixshare: puede usar rutas fijas en /usr/share; podría no funcionar fuera de Arch' \
+        "$T/err" || return 1
 }
 
 test_arch_unsafe_symlink_rejected() {
@@ -4317,8 +4450,47 @@ test_arch_deps_exclusion_abort() {
         return 1
     fi
     grep -q 'lista de exclusión' "$T/err" || return 1
+    grep -q 'es del sistema' "$T/err" || return 1
+    grep -q '\[arch\] exclude' "$T/err" || return 1
     [ ! -e "$T/xdg/belka/belka.lock" ] || return 1
     [ ! -d "$T/prefix/store/xfoo" ]
+}
+
+test_arch_exclude_exact_names() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,gtksourceview4,qt6ct' \
+        t_arch_pkg "$T/mirror" extra srcapp 1.0-1 srcapp || return 1
+    t_arch_lib "$T/mirror" extra gtksourceview4 4.8.2-1 \
+        'libgtksourceview-4.so=4-64' glibc || return 1
+    t_arch_lib "$T/mirror" extra qt6ct 0.9-1 \
+        'libqt6ct-common.so=0-64' glibc || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "srcapp",\n]\n' | t_toml || return 1
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    [ -f "$T/prefix/store/gtksourceview4/4.8.2-1/tree/usr/lib/libgtksourceview-4.so" ] ||
+        return 1
+    [ -f "$T/prefix/store/qt6ct/0.9-1/tree/usr/lib/libqt6ct-common.so" ] ||
+        return 1
+
+    # gtk3 sigue en la lista de exclusión y el error es accionable.
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,gtk3' \
+        t_arch_pkg "$T/mirror" extra gtkapp 1.0-1 gtkapp || return 1
+    t_arch_lib "$T/mirror" extra gtk3 3.24.52-1 \
+        'libgtk-3.so=0-64' glibc || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "gtkapp",\n]\n' | t_toml || return 1
+    if t_belka switch > /dev/null 2> "$T/err"; then
+        printf 'gtk3 debe seguir en la lista de exclusión\n' >&2
+        return 1
+    fi
+    grep -q 'gtk3' "$T/err" || return 1
+    grep -q 'está en la lista de exclusión de \[arch\] (es del sistema)' \
+        "$T/err" || return 1
+    grep -q 'instalá gtk3 en el sistema' "$T/err" || return 1
+    grep -q '\[arch\] exclude' "$T/err" || return 1
+    [ ! -e "$T/xdg/belka/belka.lock" ]
 }
 
 test_arch_deps_exclude_config() {
@@ -4339,6 +4511,9 @@ test_arch_deps_exclude_config() {
     fi
     grep -q 'libcustom.so.1' "$T/err" || return 1
     grep -q 'lista de exclusión' "$T/err" || return 1
+    grep -q 'es del sistema' "$T/err" || return 1
+    grep -q 'instalá' "$T/err" || return 1
+    grep -q '\[arch\] exclude' "$T/err" || return 1
 
     # El parser expone la clave normalizada (espacios múltiples colapsados).
     t_belka __dc-dump | grep -qxF 'arch.exclude	libcustom* otromas' || return 1
@@ -4903,6 +5078,8 @@ t_run test_unknown_subcommand_and_help
 t_run test_switch_without_prefix_env_preserves_keep_count
 t_run test_arch_wrapper_gate
 t_run test_arch_wrapper_env
+t_run test_arch_wrapper_own_libs_rpath
+t_run test_arch_xdg_data_fallback
 t_run test_arch_cache_generation
 t_run test_arch_cache_rebuild_dry_run
 t_run test_arch_cache_rollback
@@ -4916,6 +5093,7 @@ t_run test_arch_hash_mismatch
 t_run test_arch_epoch
 t_run test_arch_install_script_not_executed
 t_run test_arch_warnings_user_local
+t_run test_arch_warning_fixed_usr_share
 t_run test_arch_unsafe_symlink_rejected
 t_run test_arch_abs_symlink_internal
 t_run test_arch_abs_symlink_outside
@@ -4934,6 +5112,7 @@ t_run test_arch_deps_versioned_provides
 t_run test_arch_deps_install_and_wrapper
 t_run test_arch_deps_chain
 t_run test_arch_deps_exclusion_abort
+t_run test_arch_exclude_exact_names
 t_run test_arch_deps_exclude_config
 t_run test_arch_deps_limit_abort
 t_run test_arch_deps_unresolved_warn_and_strict
