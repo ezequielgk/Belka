@@ -82,18 +82,63 @@ EOF
 #!/bin/sh
 _v=0
 _d=0
+_syms=0
+_file=''
 for _a in "$@"; do
     case $_a in
         -V) _v=1 ;;
         -d) _d=1 ;;
+        --dyn-syms) _syms=1 ;;
+        -W) ;;
+        -*) ;;
+        *) _file=$_a ;;
     esac
 done
+_base=${_file##*/}
+_dir=${FAKE_READELF_DIR:-}
 if [ "$_v" = 1 ]; then
+    _any=0
+    if [ -n "$_dir" ] && [ -f "$_dir/$_base.verneed" ]; then
+        _any=1
+        printf "Version needs section '.gnu.version_r' contains 1 entries:\n"
+        printf ' Addr: 0x0000000000000000  Offset: 0x0000000000000000  Link: 1 (.dynstr)\n'
+        LC_ALL=C awk -F "$(printf '\t')" 'NF >= 3 {
+            printf "  000000: Version: 1  File: %s  Cnt: 1\n", $1
+            printf "  0x0010:   Name: %s  Flags: %s  Version: %s\n", $2, (NF >= 4 ? $4 : "none"), $3
+        }' "$_dir/$_base.verneed"
+    fi
+    if [ -n "$_dir" ] && [ -f "$_dir/$_base.verdef" ]; then
+        _any=1
+        printf "Version definition section '.gnu.version_d' contains 1 entries:\n"
+        LC_ALL=C awk 'NF {
+            printf "  0x%04x: Rev: 1  Flags: none  Index: %d  Cnt: 1  Name: %s\n", (NR - 1) * 16, NR + 1, $0
+        }' "$_dir/$_base.verdef"
+    fi
+    if [ "$_any" = 1 ]; then
+        exit 0
+    fi
     [ -n "${FAKE_READELF_GLIBC:-}" ] &&
         printf '  0x0000:   Name: GLIBC_%s\n' "$FAKE_READELF_GLIBC"
     exit 0
 fi
 if [ "$_d" = 1 ]; then
+    if [ -n "$_dir" ] && [ -f "$_dir/$_base.needed" ]; then
+        while IFS= read -r _n; do
+            [ -n "$_n" ] || continue
+            printf ' 0x0000000000000001 (NEEDED)             Shared library: [%s]\n' "$_n"
+        done < "$_dir/$_base.needed"
+        if [ -f "$_dir/$_base.rpath" ]; then
+            _rp=$(cat "$_dir/$_base.rpath")
+            [ -n "$_rp" ] &&
+                printf ' 0x000000000000000f (RPATH)              Library rpath: [%s]\n' "$_rp"
+        fi
+        if [ -f "$_dir/$_base.runpath" ]; then
+            _rnp=$(cat "$_dir/$_base.runpath")
+            [ -n "$_rnp" ] &&
+                printf ' 0x000000000000001d (RUNPATH)            Library runpath: [%s]\n' "$_rnp"
+        fi
+        exit 0
+    fi
     for _n in ${FAKE_READELF_NEEDED:-}; do
         printf ' 0x0000000000000001 (NEEDED)             Shared library: [%s]\n' "$_n"
     done
@@ -101,6 +146,19 @@ if [ "$_d" = 1 ]; then
         printf ' 0x000000000000000f (RPATH)              Library rpath: [%s]\n' "$FAKE_READELF_RPATH"
     [ -n "${FAKE_READELF_RUNPATH:-}" ] &&
         printf ' 0x000000000000001d (RUNPATH)            Library runpath: [%s]\n' "$FAKE_READELF_RUNPATH"
+    exit 0
+fi
+if [ "$_syms" = 1 ]; then
+    if [ -n "$_dir" ] && [ -f "$_dir/$_base.dynsyms" ]; then
+        LC_ALL=C awk -F "$(printf '\t')" '
+            $1 == "D" { n++; printf "%6d: %016x %6d FUNC    GLOBAL DEFAULT   12 %s\n", n, 4096 + n, 16, $2; next }
+            $1 == "DV" { n++; printf "%6d: %016x %6d FUNC    GLOBAL DEFAULT   12 %s@@%s\n", n, 4096 + n, 16, $2, $3; next }
+            $1 == "U" { n++; printf "%6d: %016x %6d FUNC    GLOBAL DEFAULT  UND %s\n", n, 0, 0, $2; next }
+            $1 == "UV" { n++; printf "%6d: %016x %6d FUNC    GLOBAL DEFAULT  UND %s@%s (%s)\n", n, 0, 0, $2, $3, $4; next }
+            $1 == "UW" { n++; printf "%6d: %016x %6d FUNC    WEAK   DEFAULT  UND %s\n", n, 0, 0, $2; next }
+            $1 == "UVW" { n++; printf "%6d: %016x %6d FUNC    WEAK   DEFAULT  UND %s@%s (%s)\n", n, 0, 0, $2, $3, $4; next }
+        ' "$_dir/$_base.dynsyms"
+    fi
     exit 0
 fi
 exit 0
@@ -140,6 +198,7 @@ t_belka() {
         FAKE_READELF_GLIBC="${T_READELF_GLIBC:-}" \
         FAKE_READELF_RPATH="${T_READELF_RPATH:-}" \
         FAKE_READELF_RUNPATH="${T_READELF_RUNPATH:-}" \
+        FAKE_READELF_DIR="$T/readelf" \
         FAKE_LDD_TRAP="${T_LDD_TRAP:-}" \
         FAKE_LDD_MODE="${T_LDD_MODE:-}" \
         FAKE_LDCONFIG="${T_LDCONFIG:-}" \
@@ -5016,6 +5075,365 @@ test_arch_index_old_cache() {
         "$T/cache/dc/arch/extra.tsv")" = 8 ] || return 1
 }
 
+test_arch_sym_defined_ok() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra sok 1.0-1 sok || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "sok",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libfake.so\n' > "$T/readelf/sok.needed" || return 1
+    {
+        printf 'U\tfake_init\n'
+        printf 'U\tfake_other\n'
+        printf 'UV\tfake_vers\tLIBFAKE_1\t2\n'
+    } > "$T/readelf/sok.dynsyms" || return 1
+    printf 'libfake.so\tLIBFAKE_1\t2\n' > "$T/readelf/sok.verneed" || return 1
+    printf 'fake\n' > "$T/syslib/libfake.so" || return 1
+    {
+        printf 'D\tfake_init\n'
+        printf 'DV\tfake_other\tLIBFAKE_1\n'
+        printf 'DV\tfake_vers\tLIBFAKE_1\n'
+    } > "$T/readelf/libfake.so.dynsyms" || return 1
+    printf 'LIBFAKE_1\n' > "$T/readelf/libfake.so.verdef" || return 1
+
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    [ -x "$T/prefix/current/bin/sok" ] || return 1
+    if grep -q 'no ofrece' "$T/err"; then
+        printf 'todo definido no debe reportar faltantes\n' >&2
+        return 1
+    fi
+}
+
+test_arch_sym_missing_system_lib() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra sb 1.0-1 sb || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "sb",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libgtk-4.so.1\n' > "$T/readelf/sb.needed" || return 1
+    {
+        printf 'U\tgtk_old_symbol\n'
+        printf 'U\tgtk_enum_list_item_get_value\n'
+        printf 'U\tgtk_new_thing\n'
+        printf 'U\tgtk_other_thing\n'
+    } > "$T/readelf/sb.dynsyms" || return 1
+    printf 'fake\n' > "$T/syslib/libgtk-4.so.1" || return 1
+    printf 'D\tgtk_old_symbol\n' \
+        > "$T/readelf/libgtk-4.so.1.dynsyms" || return 1
+
+    _rc=0
+    t_belka switch > /dev/null 2> "$T/err" || _rc=$?
+    if [ "$_rc" -ne 4 ]; then
+        printf 'faltante de simbolo debe dar 4, dio %s\n' "$_rc" >&2
+        return 1
+    fi
+    t_line "$T/err" ' * sb: la biblioteca del sistema libgtk-4.so.1 no ofrece 3 símbolos que el programa necesita (por ejemplo gtk_enum_list_item_get_value, gtk_new_thing, gtk_other_thing).' ||
+        return 1
+    t_line "$T/err" ' * Es probable que el sistema tenga una versión más vieja que la de Arch. Actualizá el sistema o instalá el programa desde otra fuente ([external] con su AppImage o tarball).' ||
+        return 1
+    if [ -e "$T/xdg/belka/belka.lock" ] || [ -e "$T/prefix/current" ]; then
+        printf 'no se debe fijar lock ni activar si faltan simbolos\n' >&2
+        return 1
+    fi
+}
+
+test_arch_sym_weak_ignored() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra sw 1.0-1 sw || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "sw",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libweak.so\n' > "$T/readelf/sw.needed" || return 1
+    {
+        printf 'U\tweak_ok\n'
+        printf 'UW\tweak_missing\n'
+    } > "$T/readelf/sw.dynsyms" || return 1
+    printf 'libweak.so\tWEAK_VER\t2\tWEAK\n' > "$T/readelf/sw.verneed" ||
+        return 1
+    printf 'fake\n' > "$T/syslib/libweak.so" || return 1
+    printf 'D\tweak_ok\n' > "$T/readelf/libweak.so.dynsyms" || return 1
+    printf 'STRONG_VER\n' > "$T/readelf/libweak.so.verdef" || return 1
+
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    [ -x "$T/prefix/current/bin/sw" ] || return 1
+    if grep -q 'no ofrece\|weak_missing\|WEAK_VER' "$T/err"; then
+        printf 'un simbolo o version debil ausente se debe ignorar\n' >&2
+        return 1
+    fi
+}
+
+test_arch_sym_missing_version() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra sv 1.0-1 sv || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "sv",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libstdcxxfake.so.6\n' > "$T/readelf/sv.needed" || return 1
+    printf 'U\tfoo_ok\n' > "$T/readelf/sv.dynsyms" || return 1
+    printf 'libstdcxxfake.so.6\tGLIBCXX_3.4.32\t2\n' \
+        > "$T/readelf/sv.verneed" || return 1
+    printf 'fake\n' > "$T/syslib/libstdcxxfake.so.6" || return 1
+    printf 'D\tfoo_ok\n' \
+        > "$T/readelf/libstdcxxfake.so.6.dynsyms" || return 1
+    printf 'GLIBCXX_3.4.30\n' \
+        > "$T/readelf/libstdcxxfake.so.6.verdef" || return 1
+
+    _rc=0
+    t_belka switch > /dev/null 2> "$T/err" || _rc=$?
+    if [ "$_rc" -ne 4 ]; then
+        printf 'version faltante debe dar 4, dio %s\n' "$_rc" >&2
+        return 1
+    fi
+    t_line "$T/err" ' * sv: la biblioteca del sistema libstdcxxfake.so.6 no ofrece la versión GLIBCXX_3.4.32 que el programa necesita.' ||
+        return 1
+    t_line "$T/err" ' * Es probable que el sistema tenga una versión más vieja que la de Arch. Actualizá el sistema o instalá el programa desde otra fuente ([external] con su AppImage o tarball).' ||
+        return 1
+    [ ! -e "$T/xdg/belka/belka.lock" ] || return 1
+}
+
+test_arch_sym_own_and_dep_lib() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/ownp
+    mkdir -p "$_src/usr/bin" "$_src/usr/lib" \
+        "$_src/usr/share/applications" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$_src/usr/bin/ownp" || return 1
+    chmod +x "$_src/usr/bin/ownp" || return 1
+    printf 'lib\n' > "$_src/usr/lib/libown.so" || return 1
+    printf '[Desktop Entry]\nType=Application\nName=ownp\nExec=/usr/bin/ownp\n' \
+        > "$_src/usr/share/applications/ownp.desktop" || return 1
+    t_arch_publish "$T/mirror" extra ownp 1.0-1 "$_src" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "ownp",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libown.so\n' > "$T/readelf/ownp.needed" || return 1
+    printf 'U\town_missing\n' > "$T/readelf/ownp.dynsyms" || return 1
+    printf 'D\town_present\n' > "$T/readelf/libown.so.dynsyms" || return 1
+
+    _rc=0
+    t_belka switch > /dev/null 2> "$T/err" || _rc=$?
+    if [ "$_rc" -ne 4 ]; then
+        printf 'faltante en libreria propia debe dar 4, dio %s\n' "$_rc" >&2
+        return 1
+    fi
+    t_line "$T/err" ' * ownp: la biblioteca de Arch libown.so no ofrece 1 símbolo que el programa necesita (por ejemplo own_missing).' ||
+        return 1
+
+    # Dependencia Arch: el mismo caso con libdep.so en un paquete dep.
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra depp 1.0-1 depp || return 1
+    t_arch_lib "$T/mirror" extra libdep 1.0-1 'libdep.so=1-64' glibc ||
+        return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "depp",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libdep.so\n' > "$T/readelf/depp.needed" || return 1
+    {
+        printf 'U\tdep_present\n'
+        printf 'U\tdep_missing\n'
+    } > "$T/readelf/depp.dynsyms" || return 1
+    printf 'D\tdep_present\n' > "$T/readelf/libdep.so.dynsyms" || return 1
+
+    _rc=0
+    t_belka switch > /dev/null 2> "$T/err" || _rc=$?
+    if [ "$_rc" -ne 4 ]; then
+        printf 'faltante en libreria dependencia debe dar 4, dio %s\n' "$_rc" >&2
+        return 1
+    fi
+    t_line "$T/err" ' * depp: la biblioteca de Arch libdep.so no ofrece 1 símbolo que el programa necesita (por ejemplo dep_missing).' ||
+        return 1
+}
+
+test_arch_sym_readelf_missing() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra nr 1.0-1 nr || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "nr",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libnr.so\n' > "$T/readelf/nr.needed" || return 1
+    printf 'U\tnr_missing\n' > "$T/readelf/nr.dynsyms" || return 1
+    printf 'fake\n' > "$T/syslib/libnr.so" || return 1
+    printf 'D\tnr_other\n' > "$T/readelf/libnr.so.dynsyms" || return 1
+    _oldpath=$PATH
+    PATH="$T/fakebin:$PATH"
+    t_arch_path_without_cache_tools "$T/path" || {
+        PATH=$_oldpath
+        return 1
+    }
+    PATH=$_oldpath
+    rm -f "$T/path/readelf" || return 1
+
+    _rc=0
+    T_PATH="$T/path" t_belka switch > /dev/null 2> "$T/err" || _rc=$?
+    if [ "$_rc" -ne 0 ]; then
+        printf 'sin readelf debe continuar, dio %s\n' "$_rc" >&2
+        return 1
+    fi
+    grep -q 'readelf no está disponible' "$T/err" || return 1
+    if grep -q 'no ofrece' "$T/err"; then
+        printf 'sin readelf no debe verificar simbolos\n' >&2
+        return 1
+    fi
+    [ -x "$T/prefix/current/bin/nr" ]
+}
+
+test_arch_sym_skip_modes() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra sk 1.0-1 sk || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "sk",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libsk.so\n' > "$T/readelf/sk.needed" || return 1
+    printf 'U\tsk_missing\n' > "$T/readelf/sk.dynsyms" || return 1
+    printf 'fake\n' > "$T/syslib/libsk.so" || return 1
+    printf 'D\tsk_other\n' > "$T/readelf/libsk.so.dynsyms" || return 1
+
+    t_belka __dc-rebuild --no-preflight > /dev/null 2> "$T/err" || return 1
+    [ -e "$T/xdg/belka/belka.lock" ] || return 1
+    if grep -q 'no ofrece' "$T/err"; then return 1; fi
+
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra sk 1.0-1 sk || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "sk",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libsk.so\n' > "$T/readelf/sk.needed" || return 1
+    printf 'U\tsk_missing\n' > "$T/readelf/sk.dynsyms" || return 1
+    printf 'fake\n' > "$T/syslib/libsk.so" || return 1
+    printf 'D\tsk_other\n' > "$T/readelf/libsk.so.dynsyms" || return 1
+
+    t_belka __dc-rebuild --no-deps > /dev/null 2> "$T/err" || return 1
+    [ -e "$T/xdg/belka/belka.lock" ] || return 1
+    if grep -q 'no ofrece' "$T/err"; then return 1; fi
+
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra sk 1.0-1 sk || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "sk",\n]\n[arch.sk]\ndeps = "none"\n' |
+        t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libsk.so\n' > "$T/readelf/sk.needed" || return 1
+    printf 'U\tsk_missing\n' > "$T/readelf/sk.dynsyms" || return 1
+    printf 'fake\n' > "$T/syslib/libsk.so" || return 1
+    printf 'D\tsk_other\n' > "$T/readelf/libsk.so.dynsyms" || return 1
+
+    t_belka __dc-rebuild > /dev/null 2> "$T/err" || return 1
+    [ -e "$T/xdg/belka/belka.lock" ] || return 1
+    if grep -q 'no ofrece' "$T/err"; then return 1; fi
+}
+
+test_arch_sym_cache() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra sc 1.0-1 sc || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "sc",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libsc.so\n' > "$T/readelf/sc.needed" || return 1
+    printf 'U\tsc_missing\n' > "$T/readelf/sc.dynsyms" || return 1
+    printf 'libsc.so\tSC_1\t2\n' > "$T/readelf/sc.verneed" || return 1
+    printf 'fake\n' > "$T/syslib/libsc.so" || return 1
+    printf 'D\tsc_other\n' > "$T/readelf/libsc.so.dynsyms" || return 1
+    printf 'SC_1\n' > "$T/readelf/libsc.so.verdef" || return 1
+
+    _rc=0
+    t_belka switch > /dev/null 2> "$T/err1" || _rc=$?
+    [ "$_rc" -eq 4 ] || return 1
+    [ -n "$(find "$T/cache/dc/arch/syms" -type f -name '*.def' -print 2>/dev/null)" ] ||
+        return 1
+    [ -n "$(find "$T/cache/dc/arch/syms" -type f -name '*.ver' -print 2>/dev/null)" ] ||
+        return 1
+    grep -E 'no ofrece|Es probable' "$T/err1" > "$T/msg1" || return 1
+
+    _rc=0
+    t_belka switch > /dev/null 2> "$T/err2" || _rc=$?
+    [ "$_rc" -eq 4 ] || return 1
+    grep -E 'no ofrece|Es probable' "$T/err2" > "$T/msg2" || return 1
+    cmp -s "$T/msg1" "$T/msg2" || return 1
+
+    rm -rf "$T/cache/dc/arch/syms" || return 1
+    _rc=0
+    t_belka switch > /dev/null 2> "$T/err3" || _rc=$?
+    [ "$_rc" -eq 4 ] || return 1
+    grep -E 'no ofrece|Es probable' "$T/err3" > "$T/msg3" || return 1
+    cmp -s "$T/msg1" "$T/msg3" || return 1
+    [ -n "$(find "$T/cache/dc/arch/syms" -type f -print 2>/dev/null)" ] ||
+        return 1
+}
+
+test_arch_sym_hostile_names() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra hs 1.0-1 hs || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "hs",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libhs.so\n' > "$T/readelf/hs.needed" || return 1
+    _s1='bad"double'
+    _s2="bad'single"
+    _s3='$(touch '"$T"'/pwned_cmd)'
+    _s4='semi;touch '"$T"'/pwned_semi'
+    _s5='with space'
+    {
+        printf 'U\t%s\n' "$_s1"
+        printf 'U\t%s\n' "$_s2"
+        printf 'U\t%s\n' "$_s3"
+        printf 'U\t%s\n' "$_s4"
+        printf 'U\t%s\n' "$_s5"
+    } > "$T/readelf/hs.dynsyms" || return 1
+    printf 'fake\n' > "$T/syslib/libhs.so" || return 1
+    printf 'D\ths_other\n' > "$T/readelf/libhs.so.dynsyms" || return 1
+
+    _rc=0
+    t_belka switch > /dev/null 2> "$T/err" || _rc=$?
+    [ "$_rc" -eq 4 ] || return 1
+    [ ! -e "$T/pwned_cmd" ] || return 1
+    [ ! -e "$T/pwned_semi" ] || return 1
+    grep -q 'no ofrece 5 símbolos' "$T/err" || return 1
+    if find "$T" -print 2>/dev/null | grep -q 'pwned_\|with space\|bad"'; then
+        printf 'un nombre de simbolo hostil llego a una ruta\n' >&2
+        return 1
+    fi
+}
+
+test_arch_sym_large() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra big 1.0-1 big || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "big",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libbig.so\n' > "$T/readelf/big.needed" || return 1
+    printf 'fake\n' > "$T/syslib/libbig.so" || return 1
+    awk 'BEGIN {
+        for (i = 1; i <= 19999; i++) printf "U\tsym%05d\n", i
+        printf "U\tzzz_missing\n"
+    }' > "$T/readelf/big.dynsyms" || return 1
+    awk 'BEGIN {
+        for (i = 1; i <= 19999; i++) printf "D\tsym%05d\n", i
+        printf "D\tzzz_known\n"
+    }' > "$T/readelf/libbig.so.dynsyms" || return 1
+
+    _t0=$(date +%s)
+    _rc=0
+    t_belka switch > /dev/null 2> "$T/err" || _rc=$?
+    _t1=$(date +%s)
+    [ "$_rc" -eq 4 ] || return 1
+    grep -q 'no ofrece 1 símbolo' "$T/err" || return 1
+    grep -q 'zzz_missing' "$T/err" || return 1
+    _el=$((_t1 - _t0))
+    if [ "$_el" -gt 60 ]; then
+        printf 'el caso de 20000 simbolos tardo %s s\n' "$_el" >&2
+        return 1
+    fi
+}
+
 t_run test_rebuild_tar
 t_run test_rebuild_appimage_local
 t_run test_rebuild_dry_run
@@ -5129,6 +5547,16 @@ t_run test_arch_size_info
 t_run test_arch_db_retry
 t_run test_arch_download_hint
 t_run test_arch_index_old_cache
+t_run test_arch_sym_defined_ok
+t_run test_arch_sym_missing_system_lib
+t_run test_arch_sym_weak_ignored
+t_run test_arch_sym_missing_version
+t_run test_arch_sym_own_and_dep_lib
+t_run test_arch_sym_readelf_missing
+t_run test_arch_sym_skip_modes
+t_run test_arch_sym_cache
+t_run test_arch_sym_hostile_names
+t_run test_arch_sym_large
 
 printf '\n%d tests, %d fallidos (%s)\n' "$TESTS_RUN" "$TESTS_FAIL" "$BELKA_SH"
 [ "$TESTS_FAIL" -eq 0 ]
