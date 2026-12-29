@@ -542,6 +542,13 @@ local = [
 #         propias, RPATH/RUNPATH /usr o /opt reescritos y dependencias),
 #         XDG_DATA_DIRS (base /usr/local/share:/usr/share si no estaba),
 #         GSETTINGS_SCHEMA_DIR, QT_PLUGIN_PATH y GI_TYPELIB_PATH
+#       * Símbolos y versiones: antes de fijar el lock, readelf comprueba que
+#         las librerías del sistema y del cierre definan los símbolos
+#         indefinidos no débiles y las versiones que usan los ejecutables
+#         declarados y las librerías de Arch; si faltan, aborta con un
+#         mensaje accionable (máximo 5 ejemplos por librería y el total).
+#         No cubre plugins cargados con dlopen; --no-preflight, --no-deps y
+#         deps = "none" omiten la comprobación
 #       * Caché post-instalación (schemas GSettings, MIME y escritorio): se
 #         genera en cada switch/rebuild si existen glib-compile-schemas,
 #         update-mime-database y update-desktop-database; nunca en el wrapper
@@ -12426,7 +12433,7 @@ belka_usage() {
         '-n, --dry-run'               'Simula sin modificar el sistema (install, rebuild y switch)' \
         '    --offline'               'Usa el caché del índice aunque esté vencido' \
         '    --arch'                  'add/rm: opera sobre [arch] (nombre o repo/nombre)' \
-        '    --no-preflight'           'rebuild/switch: omite la comprobación de librerías de [arch]' \
+        '    --no-preflight'           'rebuild/switch: omite la verificación de librerías, símbolos y versiones de [arch]' \
         '    --no-deps'                'rebuild/switch/update: no resuelve dependencias de [arch]' \
         '-q, --quiet'                 'Muestra solo errores y avisos (exporta BELKA_QUIET=1)' \
         '-v, --verbose'               'Aumenta el detalle y muestra leyenda en diff y simulaciones' \
@@ -12442,6 +12449,7 @@ belka_usage() {
     printf '  %-28s %s\n' \
         'Consola con glibc del sistema' 'sí (dependencias de Arch resueltas como dep)' \
         'GTK/Qt/GI simples' 'sí; wrapper con libs propias/RPATH, datos, schemas, Qt y GI' \
+        'Símbolos y versiones [arch]' 'sí, con readelf; aborta si faltan; no cubre plugins dlopen' \
         'Caché post-instalación' 'schemas, MIME y escritorio en cada switch/rebuild' \
         'Setuid, systemd, hooks .INSTALL' 'probablemente no funcione user-local; aviso en switch e info' \
         'Rutas fijas /etc o /usr/share' 'no garantizado fuera de XDG; aviso si usr/bin menciona /usr/share/<paquete>' \
