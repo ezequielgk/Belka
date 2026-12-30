@@ -133,9 +133,12 @@ local = [
 #         las librerías del sistema y del cierre definan los símbolos
 #         indefinidos no débiles y las versiones que usan los ejecutables
 #         declarados y las librerías de Arch; si faltan, aborta con un
-#         mensaje accionable (máximo 5 ejemplos por librería y el total).
-#         No cubre plugins cargados con dlopen; --no-preflight, --no-deps y
-#         deps = "none" omiten la comprobación
+#         mensaje accionable (máximo 5 ejemplos por librería y el total),
+#         por ejemplo incompatibilidad de ABI en gedit (ICU) o baobab
+#         (libgtk-4/libadwaita). Si una librería del sistema falta lo
+#         informa aparte; con librerías sin resolver avisa cuántos símbolos
+#         no pudo verificar. No cubre plugins cargados con dlopen;
+#         --no-preflight, --no-deps y deps = "none" omiten la comprobación
 #       * Caché post-instalación (schemas GSettings, MIME y escritorio): se
 #         genera en cada switch/rebuild si existen glib-compile-schemas,
 #         update-mime-database y update-desktop-database; nunca en el wrapper
