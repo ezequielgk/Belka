@@ -14,9 +14,7 @@
 #
 # Comandos:
 #   belka add <nombre>   agregar un paquete
-#   belka add --arch <nombre>   agregar un paquete de Arch
 #   belka rm <nombre>    quitar un paquete
-#   belka rm --arch <nombre>    quitar un paquete de Arch
 #   belka install <nombre>  declarar y aplicar (con este archivo)
 #   belka remove <nombre>   quitar y desinstalar (con este archivo)
 #   belka diff           ver qué cambiaría, sin tocar nada
@@ -114,63 +112,6 @@ local = [
 [local]
 # miapp       = "~/Descargas/miapp.AppImage"
 # herramienta = "/opt/descargas/herramienta-2.0.tar.gz"
-
-
-# Arch
-#   Qué es:   paquetes de los repositorios oficiales de Arch Linux (core y extra)
-#   Formato:  lista de "paquete" o "repo/paquete" (repo: core o extra)
-#   Notas:
-#     - Solo x86_64; el sha256 se verifica contra el índice oficial por HTTPS
-#     - Requiere zstd; no ejecuta .INSTALL; resuelve las dependencias de
-#       %DEPENDS% (nunca optdepends ni makedepends)
-#     - Soporte honesto:
-#       * Consola con glibc/loader del sistema: sí
-#       * GTK/Qt/GI simples: sí; el wrapper exporta LD_LIBRARY_PATH (librerías
-#         propias, RPATH/RUNPATH /usr o /opt reescritos y dependencias),
-#         XDG_DATA_DIRS (base /usr/local/share:/usr/share si no estaba),
-#         GSETTINGS_SCHEMA_DIR, QT_PLUGIN_PATH y GI_TYPELIB_PATH
-#       * Símbolos y versiones: antes de fijar el lock, readelf comprueba que
-#         las librerías del sistema y del cierre definan los símbolos
-#         indefinidos no débiles y las versiones que usan los ejecutables
-#         declarados y las librerías de Arch; si faltan, aborta con un
-#         mensaje accionable (máximo 5 ejemplos por librería y el total),
-#         por ejemplo incompatibilidad de ABI en gedit (ICU) o baobab
-#         (libgtk-4/libadwaita). Si una librería del sistema falta lo
-#         informa aparte; con librerías sin resolver avisa cuántos símbolos
-#         no pudo verificar. No cubre plugins cargados con dlopen;
-#         --no-preflight, --no-deps y deps = "none" omiten la comprobación
-#       * Caché post-instalación (schemas GSettings, MIME y escritorio): se
-#         genera en cada switch/rebuild si existen glib-compile-schemas,
-#         update-mime-database y update-desktop-database; nunca en el wrapper
-#       * Setuid, unidades systemd y hooks .INSTALL (ldconfig,
-#         update-mime-database, update-desktop-database o
-#         gtk-update-icon-cache): probablemente no funcione user-local; se
-#         instala igual y se avisa en switch e info
-#       * Rutas fijas /etc, /usr/share fuera de XDG y base de pacman: no
-#         garantizado; se avisa si usr/bin menciona /usr/share/<paquete>
-#         (por ejemplo galculator)
-#       * glibc más nueva que la del sistema: no; el preflight falla con un
-#         error accionable (usar AppImage/tarball como [external] o
-#         actualizar el sistema)
-#       * Aislamiento/sandbox: no incluido en esta versión
-[arch]
-packages = [
-  # "ripgrep",
-  # "extra/jq",
-]
-# true: si el sistema ya tiene una dependencia, no se instala;
-# false: se instala desde Arch (salvo la lista de exclusión)
-prefer_system = true
-# Globs de dependencias que Belka nunca instala (se asumen del sistema).
-# La lista base (glibc, loader, pila gráfica, gtk2/3/4, qt5/6-base,
-# libadwaita, electron*) ya viene incluida.
-# exclude = "libfoo* myspecialdep"
-
-# Arch con más control (todos los campos son opcionales)
-# [arch.neovim]
-# version = "0.11.4-1"   # fija la versión
-# bin = ["nvim"]         # ejecutables a exponer (por defecto, todo usr/bin)
-# deps = "auto"          # auto | none | strict
 
 
 # Rebuild
