@@ -82,21 +82,83 @@ EOF
 #!/bin/sh
 _v=0
 _d=0
+_syms=0
+_file=''
 for _a in "$@"; do
     case $_a in
         -V) _v=1 ;;
         -d) _d=1 ;;
+        --dyn-syms) _syms=1 ;;
+        -W) ;;
+        -*) ;;
+        *) _file=$_a ;;
     esac
 done
+_base=${_file##*/}
+_dir=${FAKE_READELF_DIR:-}
 if [ "$_v" = 1 ]; then
+    _any=0
+    if [ -n "$_dir" ] && [ -f "$_dir/$_base.verneed" ]; then
+        _any=1
+        printf "Version needs section '.gnu.version_r' contains 1 entries:\n"
+        printf ' Addr: 0x0000000000000000  Offset: 0x0000000000000000  Link: 1 (.dynstr)\n'
+        LC_ALL=C awk -F "$(printf '\t')" 'NF >= 3 {
+            printf "  000000: Version: 1  File: %s  Cnt: 1\n", $1
+            printf "  0x0010:   Name: %s  Flags: %s  Version: %s\n", $2, (NF >= 4 ? $4 : "none"), $3
+        }' "$_dir/$_base.verneed"
+    fi
+    if [ -n "$_dir" ] && [ -f "$_dir/$_base.verdef" ]; then
+        _any=1
+        printf "Version definition section '.gnu.version_d' contains 1 entries:\n"
+        LC_ALL=C awk 'NF {
+            printf "  0x%04x: Rev: 1  Flags: none  Index: %d  Cnt: 1  Name: %s\n", (NR - 1) * 16, NR + 1, $0
+        }' "$_dir/$_base.verdef"
+    fi
+    if [ "$_any" = 1 ]; then
+        exit 0
+    fi
     [ -n "${FAKE_READELF_GLIBC:-}" ] &&
         printf '  0x0000:   Name: GLIBC_%s\n' "$FAKE_READELF_GLIBC"
     exit 0
 fi
 if [ "$_d" = 1 ]; then
+    if [ -n "$_dir" ] && [ -f "$_dir/$_base.needed" ]; then
+        while IFS= read -r _n; do
+            [ -n "$_n" ] || continue
+            printf ' 0x0000000000000001 (NEEDED)             Shared library: [%s]\n' "$_n"
+        done < "$_dir/$_base.needed"
+        if [ -f "$_dir/$_base.rpath" ]; then
+            _rp=$(cat "$_dir/$_base.rpath")
+            [ -n "$_rp" ] &&
+                printf ' 0x000000000000000f (RPATH)              Library rpath: [%s]\n' "$_rp"
+        fi
+        if [ -f "$_dir/$_base.runpath" ]; then
+            _rnp=$(cat "$_dir/$_base.runpath")
+            [ -n "$_rnp" ] &&
+                printf ' 0x000000000000001d (RUNPATH)            Library runpath: [%s]\n' "$_rnp"
+        fi
+        exit 0
+    fi
     for _n in ${FAKE_READELF_NEEDED:-}; do
         printf ' 0x0000000000000001 (NEEDED)             Shared library: [%s]\n' "$_n"
     done
+    [ -n "${FAKE_READELF_RPATH:-}" ] &&
+        printf ' 0x000000000000000f (RPATH)              Library rpath: [%s]\n' "$FAKE_READELF_RPATH"
+    [ -n "${FAKE_READELF_RUNPATH:-}" ] &&
+        printf ' 0x000000000000001d (RUNPATH)            Library runpath: [%s]\n' "$FAKE_READELF_RUNPATH"
+    exit 0
+fi
+if [ "$_syms" = 1 ]; then
+    if [ -n "$_dir" ] && [ -f "$_dir/$_base.dynsyms" ]; then
+        LC_ALL=C awk -F "$(printf '\t')" '
+            $1 == "D" { n++; printf "%6d: %016x %6d FUNC    GLOBAL DEFAULT   12 %s\n", n, 4096 + n, 16, $2; next }
+            $1 == "DV" { n++; printf "%6d: %016x %6d FUNC    GLOBAL DEFAULT   12 %s@@%s\n", n, 4096 + n, 16, $2, $3; next }
+            $1 == "U" { n++; printf "%6d: %016x %6d FUNC    GLOBAL DEFAULT  UND %s\n", n, 0, 0, $2; next }
+            $1 == "UV" { n++; printf "%6d: %016x %6d FUNC    GLOBAL DEFAULT  UND %s@%s (%s)\n", n, 0, 0, $2, $3, $4; next }
+            $1 == "UW" { n++; printf "%6d: %016x %6d FUNC    WEAK   DEFAULT  UND %s\n", n, 0, 0, $2; next }
+            $1 == "UVW" { n++; printf "%6d: %016x %6d FUNC    WEAK   DEFAULT  UND %s@%s (%s)\n", n, 0, 0, $2, $3, $4; next }
+        ' "$_dir/$_base.dynsyms"
+    fi
     exit 0
 fi
 exit 0
@@ -124,7 +186,7 @@ EOF
 }
 
 t_belka() {
-    env -i PATH="$T/fakebin:$PATH" HOME="$T/home" \
+    env -i PATH="${T_PATH:-$T/fakebin:$PATH}" HOME="$T/home" \
         XDG_CONFIG_HOME="$T/xdg" XDG_DATA_HOME="$T/xdgdata" \
         XDG_CACHE_HOME="$T/cache" TMPDIR="$T/tmp" \
         BELKA_PREFIX="$T/prefix" BELKA_STATE_DIR="$T/state" \
@@ -134,6 +196,9 @@ t_belka() {
         FAKE_UNAME_M="${T_UNAME_M:-x86_64}" \
         FAKE_READELF_NEEDED="${T_READELF_NEEDED:-}" \
         FAKE_READELF_GLIBC="${T_READELF_GLIBC:-}" \
+        FAKE_READELF_RPATH="${T_READELF_RPATH:-}" \
+        FAKE_READELF_RUNPATH="${T_READELF_RUNPATH:-}" \
+        FAKE_READELF_DIR="$T/readelf" \
         FAKE_LDD_TRAP="${T_LDD_TRAP:-}" \
         FAKE_LDD_MODE="${T_LDD_MODE:-}" \
         FAKE_LDCONFIG="${T_LDCONFIG:-}" \
@@ -143,6 +208,7 @@ t_belka() {
         BELKA_ARCH_SYS_LIBDIRS="$T/syslib" \
         BELKA_ARCH_VERIFY="${T_ARCH_VERIFY:-auto}" \
         BELKA_ARCH_MIRROR="${T_ARCH_MIRROR:-file://$T/mirror}" \
+        BELKA_DC_DIR="${T_DC_DIR:-}" \
         "$BELKA_SH" "$BELKA_BIN" "$@"
 }
 
@@ -291,6 +357,78 @@ t_arch_lib() {
     } > "$_t_al_db/desc" || return 1
 }
 
+# Stubs de las herramientas de cache post-instalacion de [arch].
+# Argumentos: directorio fakebin archivo-log
+t_arch_cache_stubs() {
+    _t_acs_bin=$1
+    _t_acs_log=$2
+    cat > "$_t_acs_bin/glib-compile-schemas" <<EOF
+#!/bin/sh
+printf 'glib-compile-schemas %s\\n' "\$*" >> "$_t_acs_log"
+_out=''
+for _a in "\$@"; do
+    case \$_a in
+        --targetdir=*) _out=\${_a#--targetdir=} ;;
+        --targetdir) shift; _out=\$1 ;;
+    esac
+done
+[ -n "\$_out" ] || exit 1
+mkdir -p "\$_out" || exit 1
+: > "\$_out/gschemas.compiled"
+EOF
+    cat > "$_t_acs_bin/update-mime-database" <<EOF
+#!/bin/sh
+printf 'update-mime-database %s\\n' "\$*" >> "$_t_acs_log"
+_dir=\${1:-}
+[ -d "\$_dir" ] || exit 1
+: > "\$_dir/mime.cache"
+EOF
+    cat > "$_t_acs_bin/update-desktop-database" <<EOF
+#!/bin/sh
+printf 'update-desktop-database %s\\n' "\$*" >> "$_t_acs_log"
+_dir=\${1:-}
+[ -d "\$_dir" ] || exit 1
+: > "\$_dir/mimeinfo.cache"
+EOF
+    chmod +x "$_t_acs_bin/glib-compile-schemas" \
+        "$_t_acs_bin/update-mime-database" \
+        "$_t_acs_bin/update-desktop-database"
+    cat > "$_t_acs_bin/gtk-update-icon-cache" <<EOF
+#!/bin/sh
+printf 'gtk-update-icon-cache %s\\n' "\$*" >> "$_t_acs_log"
+exit 1
+EOF
+    chmod +x "$_t_acs_bin/gtk-update-icon-cache"
+}
+
+# Arma un PATH sin las herramientas de cache de [arch], conservando el resto.
+# Argumentos: directorio-destino
+t_arch_path_without_cache_tools() {
+    _t_apw_out=$1
+    mkdir -p "$_t_apw_out" || return 1
+    _t_apw_oldifs=$IFS
+    IFS=:
+    for _t_apw_d in $PATH; do
+        [ -d "$_t_apw_d" ] || continue
+        for _t_apw_f in "$_t_apw_d"/*; do
+            [ -f "$_t_apw_f" ] && [ -x "$_t_apw_f" ] || continue
+            _t_apw_b=${_t_apw_f##*/}
+            case $_t_apw_b in
+                glib-compile-schemas|update-mime-database|update-desktop-database)
+                    continue
+                    ;;
+            esac
+            [ -e "$_t_apw_out/$_t_apw_b" ] ||
+                ln -s "$_t_apw_f" "$_t_apw_out/$_t_apw_b" || {
+                IFS=$_t_apw_oldifs
+                return 1
+            }
+        done
+    done
+    IFS=$_t_apw_oldifs
+    return 0
+}
+
 # Empaqueta las entradas de índice de un repo y deja <repo>.db en el mirror.
 # Argumentos: mirror repo
 # Publica un arbol ya armado como paquete zst en el mirror y su desc.
@@ -316,7 +454,7 @@ t_arch_publish() {
         printf '%%NAME%%\n%s\n\n' "$_t_pb_name"
         printf '%%VERSION%%\n%s\n\n' "$_t_pb_ver"
         printf '%%SHA256SUM%%\n%s\n\n' "$_t_pb_sha"
-        printf '%%DEPENDS%%\nglibc\n\n'
+        printf '%%DEPENDS%%\n%s\n\n' "${T_ARCH_PUBLISH_DEPENDS:-glibc}"
     } > "$_t_pb_db/desc" || return 1
 }
 
@@ -3277,6 +3415,346 @@ t_run test_gen_origin
 # 12) Paquetes de Arch ([arch], etapa A)
 # --------------------------------------------------------------------------
 
+test_arch_wrapper_gate() {
+    T=$(t_sandbox)
+    _dc=$T/dc
+    _tree=$T/prefix/store/pkg/1.0/tree
+    _deptree=$T/prefix/store/dep/1.0/tree
+    mkdir -p "$_dc" "$_tree/usr/bin" "$_deptree/usr/lib" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$_tree/usr/bin/pkg" || return 1
+    printf 'lib\n' > "$_deptree/usr/lib/libdep.so" || return 1
+    printf 'dep\tpkg\n' > "$_dc/arch.edges.tsv" || return 1
+    printf 'pkg\t1.0\t%s\thttps://x/pkg\ttar\trepo\tdep\tUtility\tN\ttar\t-\t-\n' \
+        "$SHA_A" > "$_dc/resolved.tsv" || return 1
+    printf 'dep\t1.0\t%s\thttps://x/dep\ttar\trepo\t-\tUtility\tN\ttar\t-\t-\n' \
+        "$SHA_A" >> "$_dc/resolved.tsv" || return 1
+    T_DC_DIR=$_dc
+    _stage=$(t_gen begin) || return 1
+    t_gen add-link "$_stage" pkg "$_tree/usr/bin/pkg" || return 1
+    # Un paquete que no es de [arch] no debe envolverse aunque haya aristas.
+    [ -L "$_stage/bin/pkg" ] || return 1
+
+    # El mismo paquete declarado como arch sí se envuelve con dependencias.
+    printf 'pkg\t1.0\t%s\thttps://x/pkg\tarch\tarch:extra\tpkg\tUtility\tN\tarch\t-\t-\n' \
+        "$SHA_A" > "$_dc/resolved.tsv" || return 1
+    printf 'dep\t1.0\t%s\thttps://x/dep\tarch\tarch:extra\tdep\tUtility\tN\tarch\t-\t-\n' \
+        "$SHA_A" >> "$_dc/resolved.tsv" || return 1
+    _stage=$(t_gen begin) || return 1
+    t_gen add-link "$_stage" pkg "$_tree/usr/bin/pkg" || return 1
+    [ -f "$_stage/bin/pkg" ] && [ ! -L "$_stage/bin/pkg" ] || return 1
+    t_line "$_stage/bin/pkg" \
+        "LD_LIBRARY_PATH='$_deptree/usr/lib'\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" ||
+        return 1
+    T_DC_DIR=''
+}
+
+test_arch_wrapper_env() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+
+    _rsrc=$T/mirror/.build/envapp
+    mkdir -p "$_rsrc/usr/share/glib-2.0/schemas" \
+        "$_rsrc/usr/lib/qt6/plugins" "$_rsrc/usr/lib/qt/plugins" \
+        "$_rsrc/usr/lib/qt5/plugins" "$_rsrc/usr/lib/girepository-1.0" ||
+        return 1
+    printf 'x\n' > "$_rsrc/usr/share/glib-2.0/schemas/README" ||
+        return 1
+    T_ARCH_DEPENDS='glibc,envdep' \
+        t_arch_pkg "$T/mirror" extra envapp 1.0-1 envapp || return 1
+
+    _dsrc=$T/mirror/.build/envdep
+    mkdir -p "$_dsrc/usr/share/glib-2.0/schemas" \
+        "$_dsrc/usr/lib/qt6/plugins" || return 1
+    printf 'x\n' > "$_dsrc/usr/share/glib-2.0/schemas/README" ||
+        return 1
+    t_arch_lib "$T/mirror" extra envdep 1.0-1 'libenvdep.so' glibc ||
+        return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "envapp",\n]\n' | t_toml || return 1
+
+    t_belka switch > /dev/null 2>&1 || return 1
+    _root=$T/prefix/store/envapp/1.0-1/tree
+    _dep=$T/prefix/store/envdep/1.0-1/tree
+    _wrap=$T/prefix/current/bin/envapp
+    [ -f "$_wrap" ] && [ ! -L "$_wrap" ] || return 1
+    t_line "$_wrap" "LD_LIBRARY_PATH='$_dep/usr/lib'\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" ||
+        return 1
+    grep -q "XDG_DATA_DIRS=.*$_root/usr/share:$_dep/usr/share" "$_wrap" ||
+        return 1
+    grep -q '${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}' "$_wrap" || return 1
+    t_line "$_wrap" \
+        "GSETTINGS_SCHEMA_DIR='$_root/usr/share/glib-2.0/schemas:$_dep/usr/share/glib-2.0/schemas'\${GSETTINGS_SCHEMA_DIR:+:\$GSETTINGS_SCHEMA_DIR}" ||
+        return 1
+    t_line "$_wrap" \
+        "QT_PLUGIN_PATH='$_root/usr/lib/qt6/plugins:$_root/usr/lib/qt/plugins:$_root/usr/lib/qt5/plugins:$_dep/usr/lib/qt6/plugins'\${QT_PLUGIN_PATH:+:\$QT_PLUGIN_PATH}" ||
+        return 1
+    t_line "$_wrap" \
+        "GI_TYPELIB_PATH='$_root/usr/lib/girepository-1.0'\${GI_TYPELIB_PATH:+:\$GI_TYPELIB_PATH}" ||
+        return 1
+    t_line "$_wrap" 'export GSETTINGS_SCHEMA_DIR' || return 1
+    t_line "$_wrap" 'export QT_PLUGIN_PATH' || return 1
+    t_line "$_wrap" 'export GI_TYPELIB_PATH' || return 1
+}
+
+test_arch_wrapper_own_libs_rpath() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/rpathapp
+    mkdir -p "$_src/usr/bin" "$_src/usr/lib/rpathapp" \
+        "$_src/usr/lib/gedit" "$_src/opt/rpathapp/plugins" \
+        "$_src/usr/share/applications" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$_src/usr/bin/rpathapp" || return 1
+    chmod +x "$_src/usr/bin/rpathapp" || return 1
+    printf 'lib\n' > "$_src/usr/lib/librpathapp.so" || return 1
+    printf 'lib\n' > "$_src/usr/lib/rpathapp/librp.so" || return 1
+    printf 'lib\n' > "$_src/usr/lib/gedit/libgedit-rp.so" || return 1
+    printf 'plugin\n' > "$_src/opt/rpathapp/plugins/plugin.so" || return 1
+    printf '[Desktop Entry]\nType=Application\nName=rpathapp\nExec=/usr/bin/rpathapp\n' \
+        > "$_src/usr/share/applications/rpathapp.desktop" || return 1
+    T_ARCH_PUBLISH_DEPENDS='glibc,librdep.so' \
+        t_arch_publish "$T/mirror" extra rpathapp 1.0-1 "$_src" || return 1
+    t_arch_lib "$T/mirror" extra rdep 2.0-1 'librdep.so' glibc || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "rpathapp",\n]\n' | t_toml || return 1
+
+    T_READELF_RUNPATH='/usr/lib/gedit:/opt/rpathapp/plugins:/etc/ignored:/opt/absent' \
+    T_READELF_RPATH='/usr/lib/rpathapp' \
+        t_belka switch > /dev/null 2> "$T/err" || return 1
+    _wrap=$T/prefix/current/bin/rpathapp
+    [ -f "$_wrap" ] && [ ! -L "$_wrap" ] || return 1
+    _tree=$T/prefix/store/rpathapp/1.0-1/tree
+    _dep=$T/prefix/store/rdep/2.0-1/tree
+    _libs="$_tree/usr/lib:$_tree/usr/lib/rpathapp:$_tree/usr/lib/gedit:$_tree/opt/rpathapp/plugins:$_dep/usr/lib"
+    t_line "$_wrap" \
+        "LD_LIBRARY_PATH='$_libs'\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" ||
+        return 1
+    if grep -qF '/etc/ignored' "$_wrap" ||
+       grep -qF "$_tree/opt/absent" "$_wrap"; then
+        printf 'RPATH/RUNPATH fuera de /usr o /opt o inexistente no debe exportarse\n' >&2
+        return 1
+    fi
+}
+
+test_arch_xdg_data_fallback() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra xdgapp 1.0-1 xdgapp || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "xdgapp",\n]\n' | t_toml || return 1
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    _wrap=$T/prefix/current/bin/xdgapp
+    _tree=$T/prefix/store/xdgapp/1.0-1/tree
+    [ -f "$_wrap" ] && [ ! -L "$_wrap" ] || return 1
+    grep -q "XDG_DATA_DIRS=.*$_tree/usr/share:/usr/local/share:/usr/share" \
+        "$_wrap" || return 1
+    printf '#!/bin/sh\nprintf "%%s\\n" "${XDG_DATA_DIRS-}"\n' \
+        > "$_tree/usr/bin/xdgapp" || return 1
+    chmod +x "$_tree/usr/bin/xdgapp" || return 1
+    _out=$(env -u XDG_DATA_DIRS "$_wrap") || return 1
+    case $_out in
+        *"$_tree/usr/share:/usr/local/share:/usr/share") ;;
+        *)
+            printf 'sin XDG_DATA_DIRS debe incluir la base: %s\n' "$_out" >&2
+            return 1
+            ;;
+    esac
+    _out=$(env XDG_DATA_DIRS= "$_wrap") || return 1
+    case $_out in
+        *"$_tree/usr/share:/usr/local/share:/usr/share") ;;
+        *)
+            printf 'con XDG_DATA_DIRS vacía debe incluir la base: %s\n' "$_out" >&2
+            return 1
+            ;;
+    esac
+    _out=$(env XDG_DATA_DIRS=/personal/share "$_wrap") || return 1
+    case $_out in
+        *":/personal/share") ;;
+        *)
+            printf 'con XDG_DATA_DIRS definida debe conservarla: %s\n' "$_out" >&2
+            return 1
+            ;;
+    esac
+    case $_out in
+        *:/usr/local/share:/usr/share*)
+            printf 'no debe forzar la base si XDG_DATA_DIRS ya está definida: %s\n' \
+                "$_out" >&2
+            return 1
+            ;;
+    esac
+}
+
+test_arch_cache_generation() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/cachepkg
+    mkdir -p "$_src/usr/share/glib-2.0/schemas" \
+        "$_src/usr/share/mime/packages" || return 1
+    printf '<schemalist/>\n' > \
+        "$_src/usr/share/glib-2.0/schemas/org.test.cache.gschema.xml" ||
+        return 1
+    printf '<mime-info/>\n' > "$_src/usr/share/mime/packages/test.xml" ||
+        return 1
+    t_arch_pkg "$T/mirror" extra cachepkg 1.0-1 cachepkg || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "cachepkg",\n]\n' | t_toml || return 1
+    t_arch_cache_stubs "$T/fakebin" "$T/tools.log" || return 1
+
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    _cache=$T/prefix/generations/1/arch-cache/cachepkg
+    [ -f "$_cache/glib-2.0/schemas/gschemas.compiled" ] || return 1
+    [ -f "$_cache/mime/mime.cache" ] || return 1
+    [ -f "$_cache/mime/packages/test.xml" ] || return 1
+    [ -f "$_cache/applications/mimeinfo.cache" ] || return 1
+    [ -f "$_cache/applications/cachepkg.desktop" ] || return 1
+    for _tool in glib-compile-schemas update-mime-database \
+        update-desktop-database; do
+        [ "$(grep -c "^$_tool " "$T/tools.log" 2>/dev/null)" -eq 1 ] ||
+            return 1
+    done
+    if grep -q 'gtk-update-icon-cache' "$T/tools.log"; then
+        printf 'no se debe usar gtk-update-icon-cache\n' >&2
+        return 1
+    fi
+    _wrap=$T/prefix/generations/1/bin/cachepkg
+    _tree=$T/prefix/store/cachepkg/1.0-1/tree
+    t_line "$_wrap" \
+        "GSETTINGS_SCHEMA_DIR='$T/prefix/current/arch-cache/cachepkg/glib-2.0/schemas'\${GSETTINGS_SCHEMA_DIR:+:\$GSETTINGS_SCHEMA_DIR}" ||
+        return 1
+    t_line "$_wrap" \
+        "    XDG_DATA_DIRS='$T/prefix/current/arch-cache/cachepkg:$_tree/usr/share'\${XDG_DATA_DIRS:+:\$XDG_DATA_DIRS}" ||
+        return 1
+    t_line "$_wrap" \
+        "    XDG_DATA_DIRS='$T/prefix/current/arch-cache/cachepkg:$_tree/usr/share:/usr/local/share:/usr/share'" ||
+        return 1
+    if grep -q 'glib-compile-schemas\|update-mime-database\|update-desktop-database' \
+        "$_wrap"; then
+        printf 'el wrapper no debe ejecutar herramientas de caché\n' >&2
+        return 1
+    fi
+}
+
+test_arch_cache_rebuild_dry_run() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/cachedry
+    mkdir -p "$_src/usr/share/glib-2.0/schemas" || return 1
+    printf '<schemalist/>\n' > \
+        "$_src/usr/share/glib-2.0/schemas/org.test.dry.gschema.xml" ||
+        return 1
+    t_arch_pkg "$T/mirror" extra cachedry 1.0-1 cachedry || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "cachedry",\n]\n' | t_toml || return 1
+    t_arch_cache_stubs "$T/fakebin" "$T/tools.log" || return 1
+
+    t_belka rebuild --dry-run > /dev/null 2> "$T/err" || return 1
+    if [ -e "$T/prefix/generations" ] || [ -s "$T/tools.log" ]; then
+        printf 'dry-run no debe crear generaciones ni caché\n' >&2
+        return 1
+    fi
+    t_belka rebuild > /dev/null 2> "$T/err" || return 1
+    _cache=$T/prefix/generations/1/arch-cache/cachedry
+    [ -f "$_cache/glib-2.0/schemas/gschemas.compiled" ] || return 1
+    [ -f "$_cache/applications/mimeinfo.cache" ] || return 1
+    [ ! -e "$T/prefix/current" ] || return 1
+}
+
+test_arch_cache_rollback() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/cacheroll
+    mkdir -p "$_src/usr/share/glib-2.0/schemas" || return 1
+    printf '<schemalist/>\n' > \
+        "$_src/usr/share/glib-2.0/schemas/org.test.roll.gschema.xml" ||
+        return 1
+    t_arch_pkg "$T/mirror" extra cacheroll 1.0-1 cacheroll || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "cacheroll",\n]\n' | t_toml || return 1
+    t_arch_cache_stubs "$T/fakebin" "$T/tools.log" || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -f "$T/prefix/generations/1/arch-cache/cacheroll/glib-2.0/schemas/gschemas.compiled" ] ||
+        return 1
+
+    t_arch_pkg "$T/mirror" extra cacheroll 2.0-1 cacheroll || return 1
+    rm -rf "$T/mirror/.db/extra/cacheroll-1.0-1" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    t_belka update > /dev/null 2>&1 || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ "$(readlink "$T/prefix/current")" = generations/2 ] || return 1
+    [ -f "$T/prefix/generations/2/arch-cache/cacheroll/glib-2.0/schemas/gschemas.compiled" ] ||
+        return 1
+
+    t_belka rollback > /dev/null 2>&1 || return 1
+    [ "$(readlink "$T/prefix/current")" = generations/1 ] || return 1
+    [ "$(cd "$T/prefix/current/arch-cache" && pwd -P)" = \
+        "$(cd "$T/prefix/generations/1/arch-cache" && pwd -P)" ] || return 1
+    [ -f "$T/prefix/current/arch-cache/cacheroll/glib-2.0/schemas/gschemas.compiled" ]
+}
+
+test_arch_cache_tool_failure() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/cachefail
+    mkdir -p "$_src/usr/share/glib-2.0/schemas" || return 1
+    printf '<schemalist/>\n' > \
+        "$_src/usr/share/glib-2.0/schemas/org.test.fail.gschema.xml" ||
+        return 1
+    t_arch_pkg "$T/mirror" extra cachefail 1.0-1 cachefail || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "cachefail",\n]\n' | t_toml || return 1
+    cat > "$T/fakebin/glib-compile-schemas" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+    chmod +x "$T/fakebin/glib-compile-schemas" || return 1
+
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    grep -q 'glib-compile-schemas falló' "$T/err" || return 1
+    if [ -e "$T/prefix/generations/1/arch-cache/cachefail/glib-2.0" ]; then
+        printf 'no debe quedar una caché de esquemas fallida\n' >&2
+        return 1
+    fi
+    _tree=$T/prefix/store/cachefail/1.0-1/tree
+    t_line "$T/prefix/generations/1/bin/cachefail" \
+        "GSETTINGS_SCHEMA_DIR='$_tree/usr/share/glib-2.0/schemas'\${GSETTINGS_SCHEMA_DIR:+:\$GSETTINGS_SCHEMA_DIR}" ||
+        return 1
+}
+
+test_arch_cache_tools_missing() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/cachemiss
+    mkdir -p "$_src/usr/share/glib-2.0/schemas" \
+        "$_src/usr/share/mime/packages" || return 1
+    printf '<schemalist/>\n' > \
+        "$_src/usr/share/glib-2.0/schemas/org.test.miss.gschema.xml" ||
+        return 1
+    printf '<mime-info/>\n' > "$_src/usr/share/mime/packages/miss.xml" ||
+        return 1
+    t_arch_pkg "$T/mirror" extra cachemiss 1.0-1 cachemiss || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "cachemiss",\n]\n' | t_toml || return 1
+    t_arch_path_without_cache_tools "$T/path" || return 1
+
+    T_PATH="$T/fakebin:$T/path" t_belka switch > /dev/null 2> "$T/err" ||
+        return 1
+    for _tool in glib-compile-schemas update-mime-database \
+        update-desktop-database; do
+        grep -q "no se encontró '$_tool'" "$T/err" || return 1
+    done
+    if [ -e "$T/prefix/generations/1/arch-cache" ]; then
+        printf 'sin herramientas no debe quedar arch-cache\n' >&2
+        return 1
+    fi
+    _wrap=$T/prefix/generations/1/bin/cachemiss
+    _tree=$T/prefix/store/cachemiss/1.0-1/tree
+    t_line "$_wrap" \
+        "GSETTINGS_SCHEMA_DIR='$_tree/usr/share/glib-2.0/schemas'\${GSETTINGS_SCHEMA_DIR:+:\$GSETTINGS_SCHEMA_DIR}" ||
+        return 1
+    t_line "$_wrap" \
+        "    XDG_DATA_DIRS='$_tree/usr/share'\${XDG_DATA_DIRS:+:\$XDG_DATA_DIRS}" ||
+        return 1
+}
+
 test_arch_switch_basic() {
     t_arch_can || return 0
     T=$(t_sandbox)
@@ -3289,7 +3767,17 @@ test_arch_switch_basic() {
     [ -x "$_tree/usr/bin/foo" ] || return 1
     [ ! -e "$_tree/bin" ] || return 1
     [ ! -e "$_tree/.PKGINFO" ] || return 1
-    [ -L "$T/prefix/generations/1/bin/bar" ] || return 1
+    [ -f "$T/prefix/generations/1/bin/bar" ] &&
+        [ ! -L "$T/prefix/generations/1/bin/bar" ] || return 1
+    grep -q "XDG_DATA_DIRS=.*$_tree/usr/share" \
+        "$T/prefix/generations/1/bin/bar" || return 1
+    grep -q '${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}' \
+        "$T/prefix/generations/1/bin/bar" || return 1
+    if grep -q '^LD_LIBRARY_PATH=\|^GSETTINGS_SCHEMA_DIR=\|^QT_PLUGIN_PATH=\|^GI_TYPELIB_PATH=' \
+        "$T/prefix/generations/1/bin/bar"; then
+        printf 'el wrapper no debe exportar variables sin directorios\n' >&2
+        return 1
+    fi
     [ -L "$T/prefix/bin/foo" ] || return 1
     _sha=$(t_sha "$T/mirror/extra/os/x86_64/foo-1.0-1-x86_64.pkg.tar.zst")
     t_line "$T/xdg/belka/belka.lock" \
@@ -3433,6 +3921,97 @@ test_arch_install_script_not_executed() {
         return 1
     fi
     [ ! -e "$T/prefix/store/inst/1.0-1/tree/.INSTALL" ]
+}
+
+test_arch_warnings_user_local() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/badpkg
+    mkdir -p "$_src/usr/bin" "$_src/usr/lib/systemd/system" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$_src/usr/bin/badpkg" || return 1
+    chmod 4755 "$_src/usr/bin/badpkg" || return 1
+    printf '[Unit]\nDescription=test\n' \
+        > "$_src/usr/lib/systemd/system/badpkg.service" || return 1
+    cat > "$_src/.INSTALL" <<'EOF'
+post_install() {
+    ldconfig
+    update-mime-database usr/share/mime
+    gtk-update-icon-cache -q usr/share/icons/hicolor
+}
+EOF
+    chmod +x "$_src/.INSTALL" || return 1
+    t_arch_publish "$T/mirror" extra badpkg 1.0-1 "$_src" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "badpkg",\n]\n' | t_toml || return 1
+
+    t_belka switch > "$T/out" 2> "$T/err" || return 1
+    [ -d "$T/prefix/store/badpkg/1.0-1/tree" ] || return 1
+    [ ! -e "$T/prefix/store/badpkg/1.0-1/tree/.INSTALL" ] || return 1
+    _wf=$T/prefix/generations/1/meta/arch.warnings.tsv
+    [ -f "$_wf" ] || return 1
+    for _pat in 'setuid' 'unidades systemd' 'ldconfig' \
+        'update-mime-database' 'gtk-update-icon-cache'; do
+        grep -q "$_pat" "$_wf" || return 1
+        grep -q "probablemente no funcione user-local:.*$_pat" "$T/err" ||
+            return 1
+    done
+    if awk -F'\t' 'NF != 3 { bad = 1 } END { exit(bad ? 1 : 0) }' "$_wf"; then
+        :
+    else
+        printf 'arch.warnings.tsv debe tener 3 columnas por linea\n' >&2
+        return 1
+    fi
+
+    t_belka info badpkg > "$T/iout" 2> "$T/ierr" || return 1
+    grep -q 'probablemente no funcione user-local:.*setuid' "$T/ierr" ||
+        return 1
+    t_belka info -j badpkg > "$T/ijson" 2> "$T/ijerr" || return 1
+    grep -q '"warnings":\[".*setuid' "$T/ijson" || return 1
+
+    # Un segundo switch reutiliza el store (no reextrae) y conserva avisos.
+    t_belka switch > /dev/null 2> "$T/err2" || return 1
+    _wf2=$T/prefix/generations/2/meta/arch.warnings.tsv
+    [ -f "$_wf2" ] || return 1
+    grep -q 'setuid' "$_wf2" || return 1
+    grep -q 'probablemente no funcione user-local:.*setuid' "$T/err2" ||
+        return 1
+}
+
+test_arch_warning_fixed_usr_share() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/fixshare
+    mkdir -p "$_src/usr/bin" || return 1
+    {
+        printf '#!/bin/sh\n'
+        printf 'cat /usr/share/fixshare/data.txt\n'
+    } > "$_src/usr/bin/fixshare" || return 1
+    chmod +x "$_src/usr/bin/fixshare" || return 1
+    t_arch_publish "$T/mirror" extra fixshare 1.0-1 "$_src" || return 1
+    _src=$T/mirror/.build/cleanapp
+    mkdir -p "$_src/usr/bin" || return 1
+    {
+        printf '#!/bin/sh\n'
+        printf 'cat /usr/share/otroapp/data.txt\n'
+    } > "$_src/usr/bin/cleanapp" || return 1
+    chmod +x "$_src/usr/bin/cleanapp" || return 1
+    t_arch_publish "$T/mirror" extra cleanapp 1.0-1 "$_src" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    {
+        printf '[arch]\npackages = [\n  "fixshare",\n  "cleanapp",\n]\n'
+    } | t_toml || return 1
+
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    _wf=$T/prefix/generations/1/meta/arch.warnings.tsv
+    [ -f "$_wf" ] || return 1
+    grep -qxF "$(printf 'fixshare\t1.0-1\tpuede usar rutas fijas en /usr/share; podría no funcionar fuera de Arch')" \
+        "$_wf" || return 1
+    if grep -q '^cleanapp' "$_wf"; then
+        printf 'no debe avisar si la ruta no es la del paquete\n' >&2
+        return 1
+    fi
+    grep -q 'fixshare: puede usar rutas fijas en /usr/share; podría no funcionar fuera de Arch' \
+        "$T/err" || return 1
 }
 
 test_arch_unsafe_symlink_rejected() {
@@ -3665,11 +4244,21 @@ test_arch_preflight_glibc() {
     t_arch_db "$T/mirror" extra || return 1
     printf '[arch]\npackages = [\n  "gfoo",\n]\n' | t_toml || return 1
 
-    if T_READELF_GLIBC=99.0 t_belka __dc-rebuild > /dev/null 2> "$T/err"; then
-        printf 'con glibc insuficiente rebuild deberia fallar\n' >&2
+    _rc=0
+    T_READELF_GLIBC=99.0 t_belka __dc-rebuild > /dev/null 2> "$T/err" ||
+        _rc=$?
+    if [ "$_rc" -ne 4 ]; then
+        printf 'glibc insuficiente debe devolver BELKA_EX_INSTALL (4), dio %s\n' \
+            "$_rc" >&2
         return 1
     fi
     grep -q 'requiere glibc >= 99.0' "$T/err" || return 1
+    grep -q 'actualizá el sistema' "$T/err" || return 1
+    grep -q 'AppImage/tarball' "$T/err" || return 1
+    if grep -qi -e bubblewrap -e bwrap -e sandbox "$T/err"; then
+        printf 'el error de glibc no debe sugerir bubblewrap/sandbox\n' >&2
+        return 1
+    fi
     [ ! -e "$T/xdg/belka/belka.lock" ]
 }
 
@@ -3810,8 +4399,14 @@ test_arch_deps_system_skipped() {
         printf 'el lock no debe incluir dependencias del sistema\n' >&2
         return 1
     fi
-    # Sin dependencias instaladas el enlace sigue siendo un symlink.
-    [ -L "$T/prefix/current/bin/sysfoo" ]
+    # Sin dependencias instaladas no hay LD_LIBRARY_PATH, pero el wrapper
+    # exporta el entorno del paquete (su usr/share).
+    [ -f "$T/prefix/current/bin/sysfoo" ] &&
+        [ ! -L "$T/prefix/current/bin/sysfoo" ] || return 1
+    if grep -q '^LD_LIBRARY_PATH=' "$T/prefix/current/bin/sysfoo"; then
+        printf 'no debe exportar LD_LIBRARY_PATH sin deps instaladas\n' >&2
+        return 1
+    fi
 }
 
 test_arch_deps_versioned_provides() {
@@ -3843,7 +4438,12 @@ test_arch_deps_versioned_provides() {
         printf 'el provides .so.9 no debe instalarse si el sistema lo tiene\n' >&2
         return 1
     fi
-    [ -L "$T/prefix/current/bin/vfoo" ]
+    [ -f "$T/prefix/current/bin/vfoo" ] &&
+        [ ! -L "$T/prefix/current/bin/vfoo" ] || return 1
+    if grep -q '^LD_LIBRARY_PATH=' "$T/prefix/current/bin/vfoo"; then
+        printf 'no debe exportar LD_LIBRARY_PATH sin deps instaladas\n' >&2
+        return 1
+    fi
 }
 
 test_arch_deps_install_and_wrapper() {
@@ -3909,8 +4509,47 @@ test_arch_deps_exclusion_abort() {
         return 1
     fi
     grep -q 'lista de exclusión' "$T/err" || return 1
+    grep -q 'es del sistema' "$T/err" || return 1
+    grep -q '\[arch\] exclude' "$T/err" || return 1
     [ ! -e "$T/xdg/belka/belka.lock" ] || return 1
     [ ! -d "$T/prefix/store/xfoo" ]
+}
+
+test_arch_exclude_exact_names() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,gtksourceview4,qt6ct' \
+        t_arch_pkg "$T/mirror" extra srcapp 1.0-1 srcapp || return 1
+    t_arch_lib "$T/mirror" extra gtksourceview4 4.8.2-1 \
+        'libgtksourceview-4.so=4-64' glibc || return 1
+    t_arch_lib "$T/mirror" extra qt6ct 0.9-1 \
+        'libqt6ct-common.so=0-64' glibc || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "srcapp",\n]\n' | t_toml || return 1
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    [ -f "$T/prefix/store/gtksourceview4/4.8.2-1/tree/usr/lib/libgtksourceview-4.so" ] ||
+        return 1
+    [ -f "$T/prefix/store/qt6ct/0.9-1/tree/usr/lib/libqt6ct-common.so" ] ||
+        return 1
+
+    # gtk3 sigue en la lista de exclusión y el error es accionable.
+    T=$(t_sandbox)
+    T_ARCH_DEPENDS='glibc,gtk3' \
+        t_arch_pkg "$T/mirror" extra gtkapp 1.0-1 gtkapp || return 1
+    t_arch_lib "$T/mirror" extra gtk3 3.24.52-1 \
+        'libgtk-3.so=0-64' glibc || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "gtkapp",\n]\n' | t_toml || return 1
+    if t_belka switch > /dev/null 2> "$T/err"; then
+        printf 'gtk3 debe seguir en la lista de exclusión\n' >&2
+        return 1
+    fi
+    grep -q 'gtk3' "$T/err" || return 1
+    grep -q 'está en la lista de exclusión de \[arch\] (es del sistema)' \
+        "$T/err" || return 1
+    grep -q 'instalá gtk3 en el sistema' "$T/err" || return 1
+    grep -q '\[arch\] exclude' "$T/err" || return 1
+    [ ! -e "$T/xdg/belka/belka.lock" ]
 }
 
 test_arch_deps_exclude_config() {
@@ -3931,6 +4570,9 @@ test_arch_deps_exclude_config() {
     fi
     grep -q 'libcustom.so.1' "$T/err" || return 1
     grep -q 'lista de exclusión' "$T/err" || return 1
+    grep -q 'es del sistema' "$T/err" || return 1
+    grep -q 'instalá' "$T/err" || return 1
+    grep -q '\[arch\] exclude' "$T/err" || return 1
 
     # El parser expone la clave normalizada (espacios múltiples colapsados).
     t_belka __dc-dump | grep -qxF 'arch.exclude	libcustom* otromas' || return 1
@@ -3968,7 +4610,12 @@ test_arch_deps_unresolved_warn_and_strict() {
     t_belka switch > /dev/null 2> "$T/err" || return 1
     grep -q 'Belka no instala intérpretes ni programas de Arch: belkaunres' \
         "$T/err" || return 1
-    [ -L "$T/prefix/current/bin/ufoo" ] || return 1
+    [ -f "$T/prefix/current/bin/ufoo" ] &&
+        [ ! -L "$T/prefix/current/bin/ufoo" ] || return 1
+    if grep -q '^LD_LIBRARY_PATH=' "$T/prefix/current/bin/ufoo"; then
+        printf 'no debe exportar LD_LIBRARY_PATH sin deps instaladas\n' >&2
+        return 1
+    fi
 
     printf '[arch]\npackages = [\n  "ufoo",\n]\n[arch.ufoo]\ndeps = "strict"\n' |
         t_toml || return 1
@@ -4046,7 +4693,12 @@ test_arch_deps_no_deps() {
         printf '%s\n' '--no-deps no debe fijar dependencias en el lock' >&2
         return 1
     fi
-    [ -L "$T/prefix/current/bin/nfoo" ]
+    [ -f "$T/prefix/current/bin/nfoo" ] &&
+        [ ! -L "$T/prefix/current/bin/nfoo" ] || return 1
+    if grep -q '^LD_LIBRARY_PATH=' "$T/prefix/current/bin/nfoo"; then
+        printf '%s\n' '--no-deps no debe exportar LD_LIBRARY_PATH' >&2
+        return 1
+    fi
 }
 
 test_arch_update_diff_rollback() {
@@ -4113,8 +4765,10 @@ test_arch_rollback_epoch() {
 
     t_belka rollback > /dev/null 2>&1 || return 1
     [ "$(readlink "$T/prefix/current")" = generations/1 ] || return 1
-    [ "$(readlink "$T/prefix/generations/1/bin/foo")" = \
-        '../../../store/foo/1_c1.0-1/tree/usr/bin/foo' ]
+    _wrap=$T/prefix/generations/1/bin/foo
+    [ -f "$_wrap" ] && [ ! -L "$_wrap" ] || return 1
+    t_line "$_wrap" \
+        "exec '$T/prefix/store/foo/1_c1.0-1/tree/usr/bin/foo' \"\$@\""
 }
 
 test_arch_lock_stale_package() {
@@ -4421,6 +5075,439 @@ test_arch_index_old_cache() {
         "$T/cache/dc/arch/extra.tsv")" = 8 ] || return 1
 }
 
+test_arch_sym_defined_ok() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra sok 1.0-1 sok || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "sok",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libfake.so\n' > "$T/readelf/sok.needed" || return 1
+    {
+        printf 'U\tfake_init\n'
+        printf 'U\tfake_other\n'
+        printf 'UV\tfake_vers\tLIBFAKE_1\t2\n'
+    } > "$T/readelf/sok.dynsyms" || return 1
+    printf 'libfake.so\tLIBFAKE_1\t2\n' > "$T/readelf/sok.verneed" || return 1
+    printf 'fake\n' > "$T/syslib/libfake.so" || return 1
+    {
+        printf 'D\tfake_init\n'
+        printf 'DV\tfake_other\tLIBFAKE_1\n'
+        printf 'DV\tfake_vers\tLIBFAKE_1\n'
+    } > "$T/readelf/libfake.so.dynsyms" || return 1
+    printf 'LIBFAKE_1\n' > "$T/readelf/libfake.so.verdef" || return 1
+
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    [ -x "$T/prefix/current/bin/sok" ] || return 1
+    if grep -q 'no ofrece' "$T/err"; then
+        printf 'todo definido no debe reportar faltantes\n' >&2
+        return 1
+    fi
+}
+
+test_arch_sym_missing_system_lib() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra sb 1.0-1 sb || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "sb",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libgtk-4.so.1\n' > "$T/readelf/sb.needed" || return 1
+    {
+        printf 'U\tgtk_old_symbol\n'
+        printf 'U\tgtk_enum_list_item_get_value\n'
+        printf 'U\tgtk_new_thing\n'
+        printf 'U\tgtk_other_thing\n'
+    } > "$T/readelf/sb.dynsyms" || return 1
+    printf 'fake\n' > "$T/syslib/libgtk-4.so.1" || return 1
+    printf 'D\tgtk_old_symbol\n' \
+        > "$T/readelf/libgtk-4.so.1.dynsyms" || return 1
+
+    _rc=0
+    t_belka switch > /dev/null 2> "$T/err" || _rc=$?
+    if [ "$_rc" -ne 4 ]; then
+        printf 'faltante de simbolo debe dar 4, dio %s\n' "$_rc" >&2
+        return 1
+    fi
+    t_line "$T/err" ' * sb: la biblioteca del sistema libgtk-4.so.1 no ofrece 3 símbolos que el programa necesita (por ejemplo gtk_enum_list_item_get_value, gtk_new_thing, gtk_other_thing).' ||
+        return 1
+    t_line "$T/err" ' * Es probable que el sistema tenga una versión más vieja que la de Arch. Actualizá el sistema o instalá el programa desde otra fuente ([external] con su AppImage o tarball).' ||
+        return 1
+    t_line "$T/err" ' * Si creés que es un falso positivo, repetí con --no-preflight.' ||
+        return 1
+    if [ -e "$T/xdg/belka/belka.lock" ] || [ -e "$T/prefix/current" ]; then
+        printf 'no se debe fijar lock ni activar si faltan simbolos\n' >&2
+        return 1
+    fi
+}
+
+test_arch_sym_missing_system_file() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra sm 1.0-1 sm || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "sm",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    {
+        printf 'libadwaita-1.so.0\n'
+        printf 'libgtk-4.so.1\n'
+    } > "$T/readelf/sm.needed" || return 1
+    {
+        printf 'UV\tadw_dialog_new\tLIBADWAITA_1_0\t2\n'
+        printf 'U\tgtk_old_thing\n'
+        printf 'U\tgtk_more_missing\n'
+        printf 'U\tgtk_new_missing\n'
+    } > "$T/readelf/sm.dynsyms" || return 1
+    printf 'libadwaita-1.so.0\tLIBADWAITA_1_0\t2\n' \
+        > "$T/readelf/sm.verneed" || return 1
+    printf 'fake\n' > "$T/syslib/libgtk-4.so.1" || return 1
+    printf 'D\tgtk_old_thing\n' \
+        > "$T/readelf/libgtk-4.so.1.dynsyms" || return 1
+
+    _rc=0
+    t_belka switch > /dev/null 2> "$T/err" || _rc=$?
+    if [ "$_rc" -ne 4 ]; then
+        printf 'libreria ausente debe dar 4, dio %s\n' "$_rc" >&2
+        return 1
+    fi
+    t_line "$T/err" ' * sm: falta libadwaita-1.so.0 en el sistema; es parte del toolkit y se toma del sistema.' ||
+        return 1
+    grep -q ' * sm: la biblioteca del sistema libgtk-4.so.1 no ofrece 2 símbolos que el programa necesita' "$T/err" ||
+        return 1
+    if grep -q 'libadwaita-1.so.0 no ofrece' "$T/err"; then
+        printf 'una libreria ausente no debe reportarse como incompleta\n' >&2
+        return 1
+    fi
+    t_line "$T/err" ' * Si creés que es un falso positivo, repetí con --no-preflight.' ||
+        return 1
+    [ ! -e "$T/xdg/belka/belka.lock" ] || return 1
+}
+
+test_arch_sym_weak_ignored() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra sw 1.0-1 sw || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "sw",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libweak.so\n' > "$T/readelf/sw.needed" || return 1
+    {
+        printf 'U\tweak_ok\n'
+        printf 'UW\tweak_missing\n'
+    } > "$T/readelf/sw.dynsyms" || return 1
+    printf 'libweak.so\tWEAK_VER\t2\tWEAK\n' > "$T/readelf/sw.verneed" ||
+        return 1
+    printf 'fake\n' > "$T/syslib/libweak.so" || return 1
+    printf 'D\tweak_ok\n' > "$T/readelf/libweak.so.dynsyms" || return 1
+    printf 'STRONG_VER\n' > "$T/readelf/libweak.so.verdef" || return 1
+
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    [ -x "$T/prefix/current/bin/sw" ] || return 1
+    if grep -q 'no ofrece\|weak_missing\|WEAK_VER' "$T/err"; then
+        printf 'un simbolo o version debil ausente se debe ignorar\n' >&2
+        return 1
+    fi
+}
+
+test_arch_sym_missing_version() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra sv 1.0-1 sv || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "sv",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libstdcxxfake.so.6\n' > "$T/readelf/sv.needed" || return 1
+    printf 'U\tfoo_ok\n' > "$T/readelf/sv.dynsyms" || return 1
+    printf 'libstdcxxfake.so.6\tGLIBCXX_3.4.32\t2\n' \
+        > "$T/readelf/sv.verneed" || return 1
+    printf 'fake\n' > "$T/syslib/libstdcxxfake.so.6" || return 1
+    printf 'D\tfoo_ok\n' \
+        > "$T/readelf/libstdcxxfake.so.6.dynsyms" || return 1
+    printf 'GLIBCXX_3.4.30\n' \
+        > "$T/readelf/libstdcxxfake.so.6.verdef" || return 1
+
+    _rc=0
+    t_belka switch > /dev/null 2> "$T/err" || _rc=$?
+    if [ "$_rc" -ne 4 ]; then
+        printf 'version faltante debe dar 4, dio %s\n' "$_rc" >&2
+        return 1
+    fi
+    t_line "$T/err" ' * sv: la biblioteca del sistema libstdcxxfake.so.6 no ofrece la versión GLIBCXX_3.4.32 que el programa necesita.' ||
+        return 1
+    t_line "$T/err" ' * Es probable que el sistema tenga una versión más vieja que la de Arch. Actualizá el sistema o instalá el programa desde otra fuente ([external] con su AppImage o tarball).' ||
+        return 1
+    [ ! -e "$T/xdg/belka/belka.lock" ] || return 1
+}
+
+test_arch_sym_own_and_dep_lib() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    _src=$T/mirror/.build/ownp
+    mkdir -p "$_src/usr/bin" "$_src/usr/lib" \
+        "$_src/usr/share/applications" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$_src/usr/bin/ownp" || return 1
+    chmod +x "$_src/usr/bin/ownp" || return 1
+    printf 'lib\n' > "$_src/usr/lib/libown.so" || return 1
+    printf '[Desktop Entry]\nType=Application\nName=ownp\nExec=/usr/bin/ownp\n' \
+        > "$_src/usr/share/applications/ownp.desktop" || return 1
+    t_arch_publish "$T/mirror" extra ownp 1.0-1 "$_src" || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "ownp",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libown.so\n' > "$T/readelf/ownp.needed" || return 1
+    printf 'U\town_missing\n' > "$T/readelf/ownp.dynsyms" || return 1
+    printf 'D\town_present\n' > "$T/readelf/libown.so.dynsyms" || return 1
+
+    _rc=0
+    t_belka switch > /dev/null 2> "$T/err" || _rc=$?
+    if [ "$_rc" -ne 4 ]; then
+        printf 'faltante en libreria propia debe dar 4, dio %s\n' "$_rc" >&2
+        return 1
+    fi
+    t_line "$T/err" ' * ownp: la biblioteca de Arch libown.so no ofrece 1 símbolo que el programa necesita (por ejemplo own_missing).' ||
+        return 1
+
+    # Dependencia Arch: el mismo caso con libdep.so en un paquete dep.
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra depp 1.0-1 depp || return 1
+    t_arch_lib "$T/mirror" extra libdep 1.0-1 'libdep.so=1-64' glibc ||
+        return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "depp",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libdep.so\n' > "$T/readelf/depp.needed" || return 1
+    {
+        printf 'U\tdep_present\n'
+        printf 'U\tdep_missing\n'
+    } > "$T/readelf/depp.dynsyms" || return 1
+    printf 'D\tdep_present\n' > "$T/readelf/libdep.so.dynsyms" || return 1
+
+    _rc=0
+    t_belka switch > /dev/null 2> "$T/err" || _rc=$?
+    if [ "$_rc" -ne 4 ]; then
+        printf 'faltante en libreria dependencia debe dar 4, dio %s\n' "$_rc" >&2
+        return 1
+    fi
+    t_line "$T/err" ' * depp: la biblioteca de Arch libdep.so no ofrece 1 símbolo que el programa necesita (por ejemplo dep_missing).' ||
+        return 1
+}
+
+test_arch_sym_readelf_missing() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra nr 1.0-1 nr || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "nr",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libnr.so\n' > "$T/readelf/nr.needed" || return 1
+    printf 'U\tnr_missing\n' > "$T/readelf/nr.dynsyms" || return 1
+    printf 'fake\n' > "$T/syslib/libnr.so" || return 1
+    printf 'D\tnr_other\n' > "$T/readelf/libnr.so.dynsyms" || return 1
+    _oldpath=$PATH
+    PATH="$T/fakebin:$PATH"
+    t_arch_path_without_cache_tools "$T/path" || {
+        PATH=$_oldpath
+        return 1
+    }
+    PATH=$_oldpath
+    rm -f "$T/path/readelf" || return 1
+
+    _rc=0
+    T_PATH="$T/path" t_belka switch > /dev/null 2> "$T/err" || _rc=$?
+    if [ "$_rc" -ne 0 ]; then
+        printf 'sin readelf debe continuar, dio %s\n' "$_rc" >&2
+        return 1
+    fi
+    grep -q 'readelf no está disponible' "$T/err" || return 1
+    if grep -q 'no ofrece' "$T/err"; then
+        printf 'sin readelf no debe verificar simbolos\n' >&2
+        return 1
+    fi
+    [ -x "$T/prefix/current/bin/nr" ]
+}
+
+test_arch_sym_skip_modes() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra sk 1.0-1 sk || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "sk",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libsk.so\n' > "$T/readelf/sk.needed" || return 1
+    printf 'U\tsk_missing\n' > "$T/readelf/sk.dynsyms" || return 1
+    printf 'fake\n' > "$T/syslib/libsk.so" || return 1
+    printf 'D\tsk_other\n' > "$T/readelf/libsk.so.dynsyms" || return 1
+
+    t_belka switch --no-preflight > /dev/null 2> "$T/err" || return 1
+    [ -e "$T/xdg/belka/belka.lock" ] || return 1
+    if grep -q 'no ofrece\|falso positivo' "$T/err"; then return 1; fi
+
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra sk 1.0-1 sk || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "sk",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libsk.so\n' > "$T/readelf/sk.needed" || return 1
+    printf 'U\tsk_missing\n' > "$T/readelf/sk.dynsyms" || return 1
+    printf 'fake\n' > "$T/syslib/libsk.so" || return 1
+    printf 'D\tsk_other\n' > "$T/readelf/libsk.so.dynsyms" || return 1
+
+    t_belka __dc-rebuild --no-deps > /dev/null 2> "$T/err" || return 1
+    [ -e "$T/xdg/belka/belka.lock" ] || return 1
+    if grep -q 'no ofrece' "$T/err"; then return 1; fi
+
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra sk 1.0-1 sk || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "sk",\n]\n[arch.sk]\ndeps = "none"\n' |
+        t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libsk.so\n' > "$T/readelf/sk.needed" || return 1
+    printf 'U\tsk_missing\n' > "$T/readelf/sk.dynsyms" || return 1
+    printf 'fake\n' > "$T/syslib/libsk.so" || return 1
+    printf 'D\tsk_other\n' > "$T/readelf/libsk.so.dynsyms" || return 1
+
+    t_belka __dc-rebuild > /dev/null 2> "$T/err" || return 1
+    [ -e "$T/xdg/belka/belka.lock" ] || return 1
+    if grep -q 'no ofrece' "$T/err"; then return 1; fi
+}
+
+test_arch_sym_unresolved_warning() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra su 1.0-1 su || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "su",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    {
+        printf 'libuno.so\n'
+        printf 'libdos.so\n'
+    } > "$T/readelf/su.needed" || return 1
+    {
+        printf 'U\talpha_missing\n'
+        printf 'U\tbeta_missing\n'
+    } > "$T/readelf/su.dynsyms" || return 1
+    # Los archivos existen pero readelf no devuelve simbolos ni versiones.
+    printf 'fake\n' > "$T/syslib/libuno.so" || return 1
+    printf 'fake\n' > "$T/syslib/libdos.so" || return 1
+
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    [ -e "$T/xdg/belka/belka.lock" ] || return 1
+    t_line "$T/err" ' * no se pudo verificar 2 símbolos de su (librerías sin resolver: libdos.so libuno.so)' ||
+        return 1
+    [ "$(grep -c 'no se pudo verificar' "$T/err")" -eq 1 ] || return 1
+    if grep -q 'no ofrece\|falso positivo' "$T/err"; then
+        printf 'sin faltantes confirmados no debe abortar ni reportar simbolos\n' >&2
+        return 1
+    fi
+}
+
+test_arch_sym_cache() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra sc 1.0-1 sc || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "sc",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libsc.so\n' > "$T/readelf/sc.needed" || return 1
+    printf 'U\tsc_missing\n' > "$T/readelf/sc.dynsyms" || return 1
+    printf 'libsc.so\tSC_1\t2\n' > "$T/readelf/sc.verneed" || return 1
+    printf 'fake\n' > "$T/syslib/libsc.so" || return 1
+    printf 'D\tsc_other\n' > "$T/readelf/libsc.so.dynsyms" || return 1
+    printf 'SC_1\n' > "$T/readelf/libsc.so.verdef" || return 1
+
+    _rc=0
+    t_belka switch > /dev/null 2> "$T/err1" || _rc=$?
+    [ "$_rc" -eq 4 ] || return 1
+    [ -n "$(find "$T/cache/dc/arch/syms" -type f -name '*.def' -print 2>/dev/null)" ] ||
+        return 1
+    [ -n "$(find "$T/cache/dc/arch/syms" -type f -name '*.ver' -print 2>/dev/null)" ] ||
+        return 1
+    grep -E 'no ofrece|Es probable' "$T/err1" > "$T/msg1" || return 1
+
+    _rc=0
+    t_belka switch > /dev/null 2> "$T/err2" || _rc=$?
+    [ "$_rc" -eq 4 ] || return 1
+    grep -E 'no ofrece|Es probable' "$T/err2" > "$T/msg2" || return 1
+    cmp -s "$T/msg1" "$T/msg2" || return 1
+
+    rm -rf "$T/cache/dc/arch/syms" || return 1
+    _rc=0
+    t_belka switch > /dev/null 2> "$T/err3" || _rc=$?
+    [ "$_rc" -eq 4 ] || return 1
+    grep -E 'no ofrece|Es probable' "$T/err3" > "$T/msg3" || return 1
+    cmp -s "$T/msg1" "$T/msg3" || return 1
+    [ -n "$(find "$T/cache/dc/arch/syms" -type f -print 2>/dev/null)" ] ||
+        return 1
+}
+
+test_arch_sym_hostile_names() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra hs 1.0-1 hs || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "hs",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libhs.so\n' > "$T/readelf/hs.needed" || return 1
+    _s1='bad"double'
+    _s2="bad'single"
+    _s3='$(touch '"$T"'/pwned_cmd)'
+    _s4='semi;touch '"$T"'/pwned_semi'
+    _s5='with space'
+    {
+        printf 'U\t%s\n' "$_s1"
+        printf 'U\t%s\n' "$_s2"
+        printf 'U\t%s\n' "$_s3"
+        printf 'U\t%s\n' "$_s4"
+        printf 'U\t%s\n' "$_s5"
+    } > "$T/readelf/hs.dynsyms" || return 1
+    printf 'fake\n' > "$T/syslib/libhs.so" || return 1
+    printf 'D\ths_other\n' > "$T/readelf/libhs.so.dynsyms" || return 1
+
+    _rc=0
+    t_belka switch > /dev/null 2> "$T/err" || _rc=$?
+    [ "$_rc" -eq 4 ] || return 1
+    [ ! -e "$T/pwned_cmd" ] || return 1
+    [ ! -e "$T/pwned_semi" ] || return 1
+    grep -q 'no ofrece 5 símbolos' "$T/err" || return 1
+    if find "$T" -print 2>/dev/null | grep -q 'pwned_\|with space\|bad"'; then
+        printf 'un nombre de simbolo hostil llego a una ruta\n' >&2
+        return 1
+    fi
+}
+
+test_arch_sym_large() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra big 1.0-1 big || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "big",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    printf 'libbig.so\n' > "$T/readelf/big.needed" || return 1
+    printf 'fake\n' > "$T/syslib/libbig.so" || return 1
+    awk 'BEGIN {
+        for (i = 1; i <= 19999; i++) printf "U\tsym%05d\n", i
+        printf "U\tzzz_missing\n"
+    }' > "$T/readelf/big.dynsyms" || return 1
+    awk 'BEGIN {
+        for (i = 1; i <= 19999; i++) printf "D\tsym%05d\n", i
+        printf "D\tzzz_known\n"
+    }' > "$T/readelf/libbig.so.dynsyms" || return 1
+
+    _t0=$(date +%s)
+    _rc=0
+    t_belka switch > /dev/null 2> "$T/err" || _rc=$?
+    _t1=$(date +%s)
+    [ "$_rc" -eq 4 ] || return 1
+    grep -q 'no ofrece 1 símbolo' "$T/err" || return 1
+    grep -q 'zzz_missing' "$T/err" || return 1
+    _el=$((_t1 - _t0))
+    if [ "$_el" -gt 60 ]; then
+        printf 'el caso de 20000 simbolos tardo %s s\n' "$_el" >&2
+        return 1
+    fi
+}
+
 t_run test_rebuild_tar
 t_run test_rebuild_appimage_local
 t_run test_rebuild_dry_run
@@ -4481,6 +5568,15 @@ t_run test_ui_streams_quiet_and_json
 t_run test_ui_shared_column_format
 t_run test_unknown_subcommand_and_help
 t_run test_switch_without_prefix_env_preserves_keep_count
+t_run test_arch_wrapper_gate
+t_run test_arch_wrapper_env
+t_run test_arch_wrapper_own_libs_rpath
+t_run test_arch_xdg_data_fallback
+t_run test_arch_cache_generation
+t_run test_arch_cache_rebuild_dry_run
+t_run test_arch_cache_rollback
+t_run test_arch_cache_tool_failure
+t_run test_arch_cache_tools_missing
 t_run test_arch_switch_basic
 t_run test_arch_fixed_version
 t_run test_arch_repo_auto
@@ -4488,6 +5584,8 @@ t_run test_arch_unsupported_machine
 t_run test_arch_hash_mismatch
 t_run test_arch_epoch
 t_run test_arch_install_script_not_executed
+t_run test_arch_warnings_user_local
+t_run test_arch_warning_fixed_usr_share
 t_run test_arch_unsafe_symlink_rejected
 t_run test_arch_abs_symlink_internal
 t_run test_arch_abs_symlink_outside
@@ -4506,6 +5604,7 @@ t_run test_arch_deps_versioned_provides
 t_run test_arch_deps_install_and_wrapper
 t_run test_arch_deps_chain
 t_run test_arch_deps_exclusion_abort
+t_run test_arch_exclude_exact_names
 t_run test_arch_deps_exclude_config
 t_run test_arch_deps_limit_abort
 t_run test_arch_deps_unresolved_warn_and_strict
@@ -4522,6 +5621,18 @@ t_run test_arch_size_info
 t_run test_arch_db_retry
 t_run test_arch_download_hint
 t_run test_arch_index_old_cache
+t_run test_arch_sym_defined_ok
+t_run test_arch_sym_missing_system_lib
+t_run test_arch_sym_missing_system_file
+t_run test_arch_sym_weak_ignored
+t_run test_arch_sym_missing_version
+t_run test_arch_sym_own_and_dep_lib
+t_run test_arch_sym_readelf_missing
+t_run test_arch_sym_skip_modes
+t_run test_arch_sym_unresolved_warning
+t_run test_arch_sym_cache
+t_run test_arch_sym_hostile_names
+t_run test_arch_sym_large
 
 printf '\n%d tests, %d fallidos (%s)\n' "$TESTS_RUN" "$TESTS_FAIL" "$BELKA_SH"
 [ "$TESTS_FAIL" -eq 0 ]
