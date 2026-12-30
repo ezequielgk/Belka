@@ -5133,10 +5133,54 @@ test_arch_sym_missing_system_lib() {
         return 1
     t_line "$T/err" ' * Es probable que el sistema tenga una versión más vieja que la de Arch. Actualizá el sistema o instalá el programa desde otra fuente ([external] con su AppImage o tarball).' ||
         return 1
+    t_line "$T/err" ' * Si creés que es un falso positivo, repetí con --no-preflight.' ||
+        return 1
     if [ -e "$T/xdg/belka/belka.lock" ] || [ -e "$T/prefix/current" ]; then
         printf 'no se debe fijar lock ni activar si faltan simbolos\n' >&2
         return 1
     fi
+}
+
+test_arch_sym_missing_system_file() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra sm 1.0-1 sm || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "sm",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    {
+        printf 'libadwaita-1.so.0\n'
+        printf 'libgtk-4.so.1\n'
+    } > "$T/readelf/sm.needed" || return 1
+    {
+        printf 'UV\tadw_dialog_new\tLIBADWAITA_1_0\t2\n'
+        printf 'U\tgtk_old_thing\n'
+        printf 'U\tgtk_more_missing\n'
+        printf 'U\tgtk_new_missing\n'
+    } > "$T/readelf/sm.dynsyms" || return 1
+    printf 'libadwaita-1.so.0\tLIBADWAITA_1_0\t2\n' \
+        > "$T/readelf/sm.verneed" || return 1
+    printf 'fake\n' > "$T/syslib/libgtk-4.so.1" || return 1
+    printf 'D\tgtk_old_thing\n' \
+        > "$T/readelf/libgtk-4.so.1.dynsyms" || return 1
+
+    _rc=0
+    t_belka switch > /dev/null 2> "$T/err" || _rc=$?
+    if [ "$_rc" -ne 4 ]; then
+        printf 'libreria ausente debe dar 4, dio %s\n' "$_rc" >&2
+        return 1
+    fi
+    t_line "$T/err" ' * sm: falta libadwaita-1.so.0 en el sistema; es parte del toolkit y se toma del sistema.' ||
+        return 1
+    grep -q ' * sm: la biblioteca del sistema libgtk-4.so.1 no ofrece 2 símbolos que el programa necesita' "$T/err" ||
+        return 1
+    if grep -q 'libadwaita-1.so.0 no ofrece' "$T/err"; then
+        printf 'una libreria ausente no debe reportarse como incompleta\n' >&2
+        return 1
+    fi
+    t_line "$T/err" ' * Si creés que es un falso positivo, repetí con --no-preflight.' ||
+        return 1
+    [ ! -e "$T/xdg/belka/belka.lock" ] || return 1
 }
 
 test_arch_sym_weak_ignored() {
@@ -5294,9 +5338,9 @@ test_arch_sym_skip_modes() {
     printf 'fake\n' > "$T/syslib/libsk.so" || return 1
     printf 'D\tsk_other\n' > "$T/readelf/libsk.so.dynsyms" || return 1
 
-    t_belka __dc-rebuild --no-preflight > /dev/null 2> "$T/err" || return 1
+    t_belka switch --no-preflight > /dev/null 2> "$T/err" || return 1
     [ -e "$T/xdg/belka/belka.lock" ] || return 1
-    if grep -q 'no ofrece' "$T/err"; then return 1; fi
+    if grep -q 'no ofrece\|falso positivo' "$T/err"; then return 1; fi
 
     T=$(t_sandbox)
     t_arch_pkg "$T/mirror" extra sk 1.0-1 sk || return 1
@@ -5326,6 +5370,36 @@ test_arch_sym_skip_modes() {
     t_belka __dc-rebuild > /dev/null 2> "$T/err" || return 1
     [ -e "$T/xdg/belka/belka.lock" ] || return 1
     if grep -q 'no ofrece' "$T/err"; then return 1; fi
+}
+
+test_arch_sym_unresolved_warning() {
+    t_arch_can || return 0
+    T=$(t_sandbox)
+    t_arch_pkg "$T/mirror" extra su 1.0-1 su || return 1
+    t_arch_db "$T/mirror" extra || return 1
+    printf '[arch]\npackages = [\n  "su",\n]\n' | t_toml || return 1
+    mkdir -p "$T/readelf" || return 1
+    {
+        printf 'libuno.so\n'
+        printf 'libdos.so\n'
+    } > "$T/readelf/su.needed" || return 1
+    {
+        printf 'U\talpha_missing\n'
+        printf 'U\tbeta_missing\n'
+    } > "$T/readelf/su.dynsyms" || return 1
+    # Los archivos existen pero readelf no devuelve simbolos ni versiones.
+    printf 'fake\n' > "$T/syslib/libuno.so" || return 1
+    printf 'fake\n' > "$T/syslib/libdos.so" || return 1
+
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    [ -e "$T/xdg/belka/belka.lock" ] || return 1
+    t_line "$T/err" ' * no se pudo verificar 2 símbolos de su (librerías sin resolver: libdos.so libuno.so)' ||
+        return 1
+    [ "$(grep -c 'no se pudo verificar' "$T/err")" -eq 1 ] || return 1
+    if grep -q 'no ofrece\|falso positivo' "$T/err"; then
+        printf 'sin faltantes confirmados no debe abortar ni reportar simbolos\n' >&2
+        return 1
+    fi
 }
 
 test_arch_sym_cache() {
@@ -5549,11 +5623,13 @@ t_run test_arch_download_hint
 t_run test_arch_index_old_cache
 t_run test_arch_sym_defined_ok
 t_run test_arch_sym_missing_system_lib
+t_run test_arch_sym_missing_system_file
 t_run test_arch_sym_weak_ignored
 t_run test_arch_sym_missing_version
 t_run test_arch_sym_own_and_dep_lib
 t_run test_arch_sym_readelf_missing
 t_run test_arch_sym_skip_modes
+t_run test_arch_sym_unresolved_warning
 t_run test_arch_sym_cache
 t_run test_arch_sym_hostile_names
 t_run test_arch_sym_large

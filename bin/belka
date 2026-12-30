@@ -546,9 +546,12 @@ local = [
 #         las librerías del sistema y del cierre definan los símbolos
 #         indefinidos no débiles y las versiones que usan los ejecutables
 #         declarados y las librerías de Arch; si faltan, aborta con un
-#         mensaje accionable (máximo 5 ejemplos por librería y el total).
-#         No cubre plugins cargados con dlopen; --no-preflight, --no-deps y
-#         deps = "none" omiten la comprobación
+#         mensaje accionable (máximo 5 ejemplos por librería y el total),
+#         por ejemplo incompatibilidad de ABI en gedit (ICU) o baobab
+#         (libgtk-4/libadwaita). Si una librería del sistema falta lo
+#         informa aparte; con librerías sin resolver avisa cuántos símbolos
+#         no pudo verificar. No cubre plugins cargados con dlopen;
+#         --no-preflight, --no-deps y deps = "none" omiten la comprobación
 #       * Caché post-instalación (schemas GSettings, MIME y escritorio): se
 #         genera en cada switch/rebuild si existen glib-compile-schemas,
 #         update-mime-database y update-desktop-database; nunca en el wrapper
@@ -5323,7 +5326,7 @@ EOF
 # prefijos de simbolos exportados por cada libreria (primero dos tokens,
 # luego uno), prefiriendo librerias NEEDED directas.
 # Argumentos: faltantes undef.tsv verneed.tsv entries prefix_map needed
-#             unresolved out
+#             unresolved out skipped
 belka_arch_sym_attribute() {
     _belka_arch_sa_missing=$1
     _belka_arch_sa_undef=$2
@@ -5333,6 +5336,7 @@ belka_arch_sym_attribute() {
     _belka_arch_sa_needed=$6
     _belka_arch_sa_unresolved=$7
     _belka_arch_sa_out=$8
+    _belka_arch_sa_skipped=$9
     [ -s "$_belka_arch_sa_missing" ] || return 0
     awk -v missing_file="$_belka_arch_sa_missing" \
         -v undef_file="$_belka_arch_sa_undef" \
@@ -5341,7 +5345,8 @@ belka_arch_sym_attribute() {
         -v prefix_file="$_belka_arch_sa_prefix" \
         -v needed_file="$_belka_arch_sa_needed" \
         -v unresolved_file="$_belka_arch_sa_unresolved" \
-        -v out_file="$_belka_arch_sa_out" '
+        -v out_file="$_belka_arch_sa_out" \
+        -v skipped_file="$_belka_arch_sa_skipped" '
         function pref(s, n,   i, j, rest) {
             i = index(s, "_")
             if (i <= 1) return ""
@@ -5461,12 +5466,18 @@ belka_arch_sym_attribute() {
                     if (has_unresolved) skip = 1
                     else lib = fallback
                 }
-                if (skip || lib == "") continue
+                if (skip || lib == "") {
+                    if (has_unresolved && skipped_file != "")
+                        print sym >> skipped_file
+                    continue
+                }
                 o = (lib in origin) ? origin[lib] : "system"
+                if (o == "missing") continue
                 printf "%s\t%s\t%s\n", lib, o, sym >> out_file
             }
             close(missing_file)
             close(out_file)
+            if (skipped_file != "") close(skipped_file)
         }'
 }
 
@@ -5532,7 +5543,8 @@ belka_arch_sym_check_versions() {
 # Verifica un ELF consumidor contra la union de simbolos del cierre y contra
 # las versiones definidas por sus proveedores. Acumula faltantes en err_syms
 # y err_vers (lineas libreria<TAB>origen<TAB>dato).
-# Argumentos: elf union entries prefix defpairs unresolved err_syms err_vers work
+# Argumentos: elf union entries prefix defpairs unresolved err_syms err_vers
+#             work skipped
 belka_arch_sym_check_consumer() {
     _belka_arch_scc_elf=$1
     _belka_arch_scc_union=$2
@@ -5543,6 +5555,7 @@ belka_arch_sym_check_consumer() {
     _belka_arch_scc_err_syms=$7
     _belka_arch_scc_err_vers=$8
     _belka_arch_scc_work=$9
+    _belka_arch_scc_skipped=${10}
     _belka_arch_scc_undef=$_belka_arch_scc_work/consumer.undef
     _belka_arch_scc_undef_sym=$_belka_arch_scc_work/consumer.undef.sym
     _belka_arch_scc_missing=$_belka_arch_scc_work/consumer.missing
@@ -5573,7 +5586,7 @@ belka_arch_sym_check_consumer() {
             "$_belka_arch_scc_undef" "$_belka_arch_scc_verneed" \
             "$_belka_arch_scc_entries" "$_belka_arch_scc_prefix" \
             "$_belka_arch_scc_needed" "$_belka_arch_scc_unresolved" \
-            "$_belka_arch_scc_err_syms"
+            "$_belka_arch_scc_err_syms" "$_belka_arch_scc_skipped"
     fi
     if [ -s "$_belka_arch_scc_verneed" ]; then
         belka_arch_sym_check_versions "$_belka_arch_scc_verneed" \
@@ -5625,14 +5638,23 @@ belka_arch_sym_roots_write() {
 
 # Muestra los faltantes de simbolos y versiones del paquete con el formato
 # accionable de la etapa S1 (maximo 5 ejemplos por libreria).
-# Argumentos: paquete work err_syms err_vers
+# Argumentos: paquete work missing_libs err_syms err_vers
 belka_arch_sym_report() {
     _belka_arch_sr_pkg=$1
     _belka_arch_sr_work=$2
-    _belka_arch_sr_syms=$3
-    _belka_arch_sr_vers=$4
+    _belka_arch_sr_missing=$3
+    _belka_arch_sr_syms=$4
+    _belka_arch_sr_vers=$5
     _belka_arch_sr_msgs=$_belka_arch_sr_work/report.msgs
     : > "$_belka_arch_sr_msgs"
+    if [ -s "$_belka_arch_sr_missing" ]; then
+        LC_ALL=C sort -u "$_belka_arch_sr_missing" > \
+            "$_belka_arch_sr_work/report.missing"
+        while IFS= read -r _belka_arch_sr_son; do
+            [ -n "$_belka_arch_sr_son" ] || continue
+            ui_err "$_belka_arch_sr_pkg: falta $_belka_arch_sr_son en el sistema; es parte del toolkit y se toma del sistema."
+        done < "$_belka_arch_sr_work/report.missing"
+    fi
     if [ -s "$_belka_arch_sr_syms" ]; then
         awk -F'\t' '
             function fmt(son, org, cnt, ex,   d) {
@@ -5693,15 +5715,20 @@ belka_arch_sym_report() {
                 }
             }' "$_belka_arch_sr_vers" >> "$_belka_arch_sr_msgs"
     fi
-    LC_ALL=C sort -t "$BELKA_TAB" -k1,1 -k2,2 -k3,3 \
-        "$_belka_arch_sr_msgs" > "$_belka_arch_sr_msgs.s"
-    mv -f "$_belka_arch_sr_msgs.s" "$_belka_arch_sr_msgs"
-    while IFS=$BELKA_TAB read -r _belka_arch_sr_son \
-        _belka_arch_sr_org _belka_arch_sr_kind _belka_arch_sr_msg; do
-        [ -n "$_belka_arch_sr_msg" ] || continue
-        ui_err "$_belka_arch_sr_pkg: $_belka_arch_sr_msg"
-    done < "$_belka_arch_sr_msgs"
-    ui_err "Es probable que el sistema tenga una versión más vieja que la de Arch. Actualizá el sistema o instalá el programa desde otra fuente ([external] con su AppImage o tarball)."
+    if [ -s "$_belka_arch_sr_msgs" ]; then
+        LC_ALL=C sort -t "$BELKA_TAB" -k1,1 -k2,2 -k3,3 \
+            "$_belka_arch_sr_msgs" > "$_belka_arch_sr_msgs.s"
+        mv -f "$_belka_arch_sr_msgs.s" "$_belka_arch_sr_msgs"
+        while IFS=$BELKA_TAB read -r _belka_arch_sr_son \
+            _belka_arch_sr_org _belka_arch_sr_kind _belka_arch_sr_msg; do
+            [ -n "$_belka_arch_sr_msg" ] || continue
+            ui_err "$_belka_arch_sr_pkg: $_belka_arch_sr_msg"
+        done < "$_belka_arch_sr_msgs"
+    fi
+    if [ -s "$_belka_arch_sr_syms" ] || [ -s "$_belka_arch_sr_vers" ]; then
+        ui_err "Es probable que el sistema tenga una versión más vieja que la de Arch. Actualizá el sistema o instalá el programa desde otra fuente ([external] con su AppImage o tarball)."
+    fi
+    ui_err "Si creés que es un falso positivo, repetí con --no-preflight."
 }
 
 # Verifica simbolos y versiones de un paquete declarado [arch].
@@ -5717,8 +5744,14 @@ belka_arch_sym_check_pkg() {
     mkdir -p "$_belka_arch_scp_work" || return 1
     _belka_arch_scp_err_syms=$_belka_arch_scp_work/err_syms.tsv
     _belka_arch_scp_err_vers=$_belka_arch_scp_work/err_vers.tsv
+    _belka_arch_scp_missing=$_belka_arch_scp_work/missing_libs
+    _belka_arch_scp_unresolved_all=$_belka_arch_scp_work/unresolved_all
+    _belka_arch_scp_unverified=$_belka_arch_scp_work/unverified.syms
     : > "$_belka_arch_scp_err_syms"
     : > "$_belka_arch_scp_err_vers"
+    : > "$_belka_arch_scp_missing"
+    : > "$_belka_arch_scp_unresolved_all"
+    : > "$_belka_arch_scp_unverified"
     _belka_arch_scp_roots=$_belka_arch_scp_work/roots
     belka_arch_sym_roots_write "$_belka_arch_scp_pkg" \
         "$_belka_arch_scp_tree" "$_belka_arch_scp_roots"
@@ -5733,6 +5766,13 @@ belka_arch_sym_check_pkg() {
             "$_belka_arch_scp_pkg" "$_belka_arch_scp_own" \
             "$_belka_arch_scp_dep" "$_belka_arch_scp_closure"
         _belka_arch_scp_unresolved=$_belka_arch_scp_closure.unresolved
+        _belka_arch_scp_missing_root=$_belka_arch_scp_rw.missing
+        cp -f "$_belka_arch_scp_unresolved" \
+            "$_belka_arch_scp_missing_root"
+        if [ -s "$_belka_arch_scp_missing_root" ]; then
+            cat "$_belka_arch_scp_missing_root" \
+                >> "$_belka_arch_scp_missing"
+        fi
         if [ ! -s "$_belka_arch_scp_closure" ] &&
            [ ! -s "$_belka_arch_scp_unresolved" ]; then
             continue
@@ -5804,10 +5844,17 @@ EOF
                 > "$_belka_arch_scp_unresolved.s"
             mv -f "$_belka_arch_scp_unresolved.s" \
                 "$_belka_arch_scp_unresolved"
+            cat "$_belka_arch_scp_unresolved" \
+                >> "$_belka_arch_scp_unresolved_all"
             while IFS= read -r _belka_arch_scp_son; do
                 [ -n "$_belka_arch_scp_son" ] || continue
-                printf '%s\tsystem\t-\t\t\t0\n' \
-                    "$_belka_arch_scp_son" \
+                _belka_arch_scp_utype=system
+                if grep -qxF -- "$_belka_arch_scp_son" \
+                        "$_belka_arch_scp_missing_root"; then
+                    _belka_arch_scp_utype=missing
+                fi
+                printf '%s\t%s\t-\t\t\t\t0\n' \
+                    "$_belka_arch_scp_son" "$_belka_arch_scp_utype" \
                     >> "$_belka_arch_scp_providers"
             done < "$_belka_arch_scp_unresolved"
         fi
@@ -5826,7 +5873,8 @@ EOF
             "$_belka_arch_scp_union" "$_belka_arch_scp_providers" \
             "$_belka_arch_scp_prefix" "$_belka_arch_scp_defpairs" \
             "$_belka_arch_scp_unresolved" "$_belka_arch_scp_err_syms" \
-            "$_belka_arch_scp_err_vers" "$_belka_arch_scp_work"
+            "$_belka_arch_scp_err_vers" "$_belka_arch_scp_work" \
+            "$_belka_arch_scp_unverified"
         while IFS=$BELKA_TAB read -r _belka_arch_scp_son \
             _belka_arch_scp_type _belka_arch_scp_src \
             _belka_arch_scp_path _belka_arch_scp_sfile \
@@ -5837,9 +5885,40 @@ EOF
                 "$_belka_arch_scp_union" "$_belka_arch_scp_providers" \
                 "$_belka_arch_scp_prefix" "$_belka_arch_scp_defpairs" \
                 "$_belka_arch_scp_unresolved" "$_belka_arch_scp_err_syms" \
-                "$_belka_arch_scp_err_vers" "$_belka_arch_scp_work"
+                "$_belka_arch_scp_err_vers" "$_belka_arch_scp_work" \
+                "$_belka_arch_scp_unverified"
         done < "$_belka_arch_scp_providers"
     done < "$_belka_arch_scp_roots"
+    if [ -s "$_belka_arch_scp_missing" ]; then
+        LC_ALL=C sort -u "$_belka_arch_scp_missing" \
+            > "$_belka_arch_scp_missing.s"
+        mv -f "$_belka_arch_scp_missing.s" "$_belka_arch_scp_missing"
+    fi
+    if [ -s "$_belka_arch_scp_unresolved_all" ]; then
+        LC_ALL=C sort -u "$_belka_arch_scp_unresolved_all" \
+            > "$_belka_arch_scp_unresolved_all.s"
+        mv -f "$_belka_arch_scp_unresolved_all.s" \
+            "$_belka_arch_scp_unresolved_all"
+    fi
+    if [ -s "$_belka_arch_scp_unverified" ]; then
+        LC_ALL=C sort -u "$_belka_arch_scp_unverified" \
+            > "$_belka_arch_scp_unverified.s"
+        mv -f "$_belka_arch_scp_unverified.s" \
+            "$_belka_arch_scp_unverified"
+    fi
+    if [ -s "$_belka_arch_scp_unverified" ] &&
+       [ -s "$_belka_arch_scp_unresolved_all" ]; then
+        _belka_arch_scp_ucnt=$(wc -l < "$_belka_arch_scp_unverified" |
+            tr -d '[:space:]')
+        _belka_arch_scp_ulist=$(awk 'BEGIN { ORS = "" }
+            { if (NR > 1) print " "; print }' \
+            "$_belka_arch_scp_unresolved_all")
+        if [ "$_belka_arch_scp_ucnt" -eq 1 ]; then
+            ui_warn "no se pudo verificar 1 símbolo de $_belka_arch_scp_pkg (librerías sin resolver: $_belka_arch_scp_ulist)"
+        else
+            ui_warn "no se pudo verificar $_belka_arch_scp_ucnt símbolos de $_belka_arch_scp_pkg (librerías sin resolver: $_belka_arch_scp_ulist)"
+        fi
+    fi
     if [ -s "$_belka_arch_scp_err_syms" ]; then
         LC_ALL=C sort -u "$_belka_arch_scp_err_syms" \
             > "$_belka_arch_scp_err_syms.s"
@@ -5850,11 +5929,12 @@ EOF
             > "$_belka_arch_scp_err_vers.s"
         mv -f "$_belka_arch_scp_err_vers.s" "$_belka_arch_scp_err_vers"
     fi
-    if [ -s "$_belka_arch_scp_err_syms" ] ||
+    if [ -s "$_belka_arch_scp_missing" ] ||
+       [ -s "$_belka_arch_scp_err_syms" ] ||
        [ -s "$_belka_arch_scp_err_vers" ]; then
         belka_arch_sym_report "$_belka_arch_scp_pkg" \
-            "$_belka_arch_scp_work" "$_belka_arch_scp_err_syms" \
-            "$_belka_arch_scp_err_vers"
+            "$_belka_arch_scp_work" "$_belka_arch_scp_missing" \
+            "$_belka_arch_scp_err_syms" "$_belka_arch_scp_err_vers"
         rm -rf "$_belka_arch_scp_work"
         return $BELKA_EX_INSTALL
     fi
