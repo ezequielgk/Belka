@@ -3372,6 +3372,42 @@ test_switch_without_prefix_env_preserves_keep_count() {
     grep -q 'Total: \[N\] 1  \[K\] 1' "$T/s2.out" || return 1
 }
 
+# Un tarball con un symlink absoluto debe rechazarse en external y local.
+test_reject_absolute_symlink() {
+    T=$(t_sandbox)
+    mkdir -p "$T/dist" "$T/build/evil-1.0/bin" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$T/build/evil-1.0/bin/evil" || return 1
+    chmod +x "$T/build/evil-1.0/bin/evil" || return 1
+    ln -s /etc/passwd "$T/build/evil-1.0/bin/passwd" || return 1
+    tar -czf "$T/dist/evil.tar.gz" -C "$T/build" evil-1.0 || return 1
+    t_url 'https://dl.test/evil.tar.gz' "$T/dist/evil.tar.gz"
+
+    printf '[external.direct]\nsource = "https://dl.test/evil.tar.gz"\nbin = ["evil"]\n' |
+        t_toml || return 1
+    _rc=0
+    t_belka __dc-rebuild > /dev/null 2> "$T/ext.err" || _rc=$?
+    [ "$_rc" -ne 0 ] || {
+        printf 'external con symlink absoluto deberia rechazarse\n' >&2
+        return 1
+    }
+    grep -q 'enlaces inseguros' "$T/ext.err" || return 1
+
+    T=$(t_sandbox)
+    mkdir -p "$T/dist" "$T/build/evil-1.0/bin" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$T/build/evil-1.0/bin/evil" || return 1
+    chmod +x "$T/build/evil-1.0/bin/evil" || return 1
+    ln -s /etc/passwd "$T/build/evil-1.0/bin/passwd" || return 1
+    tar -czf "$T/dist/evil.tar.gz" -C "$T/build" evil-1.0 || return 1
+    printf '[local]\nevil = "%s/dist/evil.tar.gz"\n' "$T" | t_toml || return 1
+    _rc=0
+    t_belka __dc-rebuild > /dev/null 2> "$T/loc.err" || _rc=$?
+    [ "$_rc" -ne 0 ] || {
+        printf 'local con symlink absoluto deberia rechazarse\n' >&2
+        return 1
+    }
+    grep -q 'enlaces inseguros' "$T/loc.err" || return 1
+}
+
 # --------------------------------------------------------------------------
 
 t_run test_parser_template
@@ -3411,6 +3447,7 @@ t_run test_gen_prune
 t_run test_gen_previous
 t_run test_gen_errors
 t_run test_gen_origin
+t_run test_reject_absolute_symlink
 # --------------------------------------------------------------------------
 # 12) Paquetes de Arch ([arch], etapa A)
 # --------------------------------------------------------------------------

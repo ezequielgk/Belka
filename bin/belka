@@ -9951,7 +9951,31 @@ belka_extract() {
         chmod +x "$_belka_ai_tgt"
         return 0
     }
-    belka_tar_check_safe "$2" || return 1
+    _belka_tar_toc=$(tar -tf "$2" 2>/dev/null || true)
+    if [ -n "$_belka_tar_toc" ]; then
+        if printf '%s\n' "$_belka_tar_toc" | grep -E '(^|/)\.\.(/|$)|^/' >/dev/null; then
+            belka_log ERROR "tar contiene rutas inseguras: $2"
+            return 1
+        fi
+        LC_ALL=C tar -tvf "$2" 2>/dev/null | awk '
+            /^l/ && / -> / {
+                n = split($0, parts, " -> ")
+                tgt = parts[n]
+                gsub(/^[ \t]+|[ \t]+$/, "", tgt)
+                if (tgt ~ /^\// || tgt ~ /(^|\/)\.\.(\/|$)/) bad = 1
+            }
+            /^h/ && / link to / {
+                n = split($0, parts, " link to ")
+                tgt = parts[n]
+                gsub(/^[ \t]+|[ \t]+$/, "", tgt)
+                if (tgt ~ /^\// || tgt ~ /(^|\/)\.\.(\/|$)/) bad = 1
+            }
+            END { exit(bad ? 1 : 0) }
+        ' || {
+            belka_log ERROR "tar contiene enlaces inseguros: $2"
+            return 1
+        }
+    fi
 
     _belka_clean_bn=$(basename "$2" | sed -E 's/^[0-9a-f]{64}-//')
     _belka_clean_name=$(printf '%s' "$_belka_clean_bn" | sed -E 's/\.(tar\.(gz|xz|bz2|zst)|tgz|txz|tbz2|tzst|tar|zip|gz|bz2|xz|zst)$//')
