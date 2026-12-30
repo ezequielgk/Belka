@@ -162,6 +162,18 @@ t_tar_moz() {
     tar -czf "$_t_tm_out" -C "$_t_tm_dir" "$_t_tm_top" || return 1
 }
 
+# Crea un tar.gz con un ejecutable y un symlink a una ruta absoluta.
+t_tar_abs_symlink() {
+    _t_tas_dir=$1
+    _t_tas_top=$2
+    _t_tas_out=$3
+    mkdir -p "$_t_tas_dir/$_t_tas_top/bin" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$_t_tas_dir/$_t_tas_top/bin/evil" || return 1
+    chmod +x "$_t_tas_dir/$_t_tas_top/bin/evil" || return 1
+    ln -s /etc/passwd "$_t_tas_dir/$_t_tas_top/abs-link" || return 1
+    tar -czf "$_t_tas_out" -C "$_t_tas_dir" "$_t_tas_top" || return 1
+}
+
 t_sha() {
     sha256sum "$1" | awk '{print $1}'
 }
@@ -1233,6 +1245,40 @@ test_rebuild_external_at_version() {
         "$(printf 'obs\t1.15.1@2026-12-02_1796196361\t%s\thttps://dl.test/obs.tar.gz' "$_os")" || return 1
     [ -d "$T/prefix/store/obs/1.15.1@2026-12-02_1796196361/tree" ] || return 1
     [ -L "$T/prefix/generations/1/bin/obs" ]
+}
+
+# Un tarball con un symlink absoluto debe rechazarse al extraer, tanto en
+# [external] como en [local], sin dejar el arbol en el store.
+test_extract_rejects_absolute_symlink() {
+    T=$(t_sandbox)
+    mkdir -p "$T/dist" "$T/build"
+    t_tar_abs_symlink "$T/build" evil-1.0 "$T/dist/evil.tar.gz" || return 1
+    t_url 'https://dl.test/evil.tar.gz' "$T/dist/evil.tar.gz"
+    {
+        printf '[external.evil]\n'
+        printf 'source = "https://dl.test/evil.tar.gz"\n'
+        printf 'bin = ["evil"]\n'
+    } | t_toml || return 1
+    rc=0
+    t_belka __dc-rebuild > /dev/null 2> "$T/err" || rc=$?
+    [ "$rc" -ne 0 ] || return 1
+    grep -q 'enlaces inseguros' "$T/err" || return 1
+    [ -z "$(find "$T/prefix/store/evil" -name tree -print 2>/dev/null)" ] || return 1
+    [ ! -e "$T/xdg/belka/belka.lock" ] || return 1
+
+    T=$(t_sandbox)
+    mkdir -p "$T/dist" "$T/build"
+    t_tar_abs_symlink "$T/build" evil-1.0 "$T/dist/evil.tar.gz" || return 1
+    {
+        printf 'packages = [\n  "evil",\n]\n'
+        printf '[local]\nevil = "%s/dist/evil.tar.gz"\n' "$T"
+    } | t_toml || return 1
+    rc=0
+    t_belka __dc-rebuild > /dev/null 2> "$T/err" || rc=$?
+    [ "$rc" -ne 0 ] || return 1
+    grep -q 'enlaces inseguros' "$T/err" || return 1
+    [ -z "$(find "$T/prefix/store/evil" -name tree -print 2>/dev/null)" ] || return 1
+    [ ! -e "$T/xdg/belka/belka.lock" ]
 }
 
 # Un blob ya presente en el cache imperativo historico
@@ -3107,6 +3153,7 @@ t_run test_rebuild_prune_undeclared
 t_run test_rebuild_hash_mismatch
 t_run test_rebuild_external
 t_run test_rebuild_external_at_version
+t_run test_extract_rejects_absolute_symlink
 t_run test_blob_reuses_legacy_cache
 t_run test_rebuild_external_update
 t_run test_asset_pick_real_release
