@@ -217,6 +217,22 @@ test_embedded_template() {
     cmp "$T/template.toml" "$TOML_SRC" >/dev/null 2>&1
 }
 
+test_arch_section_rejected() {
+    T=$(t_sandbox)
+    printf '[arch]\npackages = [\n  "ripgrep",\n]\n' > "$T/xdg/belka/belka.toml"
+    rc=0
+    t_belka __dc-dump > /dev/null 2> "$T/err" || rc=$?
+    [ "$rc" -ne 0 ] || return 1
+    grep -qF 'la sección [arch] ya no está soportada; quitala de belka.toml' "$T/err" || return 1
+
+    T=$(t_sandbox)
+    printf '[arch.neovim]\nversion = "0.11.4-1"\n' > "$T/xdg/belka/belka.toml"
+    rc=0
+    t_belka __dc-dump > /dev/null 2> "$T/err" || rc=$?
+    [ "$rc" -ne 0 ] || return 1
+    grep -qF 'la sección [arch] ya no está soportada; quitala de belka.toml' "$T/err"
+}
+
 # --------------------------------------------------------------------------
 # 1) Carga y validacion
 # --------------------------------------------------------------------------
@@ -3048,6 +3064,7 @@ test_switch_without_prefix_env_preserves_keep_count() {
 t_run test_parser_template
 t_run test_embedded_parser
 t_run test_embedded_template
+t_run test_arch_section_rejected
 t_run test_defaults
 t_run test_custom_config
 t_run test_parser_dotted_simple_key
