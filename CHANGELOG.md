@@ -1,5 +1,34 @@
 # Changelog
 
+## 2.4.0
+
+### Novedades
+
+- [arch]: entorno de ejecución mejorado. Los wrappers exportan
+  `LD_LIBRARY_PATH` (con las librerías propias del paquete y
+  `RPATH`/`RUNPATH` reescritos), `XDG_DATA_DIRS`, `GSETTINGS_SCHEMA_DIR`,
+  `QT_PLUGIN_PATH` y `GI_TYPELIB_PATH`. Las cachés de glib, mime y escritorio
+  se generan en `switch` (y `rebuild`).
+- [arch]: `belka switch` comprueba con `readelf` que los símbolos y versiones
+  que necesita cada programa existan en las librerías del sistema, y explica
+  qué falta en lugar de dejar que falle al abrir. Se puede saltear con
+  `--no-preflight`.
+- [arch]: aviso cuando no se pueden verificar símbolos por librerías sin
+  resolver.
+- [arch]: se detectan paquetes no aptos para instalación user-local (setuid,
+  unidades systemd, hooks `.INSTALL` y rutas fijas en `/usr/share`) y los
+  avisos quedan persistidos en la generación; los errores de glibc y de
+  dependencia excluida faltante indican cómo resolverlos. El lanzador solo
+  envuelve paquetes declarados en `[arch]`.
+
+### Notas
+
+- Limitaciones conocidas: programas que necesitan una glibc más nueva
+  (`neovim`) o cuyas librerías del sistema tienen otro ABI (`gedit`, `baobab`)
+  no se pueden usar con `[arch]`; el programa `galculator` falla por rutas
+  `/usr/share` fijas. La verificación de símbolos no cubre plugins cargados
+  con `dlopen`.
+
 ## 2.3.0
 
 ### Novedades
