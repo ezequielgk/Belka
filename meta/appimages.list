@@ -447,6 +447,7 @@ xoreos	pkgforge-dev/xoreos-AppImage	xoreos-6774724d5-anylinux-x86_64\.AppImage	U
 xournalpp	pkgforge-dev/xournalpp-AppImage-Enhanced	Xournal++-.*_64\.AppImage	Unofficial AppImage of xournalpp [Maintainer=@Samueru-sama]	xournalpp	Utility	N
 xsnow	pkgforge-dev/Xsnow-AppImage	xsnow-.*_64\.AppImage	Unofficial AppImage of Xsnow [Maintainer=@Link4Electronics]	xsnow	Utility	N
 yamagi-quake-ii	pkgforge-dev/Yamagi-Quake-II-AppImage	Yamagi_Quake_II-.*_64\.AppImage	Unofficial AppImage of Yamagi Quake II [Maintainer=@Link4Electronics]	yamagi-quake-ii	Utility	N
+yapfast	https://github.com/yapfast/yapfast	Yapfast-.*_64\.AppImage$	A lightweight Discord client without the web browser. Native, written in Rust, about 30 MB of RAM idle.	yapfast	Network	Y
 ymir	pkgforge-dev/Ymir-AppImage	Ymir-8292b1072-anylinux-x86_64\.AppImage	Unofficial AppImage of Ymir [Maintainer=@Link4Electronics]	ymir	Utility	N
 youtube-music	pear-devs/pear-desktop	YouTube-Music-.*\.AppImage	Pear 🍐 is extension for music player	youtube-music	Audio	N
 zapzap	pkgforge-dev/ZapZap-AppImage-Enhanced	ZapZap-.*_64\.AppImage	Unofficial AppImage of ZapZap [Maintainer=@Link4Electronics]	zapzap	Utility	N
