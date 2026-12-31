@@ -756,9 +756,23 @@ belka_dc_valid_name() {
 # "1.15.1@2026-12-02_1796196361" (p. ej. pkgforge).
 belka_dc_valid_version() {
     case $1 in
-        ''|*[!A-Za-z0-9._+@-]*) return 1 ;;
+        ''|*[!A-Za-z0-9._+@:-]*) return 1 ;;
     esac
     return 0
+}
+
+# Convierte una version en un nombre seguro para el store.
+# ":" no puede aparecer en rutas del store; el reemplazo es inyectivo:
+# "_" -> "__" y ":" -> "_c" no colisionan entre si.
+belka_dc_store_version() {
+    case $1 in
+        *:*)
+            printf '%s' "$1" | sed -e 's/_/__/g' -e 's/:/_c/g'
+            ;;
+        *)
+            printf '%s' "$1"
+            ;;
+    esac
 }
 
 # Valida un entero positivo (jobs, keep_generations).
@@ -2953,7 +2967,8 @@ belka_dc_blob_fetch() {
 
 # Imprime la ruta de tree de un paquete en el store.
 belka_dc_store_tree() {
-    printf '%s/store/%s/%s/tree\n' "$BELKA_PREFIX" "$1" "$2"
+    _belka_dc_st_ver=$(belka_dc_store_version "$2")
+    printf '%s/store/%s/%s/tree\n' "$BELKA_PREFIX" "$1" "$_belka_dc_st_ver"
 }
 
 # Asegura que store/<nombre>/<version>/tree exista, descargando si hace falta.
@@ -2978,6 +2993,7 @@ belka_dc_store_ensure() {
     fi
 
     _belka_dc_se_base=$BELKA_PREFIX/store/$_belka_dc_se_name
+    _belka_dc_se_ver_path=$(belka_dc_store_version "$_belka_dc_se_ver")
     mkdir -p "$_belka_dc_se_base" || return 1
 
     if [ "$_belka_dc_se_type" = dir ]; then
@@ -2996,7 +3012,7 @@ belka_dc_store_ensure() {
             rm -rf "$_belka_dc_se_stage"
             return 1
         fi
-        if ! mkdir -p "$_belka_dc_se_base/$_belka_dc_se_ver"; then
+        if ! mkdir -p "$_belka_dc_se_base/$_belka_dc_se_ver_path"; then
             rm -rf "$_belka_dc_se_stage"
             return 1
         fi
@@ -3023,7 +3039,7 @@ belka_dc_store_ensure() {
         return 1
     fi
     belka_normalize_staging "$_belka_dc_se_stage"
-    if ! mkdir -p "$_belka_dc_se_base/$_belka_dc_se_ver"; then
+    if ! mkdir -p "$_belka_dc_se_base/$_belka_dc_se_ver_path"; then
         rm -rf "$_belka_dc_se_stage"
         return 1
     fi

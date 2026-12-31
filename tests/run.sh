@@ -1247,6 +1247,31 @@ test_rebuild_external_at_version() {
     [ -L "$T/prefix/generations/1/bin/obs" ]
 }
 
+# Una version con ":" (epoch) y "_" se guarda en el store con un nombre seguro
+# ("_" -> "__" y ":" -> "_c"), sin cambiar la version en el lock.
+test_store_version_colon_and_underscore() {
+    T=$(t_sandbox)
+    mkdir -p "$T/dist" "$T/build"
+    t_tar_pkg "$T/build" obs-1.4 obs "$T/dist/obs.tar.gz" || return 1
+    t_url 'https://dl.test/obs.tar.gz' "$T/dist/obs.tar.gz"
+    {
+        printf '[external.obs]\n'
+        printf 'source = "https://dl.test/obs.tar.gz"\n'
+        printf 'version = "1:1.4-1_test"\n'
+        printf 'bin = ["obs"]\n'
+    } | t_toml || return 1
+
+    t_belka __dc-rebuild > /dev/null || return 1
+    _os=$(t_sha "$T/dist/obs.tar.gz")
+    t_line "$T/xdg/belka/belka.lock" \
+        "$(printf 'obs\t1:1.4-1_test\t%s\thttps://dl.test/obs.tar.gz' "$_os")" || return 1
+    [ -d "$T/prefix/store/obs/1_c1.4-1__test/tree" ] || return 1
+    [ ! -e "$T/prefix/store/obs/1:1.4-1_test" ] || return 1
+    [ "$(readlink "$T/prefix/generations/1/bin/obs")" = \
+        '../../../store/obs/1_c1.4-1__test/tree/bin/obs' ] || return 1
+    "$T/prefix/generations/1/bin/obs" || return 1
+}
+
 # Un tarball con un symlink absoluto debe rechazarse al extraer, tanto en
 # [external] como en [local], sin dejar el arbol en el store.
 test_extract_rejects_absolute_symlink() {
@@ -3153,6 +3178,7 @@ t_run test_rebuild_prune_undeclared
 t_run test_rebuild_hash_mismatch
 t_run test_rebuild_external
 t_run test_rebuild_external_at_version
+t_run test_store_version_colon_and_underscore
 t_run test_extract_rejects_absolute_symlink
 t_run test_blob_reuses_legacy_cache
 t_run test_rebuild_external_update
