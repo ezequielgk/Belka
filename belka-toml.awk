@@ -73,6 +73,9 @@ function fail(msg) {
 
   if (line ~ /^\[[A-Za-z0-9_.+-]+\]$/) {
     section = substr(line, 2, length(line) - 2)
+    if (section == "arch" || section ~ /^arch\./) {
+      fail("la sección [arch] ya no está soportada; quitala de belka.toml")
+    }
     next
   }
 
