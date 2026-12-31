@@ -2065,6 +2065,46 @@ test_rollback_generation() {
     grep -q "^foo$(printf '\t')2.0" "$T/xdg/belka/belka.lock"
 }
 
+# switch y rollback deben devolver el codigo de error de la activacion aunque
+# luego limpien el temporal de diff (antes devolvian 0 por el rm -f).
+test_switch_rollback_preserve_exit_code() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    t_tar_pkg "$T/build" foo-1.0 foo "$T/dist/foo.tar.gz" || return 1
+    _sha=$(t_sha "$T/dist/foo.tar.gz")
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_sha")" || return 1
+    t_url 'https://dl.test/foo.tar.gz' "$T/dist/foo.tar.gz"
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "foo",\n]\n'
+        printf '[switch]\non_conflict = "replace"\n'
+    } | t_toml || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ "$(readlink "$T/prefix/current")" = generations/1 ] || return 1
+    rm -f "$T/prefix/bin/foo" || return 1
+    mkdir "$T/prefix/bin/foo" || return 1
+    _rc=0
+    t_belka switch > /dev/null 2> "$T/err" || _rc=$?
+    [ "$_rc" -eq 1 ] || return 1
+    [ "$(readlink "$T/prefix/current")" = generations/1 ] || return 1
+
+    T=$(t_sandbox)
+    t_make_gen foo > /dev/null || return 1
+    t_make_gen foo > /dev/null || return 1
+    t_gen activate 1 || return 1
+    t_gen activate 2 || return 1
+    [ "$(t_gen current)" = 2 ] || return 1
+    printf 'packages = []\n' | t_toml || return 1
+    rm -rf "$T/prefix/bin" || return 1
+    : > "$T/prefix/bin" || return 1
+    _rc=0
+    t_belka rollback > /dev/null 2> "$T/err" || _rc=$?
+    [ "$_rc" -eq 1 ] || return 1
+    [ "$(readlink "$T/prefix/current")" = generations/2 ] || return 1
+    grep -q 'no se pudo activar' "$T/err" || return 1
+}
+
 # --------------------------------------------------------------------------
 # 7) add, rm e import declarativos
 # --------------------------------------------------------------------------
@@ -3202,6 +3242,7 @@ t_run test_install_remove_sync_toml
 t_run test_switch_generation_prune
 t_run test_switch_dry_run
 t_run test_rollback_generation
+t_run test_switch_rollback_preserve_exit_code
 t_run test_add_declarative
 t_run test_add_rm_single_line_rejected
 t_run test_rm_external_local

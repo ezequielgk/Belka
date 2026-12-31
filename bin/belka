@@ -4304,7 +4304,8 @@ belka_dc_rollback() {
         return 0
     fi
     ui_step "Revirtiendo a generación $_belka_dc_rbk_prev..."
-    belka_dc_gen_activate "$_belka_dc_rbk_prev" skip || { rm -f "$_belka_dc_rbk_base"; return $?; }
+    belka_dc_gen_activate "$_belka_dc_rbk_prev" skip ||
+        { _belka_dc_rbk_rc=$?; rm -f "$_belka_dc_rbk_base"; return $_belka_dc_rbk_rc; }
     belka_dc_gen_activate_desktops "$_belka_dc_rbk_prev" || :
     if [ -f "$BELKA_DC_GENS/$_belka_dc_rbk_prev/meta/packages.tsv" ]; then
         belka_dc_render_diff "$_belka_dc_rbk_base" \
@@ -4386,7 +4387,8 @@ belka_cmd_switch() {
        [ -f "$BELKA_DC_GENS/$_belka_cs_prev/meta/packages.tsv" ] &&
        cp "$BELKA_DC_GENS/$_belka_cs_prev/meta/packages.tsv" "$_belka_cs_base"
     BELKA_DC_SWITCH_GEN=''
-    belka_dc_switch || { rm -f "$_belka_cs_base"; return $?; }
+    belka_dc_switch ||
+        { _belka_cs_rc=$?; rm -f "$_belka_cs_base"; return $_belka_cs_rc; }
     if [ -n "$BELKA_DC_SWITCH_GEN" ] &&
        [ -f "$BELKA_DC_GENS/$BELKA_DC_SWITCH_GEN/meta/packages.tsv" ]; then
         belka_dc_render_diff "$_belka_cs_base" \
