@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.5.0
+
+- Seguridad: la extracción de tarballs vuelve a rechazar enlaces simbólicos
+  absolutos (se había relajado en 2.3.0 y 2.4.0). Se recomienda actualizar.
+- Se retira el soporte de paquetes de Arch Linux (`[arch]`, `--arch`). Un
+  `belka.toml` con sección `[arch]` ahora da un error claro; quitala para
+  continuar.
+- Los paquetes de Arch ya instalados no se borran: quedan en el store hasta
+  que los elimines a mano.
+- Se conserva la preservación del código de salida en `rollback` y `switch`.
+
 ## 2.4.0
 
 ### Novedades
