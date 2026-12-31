@@ -2105,6 +2105,51 @@ test_switch_rollback_preserve_exit_code() {
     grep -q 'no se pudo activar' "$T/err" || return 1
 }
 
+# Una generacion de 2.4.0 (o simulada) con filas arch/dep y columnas extra en
+# meta/packages.tsv no debe romper diff, rebuild, switch ni rollback.
+test_generation_extra_arch_dep_meta() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build"
+    t_tar_pkg "$T/build" foo-1.0 foo "$T/dist/foo.tar.gz" || return 1
+    _sha=$(t_sha "$T/dist/foo.tar.gz")
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_sha")" || return 1
+    t_url 'https://dl.test/foo.tar.gz' "$T/dist/foo.tar.gz"
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "foo",\n]\n'
+    } | t_toml || return 1
+    t_belka switch > /dev/null 2>&1 || return 1
+    [ -d "$T/prefix/generations/1" ] || return 1
+
+    {
+        printf 'foo\t1.0\t%s\thttps://dl.test/foo.tar.gz\trepo\tfile://%s/repo/packages.tsv\tfoo\tUtility\tN\ttar\t-\t-\n' \
+            "$_sha" "$T"
+        printf 'archfoo\t2.0\t%s\thttps://dl.test/archfoo.tar.gz\tarch\tcore\tarchfoo\tUtility\tN\tarch\t-\t-\n' \
+            "$SHA_B"
+        printf 'libdep\t3.0\t%s\thttps://dl.test/libdep.tar.gz\tdep\tcore\tlibdep\tLibrary\tN\tdep\t-\t-\n' \
+            "$SHA_C"
+    } > "$T/sim-meta.tsv" || return 1
+    cp "$T/sim-meta.tsv" "$T/prefix/generations/1/meta/packages.tsv" || return 1
+
+    t_belka diff > "$T/diff.out" 2> "$T/diff.err" || return 1
+    grep -q 'archfoo' "$T/diff.out" || return 1
+    grep -q 'libdep' "$T/diff.out" || return 1
+    grep -q 'no declarado, se conserva' "$T/diff.out" || return 1
+
+    t_belka rebuild > "$T/rb.out" 2> "$T/rb.err" || return 1
+    [ -d "$T/prefix/generations/2" ] || return 1
+    [ "$(readlink "$T/prefix/current")" = generations/1 ] || return 1
+    cp "$T/sim-meta.tsv" "$T/prefix/generations/2/meta/packages.tsv" || return 1
+
+    t_belka switch > "$T/sw.out" 2> "$T/sw.err" || return 1
+    [ "$(readlink "$T/prefix/current")" = generations/3 ] || return 1
+    cp "$T/sim-meta.tsv" "$T/prefix/generations/3/meta/packages.tsv" || return 1
+
+    t_belka rollback > "$T/rbk.out" 2> "$T/rbk.err" || return 1
+    [ "$(readlink "$T/prefix/current")" = generations/2 ] || return 1
+}
+
 # --------------------------------------------------------------------------
 # 7) add, rm e import declarativos
 # --------------------------------------------------------------------------
@@ -3243,6 +3288,7 @@ t_run test_switch_generation_prune
 t_run test_switch_dry_run
 t_run test_rollback_generation
 t_run test_switch_rollback_preserve_exit_code
+t_run test_generation_extra_arch_dep_meta
 t_run test_add_declarative
 t_run test_add_rm_single_line_rejected
 t_run test_rm_external_local
