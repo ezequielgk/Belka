@@ -676,7 +676,8 @@ ui_pkg() {
   printf '\n'
 }
 
-# ui_total <N> <U> <R> <K>: resumen con el mismo código de letras (omite ceros)
+# ui_total <N> <U> <R> <K> [detalle]: resumen con el mismo código de letras
+# (omite ceros). El detalle opcional se agrega al final (p. ej. espacio).
 ui_total() {
   [ "${BELKA_QUIET:-0}" = 1 ] && return 0
   _s=''
@@ -686,7 +687,9 @@ ui_total() {
     _s="${_s}${_s:+  }$(_ui_o '1;34')[$(_ui_o 0)$(_ui_o "$_c")${_l}$(_ui_o 0)$(_ui_o '1;34')]$(_ui_o 0) ${_k}"
   done
   [ -n "$_s" ] || _s='sin cambios'
-  printf ' %s*%s Total: %s\n' "$(_ui_o '1;32')" "$(_ui_o 0)" "$_s"
+  printf ' %s*%s Total: %s' "$(_ui_o '1;32')" "$(_ui_o 0)" "$_s"
+  [ -z "${5:-}" ] || printf '  %s' "$5"
+  printf '\n'
 }
 
 # ui_legend: explica las letras (para la ayuda y para -v)
