@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.6.0
+
+- Nuevo: belka gc. Limpia entradas del store que ninguna generación conservada
+  usa, poda generaciones viejas (--generations, --keep N) y limpia cachés
+  reconstruibles (--cache). Por defecto es un dry-run; solo borra con --yes.
+- gc nunca borra la generación actual, rechaza enlaces simbólicos y rutas fuera de
+  los directorios de Belka, y aborta sin borrar nada si alguna generación es
+  ilegible.
+- Nuevo: lock de ejecución. switch, rebuild, rollback y gc ya no pueden correr a la
+  vez; el segundo aborta con un mensaje claro.
+- Los borrados de prune y store_gc ahora pasan por la misma función segura.
+
 ## 2.5.0
 
 - Seguridad: la extracción de tarballs vuelve a rechazar enlaces simbólicos
