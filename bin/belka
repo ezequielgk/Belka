@@ -3851,7 +3851,7 @@ belka_dc_gen_prune() {
         if [ "$_belka_dc_gp_seen" -lt "$_belka_dc_gp_keep" ]; then
             _belka_dc_gp_seen=$((_belka_dc_gp_seen + 1))
         else
-            rm -rf "${BELKA_DC_GENS:?}/$_belka_dc_gp_n" || return 1
+            belka_gc_safe_rm "${BELKA_DC_GENS:?}/$_belka_dc_gp_n" || return 1
         fi
     done
     return 0
@@ -3881,7 +3881,7 @@ belka_dc_store_gc() {
         [ -d "$_belka_sg_d" ] || continue
         _belka_sg_name=${_belka_sg_d#"$_belka_sg_store"/}
         grep -qxF -- "$_belka_sg_name" "$_belka_sg_refs" && continue
-        rm -rf -- "$_belka_sg_d" &&
+        belka_gc_safe_rm "$_belka_sg_d" &&
             belka_log DEBUG "store sin uso eliminado: $_belka_sg_name"
     done
     for _belka_sg_p in "$_belka_sg_store"/*; do
