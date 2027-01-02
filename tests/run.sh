@@ -2445,6 +2445,111 @@ test_gc_usage_errors() {
     grep -q '^  gc ' "$T/help" || return 1
 }
 
+test_lock_busy_rejects() {
+    T=$(t_sandbox)
+    mkdir -p "$T/state/.belka.lock" "$T/prefix/store/old/1.0" || return 1
+    printf '%s\n' "$$" > "$T/state/.belka.lock/pid" || return 1
+    rc=0
+    t_belka gc --yes > "$T/out" 2> "$T/err" || rc=$?
+    [ "$rc" -ne 0 ] || return 1
+    [ -d "$T/prefix/store/old/1.0" ] || return 1
+    [ -f "$T/state/.belka.lock/pid" ] || return 1
+    [ "$(cat "$T/state/.belka.lock/pid")" = "$$" ] || return 1
+    grep -q 'lock' "$T/err" || return 1
+}
+
+test_lock_stale_recovers() {
+    T=$(t_sandbox)
+    mkdir -p "$T/state/.belka.lock" || return 1
+    printf '%s\n' '999999999' > "$T/state/.belka.lock/pid" || return 1
+    t_belka gc > "$T/out" 2> "$T/err" || return 1
+    [ ! -e "$T/state/.belka.lock" ] || return 1
+    grep -qF '[dry-run]' "$T/out" || return 1
+}
+
+test_lock_reentrant_switch() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build" || return 1
+    t_tar_pkg "$T/build" foo-1.0 foo "$T/dist/foo.tar.gz" || return 1
+    _sha=$(t_sha "$T/dist/foo.tar.gz")
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_sha")" || return 1
+    t_url 'https://dl.test/foo.tar.gz' "$T/dist/foo.tar.gz"
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "foo",\n]\n'
+        printf '[switch]\non_conflict = "replace"\n'
+    } | t_toml || return 1
+
+    t_belka switch > /dev/null 2> "$T/err" || return 1
+    [ ! -e "$T/state/.belka.lock" ] || return 1
+    [ -d "$T/prefix/generations/1" ] || return 1
+    [ "$(readlink "$T/prefix/current")" = generations/1 ] || return 1
+
+    t_belka rebuild > /dev/null 2> "$T/err2" || return 1
+    [ ! -e "$T/state/.belka.lock" ] || return 1
+}
+
+test_lock_cleanup_on_signal() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build" || return 1
+    t_tar_pkg "$T/build" foo-1.0 foo "$T/dist/foo.tar.gz" || return 1
+    _sha=$(t_sha "$T/dist/foo.tar.gz")
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_sha")" || return 1
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "foo",\n]\n'
+        printf '[switch]\non_conflict = "replace"\n'
+    } | t_toml || return 1
+    cat > "$T/fakebin/wget" <<EOF
+#!/bin/sh
+printf '%s\n' "\$\$" > "$T/wget.pid"
+: > "$T/wget.started"
+sleep 30
+exit 1
+EOF
+    chmod +x "$T/fakebin/wget" || return 1
+
+    env -i PATH="$T/fakebin:$PATH" HOME="$T/home" \
+        XDG_CONFIG_HOME="$T/xdg" XDG_DATA_HOME="$T/xdgdata" \
+        XDG_CACHE_HOME="$T/cache" TMPDIR="$T/tmp" \
+        BELKA_PREFIX="$T/prefix" BELKA_STATE_DIR="$T/state" \
+        BELKA_CACHE_DIR="$T/cache" FAKEHTTP_DIR="$T/fakehttp" \
+        BELKA_COLOR=never \
+        "$BELKA_SH" "$BELKA_BIN" switch > "$T/bg.out" 2> "$T/bg.err" &
+    _bgpid=$!
+
+    _i=0
+    while [ ! -f "$T/wget.started" ] && [ "$_i" -lt 100 ]; do
+        sleep 0.1 2>/dev/null || sleep 1
+        _i=$((_i + 1))
+    done
+    if [ ! -f "$T/wget.started" ]; then
+        kill -TERM "$_bgpid" 2>/dev/null || :
+        wait "$_bgpid" 2>/dev/null || :
+        [ ! -f "$T/wget.pid" ] || kill -KILL "$(cat "$T/wget.pid")" 2>/dev/null || :
+        printf 'la descarga no llego a iniciar\n' >&2
+        return 1
+    fi
+    [ -d "$T/state/.belka.lock" ] || {
+        kill -TERM "$_bgpid" 2>/dev/null || :
+        [ ! -f "$T/wget.pid" ] || kill -KILL "$(cat "$T/wget.pid")" 2>/dev/null || :
+        printf 'falta el lock durante switch\n' >&2
+        return 1
+    }
+    kill -TERM "$_bgpid" 2>/dev/null || :
+    [ ! -f "$T/wget.pid" ] || kill -TERM "$(cat "$T/wget.pid")" 2>/dev/null || :
+    wait "$_bgpid" 2>/dev/null || :
+    [ ! -f "$T/wget.pid" ] || kill -KILL "$(cat "$T/wget.pid")" 2>/dev/null || :
+    _i=0
+    while [ -e "$T/state/.belka.lock" ] && [ "$_i" -lt 50 ]; do
+        sleep 0.1 2>/dev/null || sleep 1
+        _i=$((_i + 1))
+    done
+    [ ! -e "$T/state/.belka.lock" ] || return 1
+}
+
 # --------------------------------------------------------------------------
 # 7) add, rm e import declarativos
 # --------------------------------------------------------------------------
@@ -3595,6 +3700,10 @@ t_run test_gc_cache_opt_in_and_foreign
 t_run test_gc_cache_guard_rejects
 t_run test_gc_weird_names_skipped
 t_run test_gc_usage_errors
+t_run test_lock_busy_rejects
+t_run test_lock_stale_recovers
+t_run test_lock_reentrant_switch
+t_run test_lock_cleanup_on_signal
 t_run test_add_declarative
 t_run test_add_rm_single_line_rejected
 t_run test_rm_external_local

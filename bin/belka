@@ -30,6 +30,9 @@ BELKA_EX_CONFLICT=5
 BELKA_EX_DEP=6
 
 BELKA_TAB=$(printf '\t')
+BELKA_LOCK_OWNED=0
+BELKA_LOCK_DEPTH=0
+BELKA_LOCK_DIR=''
 
 case $0 in */*) _belka_self=$0 ;; *) _belka_self=$(command -v "$0") ;; esac
 _belka_self=${_belka_self:-$0}
@@ -208,9 +211,99 @@ belka_progress() {
 # Retorna:
 #   0 siempre
 belka_cleanup() {
+    if [ "${BELKA_LOCK_OWNED:-0}" -eq 1 ]; then
+        belka_lock_release_force 2>/dev/null || :
+    fi
     if [ -n "${BELKA_TMPDIR:-}" ] && [ -d "$BELKA_TMPDIR" ]; then
         rm -rf "$BELKA_TMPDIR"
     fi
+}
+
+# Toma el lock de concurrencia en $BELKA_STATE_DIR/.belka.lock con mkdir.
+# Es reentrante dentro del mismo proceso (contador de profundidad).
+belka_lock_acquire() {
+    if [ "${BELKA_LOCK_OWNED:-0}" -eq 1 ]; then
+        BELKA_LOCK_DEPTH=$((BELKA_LOCK_DEPTH + 1))
+        return 0
+    fi
+    belka_state_init || return 1
+    BELKA_LOCK_DIR=${BELKA_STATE_DIR%/}/.belka.lock
+    _belka_lock_try=0
+    while [ "$_belka_lock_try" -lt 2 ]; do
+        _belka_lock_try=$((_belka_lock_try + 1))
+        if mkdir "$BELKA_LOCK_DIR" 2>/dev/null; then
+            if ! printf '%s\n' "$$" > "$BELKA_LOCK_DIR/pid" 2>/dev/null; then
+                rmdir "$BELKA_LOCK_DIR" 2>/dev/null || :
+                belka_log ERROR "no se pudo escribir el lock: $BELKA_LOCK_DIR"
+                return 1
+            fi
+            BELKA_LOCK_OWNED=1
+            BELKA_LOCK_DEPTH=1
+            return 0
+        fi
+        if [ ! -d "$BELKA_LOCK_DIR" ]; then
+            belka_log ERROR "no se pudo crear el lock: $BELKA_LOCK_DIR"
+            return 1
+        fi
+        _belka_lock_pid=''
+        if [ -f "$BELKA_LOCK_DIR/pid" ]; then
+            IFS= read -r _belka_lock_pid < "$BELKA_LOCK_DIR/pid" || \
+                _belka_lock_pid=''
+        fi
+        case $_belka_lock_pid in
+            ''|*[!0-9]*) ;;
+            *)
+                if [ "$_belka_lock_pid" = "$$" ]; then
+                    BELKA_LOCK_OWNED=1
+                    BELKA_LOCK_DEPTH=$((BELKA_LOCK_DEPTH + 1))
+                    return 0
+                fi
+                if kill -0 "$_belka_lock_pid" 2>/dev/null; then
+                    belka_log ERROR "belka ya esta en uso por otra instancia (pid $_belka_lock_pid, lock $BELKA_LOCK_DIR)"
+                    return 1
+                fi
+                ;;
+        esac
+        belka_log DEBUG "retirando lock viejo: $BELKA_LOCK_DIR"
+        rm -f "$BELKA_LOCK_DIR/pid" 2>/dev/null
+        if ! rmdir "$BELKA_LOCK_DIR" 2>/dev/null; then
+            belka_log ERROR "no se pudo retirar el lock viejo: $BELKA_LOCK_DIR"
+            return 1
+        fi
+    done
+    belka_log ERROR "no se pudo tomar el lock: $BELKA_LOCK_DIR"
+    return 1
+}
+
+# Libera el lock si este proceso es el dueno; respeta la profundidad.
+belka_lock_release() {
+    [ "${BELKA_LOCK_OWNED:-0}" -eq 1 ] || return 0
+    if [ "${BELKA_LOCK_DEPTH:-0}" -gt 1 ]; then
+        BELKA_LOCK_DEPTH=$((BELKA_LOCK_DEPTH - 1))
+        return 0
+    fi
+    belka_lock_release_force
+}
+
+# Libera el lock al salir, sin importar la profundidad de reentrancia.
+belka_lock_release_force() {
+    if [ "${BELKA_LOCK_OWNED:-0}" -ne 1 ]; then
+        return 0
+    fi
+    if [ -n "${BELKA_LOCK_DIR:-}" ]; then
+        _belka_lock_rpid=''
+        if [ -f "$BELKA_LOCK_DIR/pid" ]; then
+            IFS= read -r _belka_lock_rpid < "$BELKA_LOCK_DIR/pid" || \
+                _belka_lock_rpid=''
+        fi
+        if [ -z "$_belka_lock_rpid" ] || [ "$_belka_lock_rpid" = "$$" ]; then
+            rm -f "$BELKA_LOCK_DIR/pid" 2>/dev/null
+            rmdir "$BELKA_LOCK_DIR" 2>/dev/null || :
+        fi
+    fi
+    BELKA_LOCK_OWNED=0
+    BELKA_LOCK_DEPTH=0
+    return 0
 }
 
 # Crea un directorio temporal de manera segura y compatible.
@@ -4426,6 +4519,8 @@ EOF
 
 # Rebuild declarativo: resuelve, fija el lock y prepara store y generacion.
 belka_dc_rebuild() {
+    belka_state_init || return 1
+    belka_lock_acquire || return 1
     belka_dc_resolve || return $?
     belka_dc_lock_check "$BELKA_DC_DIR/lock.tsv" || return $?
 
@@ -4536,6 +4631,8 @@ belka_dc_diff() {
 belka_dc_switch() {
     BELKA_DC_REBUILD_GEN=''
     BELKA_DC_SWITCH_GEN=''
+    belka_state_init || return $BELKA_EX_DEP
+    belka_lock_acquire || return 1
     belka_dc_rebuild || return $?
     _belka_dc_sw_gen=$BELKA_DC_REBUILD_GEN
     [ -n "$_belka_dc_sw_gen" ] || {
@@ -4566,6 +4663,7 @@ belka_dc_switch() {
 # Vuelve a la generacion anterior (solo contenido declarativo).
 belka_dc_rollback() {
     belka_state_init || return $BELKA_EX_DEP
+    belka_lock_acquire || return 1
     belka_dc_gen_paths
     _belka_dc_rbk_cur=$(belka_dc_gen_current 2>/dev/null) || _belka_dc_rbk_cur=''
     _belka_dc_rbk_prev=$(belka_dc_gen_previous) || {
@@ -8029,6 +8127,7 @@ belka_cmd_gc() {
     fi
 
     belka_state_init || return $BELKA_EX_DEP
+    belka_lock_acquire || return 1
     belka_dc_gen_paths
 
     if [ "$_belka_gc_cache" -eq 1 ]; then
