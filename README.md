@@ -95,9 +95,11 @@ que ninguna generación conservada referencia; `current` y las últimas N
 generaciones (`--keep N`, por defecto `[switch].keep_generations`) nunca se
 tocan. Sin `--generations`/`--keep` no poda generaciones, y `--cache` es
 opt-in: borra `index/`, `dc/` y los archivos raíz con nombre `<sha256>-*`, sin
-tocar otros archivos de la carpeta de caché. Las operaciones que escriben
-(`gc`, `switch`, `rebuild`, `rollback`) usan un lock en
-`$BELKA_STATE_DIR/.belka.lock` para evitar ejecuciones concurrentes.
+tocar otros archivos de la carpeta de caché.
+Con `--generations`, el plan (también en dry-run) avisa hasta qué generación
+quedará disponible `belka rollback` (o si no quedará disponible).
+Las operaciones que escriben (`gc`, `switch`, `rebuild`, `rollback`) usan un
+lock en `$BELKA_STATE_DIR/.belka.lock` para evitar ejecuciones concurrentes.
 
 Si existe `belka.toml`, `install` y `remove` trabajan junto con el archivo:
 `install` declara el paquete y aplica la configuración; `remove` lo quita del

@@ -2233,6 +2233,45 @@ test_gc_generations_keep_and_current() {
     [ "$(t_gen current)" = 3 ] || return 1
 }
 
+test_gc_rollback_notice() {
+    T=$(t_sandbox)
+    t_make_gen uno > /dev/null || return 1
+    t_make_gen dos > /dev/null || return 1
+    t_make_gen tres > /dev/null || return 1
+    t_make_gen cuatro > /dev/null || return 1
+    t_gen activate 4 || return 1
+
+    t_belka gc --generations --keep 2 > "$T/out" 2> "$T/err" || return 1
+    grep -qF 'belka rollback quedará disponible hasta la generación 3' "$T/out" || return 1
+    grep -Eq '^\[R\] generacion 1' "$T/out" || return 1
+    grep -Eq '^\[R\] generacion 2' "$T/out" || return 1
+    [ -d "$T/prefix/generations/1" ] || return 1
+    [ -d "$T/prefix/generations/2" ] || return 1
+
+    t_belka gc --generations --keep 2 --yes > "$T/out2" 2> "$T/err2" || return 1
+    grep -qF 'belka rollback quedará disponible hasta la generación 3' "$T/out2" || return 1
+    [ ! -e "$T/prefix/generations/1" ] || return 1
+    [ ! -e "$T/prefix/generations/2" ] || return 1
+    [ -d "$T/prefix/generations/3" ] || return 1
+    [ -d "$T/prefix/generations/4" ] || return 1
+
+    # Con current por debajo de las generaciones conservadas no hay rollback.
+    T=$(t_sandbox)
+    t_make_gen uno > /dev/null || return 1
+    t_make_gen dos > /dev/null || return 1
+    t_make_gen tres > /dev/null || return 1
+    t_make_gen cuatro > /dev/null || return 1
+    t_gen activate 3 || return 1
+    t_belka gc --generations --keep 2 > "$T/out3" 2> "$T/err3" || return 1
+    grep -qF 'belka rollback no quedará disponible' "$T/err3" || return 1
+    grep -Eq '^\[R\] generacion 1' "$T/out3" || return 1
+    grep -Eq '^\[R\] generacion 2' "$T/out3" || return 1
+    if grep -Eq '^\[R\] generacion (3|4)' "$T/out3"; then
+        printf 'current y la mas nueva deben conservarse\n' >&2
+        return 1
+    fi
+}
+
 test_gc_keep_default_from_toml() {
     T=$(t_sandbox)
     t_make_gen a > /dev/null || return 1
@@ -3691,6 +3730,7 @@ t_run test_switch_rollback_preserve_exit_code
 t_run test_generation_extra_arch_dep_meta
 t_run test_gc_dry_run_and_apply
 t_run test_gc_generations_keep_and_current
+t_run test_gc_rollback_notice
 t_run test_gc_keep_default_from_toml
 t_run test_gc_generation_refs
 t_run test_gc_malformed_and_unreadable_abort

@@ -8353,10 +8353,37 @@ EOF
     done
     _belka_gc_space=$(belka_gc_human_size "$_belka_gc_kb")
 
+    _belka_gc_rb_min=''
+    _belka_gc_rb_notice=''
+    if [ "$_belka_gc_generations" -eq 1 ]; then
+        if [ -n "$_belka_gc_current" ]; then
+            while IFS= read -r _belka_gc_n; do
+                [ -n "$_belka_gc_n" ] || continue
+                [ "$_belka_gc_n" -lt "$_belka_gc_current" ] || continue
+                if [ -z "$_belka_gc_rb_min" ] ||
+                   [ "$_belka_gc_n" -lt "$_belka_gc_rb_min" ]; then
+                    _belka_gc_rb_min=$_belka_gc_n
+                fi
+            done < "$_belka_gc_tmp/keep.gens"
+        fi
+        if [ -n "$_belka_gc_rb_min" ]; then
+            _belka_gc_rb_notice="belka rollback quedará disponible hasta la generación $_belka_gc_rb_min"
+        else
+            _belka_gc_rb_notice="belka rollback no quedará disponible: no hay generación anterior conservada"
+        fi
+    fi
+
     if [ "$_belka_gc_apply" -eq 1 ]; then
         ui_info "aplicando gc"
     else
         ui_info "[dry-run] gc"
+    fi
+    if [ -n "$_belka_gc_rb_notice" ]; then
+        if [ -n "$_belka_gc_rb_min" ]; then
+            ui_info "$_belka_gc_rb_notice"
+        else
+            ui_warn "$_belka_gc_rb_notice"
+        fi
     fi
     if [ "$_belka_gc_cache" -eq 1 ] &&
        [ -d "$BELKA_CACHE_DIR/dc" ] && [ ! -L "$BELKA_CACHE_DIR/dc" ] &&
