@@ -2199,6 +2199,69 @@ test_gc_dry_run_and_apply() {
     [ -d "$T/prefix/generations/1" ] || return 1
 }
 
+test_gc_partial_failure_continues() {
+    T=$(t_sandbox)
+    t_make_gen keepme > /dev/null || return 1
+    t_gen activate 1 || return 1
+    mkdir -p "$T/prefix/store/locked/1.0/tree/bin" \
+        "$T/prefix/store/other/1.0/tree/bin" \
+        "$T/cache/index" || return 1
+    printf '#!/bin/sh\n' > "$T/prefix/store/locked/1.0/tree/bin/locked" || return 1
+    printf '#!/bin/sh\n' > "$T/prefix/store/other/1.0/tree/bin/other" || return 1
+    : > "$T/cache/index/packages.tsv" || return 1
+    : > "$T/cache/ajeno.txt" || return 1
+
+    # Dry-run exitoso: rc 0 y no borra nada.
+    t_belka gc --cache > "$T/dry.out" 2> "$T/dry.err" || return 1
+    [ -d "$T/prefix/store/locked/1.0" ] || return 1
+    [ -d "$T/prefix/store/other/1.0" ] || return 1
+    [ -d "$T/cache/index" ] || return 1
+
+    # Un borrado falla por permisos: gc sigue con el resto e informa.
+    chmod 555 "$T/prefix/store/locked/1.0" || return 1
+    rc=0
+    t_belka gc --cache --yes > "$T/out" 2> "$T/err" || rc=$?
+    chmod 755 "$T/prefix/store/locked/1.0" || return 1
+    [ "$rc" -ne 0 ] || return 1
+    grep -q 'no se pudieron eliminar' "$T/err" || return 1
+    [ -d "$T/prefix/store/locked/1.0" ] || return 1
+    [ ! -e "$T/prefix/store/other/1.0" ] || return 1
+    [ ! -e "$T/prefix/store/other" ] || return 1
+    [ ! -e "$T/cache/index" ] || return 1
+    [ -f "$T/cache/ajeno.txt" ] || return 1
+    [ -d "$T/prefix/generations/1" ] || return 1
+    [ "$(readlink "$T/prefix/current")" = generations/1 ] || return 1
+
+    # Corregidos los permisos, --yes exitoso vuelve a rc 0 y completa.
+    t_belka gc --cache --yes > "$T/out2" 2> "$T/err2" || return 1
+    [ ! -e "$T/prefix/store/locked/1.0" ] || return 1
+    [ ! -e "$T/prefix/store/locked" ] || return 1
+    [ -f "$T/cache/ajeno.txt" ] || return 1
+}
+
+test_gc_verbose_kept_details() {
+    T=$(t_sandbox)
+    t_make_gen foo > /dev/null || return 1
+    t_make_gen bar > /dev/null || return 1
+    t_gen activate 2 || return 1
+
+    t_belka gc > "$T/out" 2> "$T/err" || return 1
+    [ "$(grep -c '^\[K\]' "$T/out")" -eq 1 ] || return 1
+    grep -q 'conservados' "$T/out" || return 1
+    if grep -Eq '^\[K\] (generacion|foo|bar)' "$T/out"; then
+        printf 'sin -v no deben mostrarse [K] detallados\n' >&2
+        return 1
+    fi
+
+    t_belka gc -v > "$T/outv" 2> "$T/errv" || return 1
+    [ "$(grep -c '^\[K\]' "$T/outv")" -eq 5 ] || return 1
+    grep -Eq '^\[K\] generacion 1 ' "$T/outv" || return 1
+    grep -Eq '^\[K\] generacion 2 ' "$T/outv" || return 1
+    grep -Eq '^\[K\] foo +1\.0 ' "$T/outv" || return 1
+    grep -Eq '^\[K\] bar +1\.0 ' "$T/outv" || return 1
+    grep -q 'conservados' "$T/outv" || return 1
+}
+
 test_gc_generations_keep_and_current() {
     T=$(t_sandbox)
     t_make_gen uno > /dev/null || return 1
@@ -2364,6 +2427,64 @@ test_gc_extra_arch_dep_meta() {
     [ ! -e "$T/prefix/store/orphan/1.0" ] || return 1
 }
 
+test_gc_legacy_240_generation_refs() {
+    T=$(t_sandbox)
+    for _p in normal_a arch_a dep_a wrap_a link_a link_b keep_a orphan_a; do
+        mkdir -p "$T/prefix/store/$_p/1.0/tree/bin" || return 1
+    done
+    mkdir -p "$T/prefix/store/arch_a/2.0/tree/bin" \
+        "$T/prefix/store/dep_a/1_c2/tree/bin" \
+        "$T/prefix/store/wrap_a/1.0/tree/bin" \
+        "$T/prefix/store/link_a/1.0/tree/share" \
+        "$T/prefix/store/link_b/1.0/tree/share" || return 1
+    printf '#!/bin/sh\n' > "$T/prefix/store/wrap_a/1.0/tree/bin/wrap_a" || return 1
+    printf 'icon\n' > "$T/prefix/store/link_a/1.0/tree/share/icon.png" || return 1
+    printf 'data\n' > "$T/prefix/store/link_b/1.0/tree/share/data" || return 1
+
+    stage=$(t_gen begin) || return 1
+    mkdir -p "$stage/applications/icons" || return 1
+    {
+        printf 'normal_a\t1.0\t%s\thttps://x/n\trepo\tsrc\tnormal_a\tUtility\tN\ttar\t-\t-\n' "$SHA_A"
+        printf 'arch_a\t2.0\t%s\thttps://x/a\trepo\tsrc\tarch_a\tUtility\tN\tarch\t-\t-\n' "$SHA_B"
+        printf 'dep_a\t1:2\t%s\thttps://x/d\trepo\tsrc\tdep_a\tUtility\tN\tdep\t-\t-\n' "$SHA_C"
+    } > "$stage/meta/packages.tsv" || return 1
+    printf '#!/bin/sh\nexec '\''%s/prefix/store/wrap_a/1.0/tree/bin/wrap_a'\'' "$@"\n' "$T" \
+        > "$stage/bin/wrap_a" || return 1
+    chmod +x "$stage/bin/wrap_a" || return 1
+    ln -s "$T/prefix/store/link_a/1.0/tree/share/icon.png" \
+        "$stage/applications/icons/link_a.png" || return 1
+    ln -s "$T/prefix/store/link_b/1.0/tree/share/data" \
+        "$stage/meta/link_b" || return 1
+    n1=$(t_gen commit "$stage") || return 1
+    n2=$(t_make_gen keep_a) || return 1
+    t_gen activate "$n2" || return 1
+
+    # Con la generacion 2.4.0 conservada, todas sus referencias sobreviven.
+    t_belka gc --yes > "$T/out" 2> "$T/err" || return 1
+    [ -d "$T/prefix/store/normal_a/1.0" ] || return 1
+    [ -d "$T/prefix/store/arch_a/2.0" ] || return 1
+    [ -d "$T/prefix/store/dep_a/1_c2" ] || return 1
+    [ -d "$T/prefix/store/wrap_a/1.0" ] || return 1
+    [ -d "$T/prefix/store/link_a/1.0" ] || return 1
+    [ -d "$T/prefix/store/link_b/1.0" ] || return 1
+    [ -d "$T/prefix/store/keep_a/1.0" ] || return 1
+    [ ! -e "$T/prefix/store/orphan_a/1.0" ] || return 1
+    [ -d "$T/prefix/generations/$n1" ] || return 1
+
+    # Al podar la generacion 2.4.0, sus referencias exclusivas se eliminan.
+    t_belka gc --generations --keep 1 --yes > "$T/out2" 2> "$T/err2" || return 1
+    [ ! -e "$T/prefix/generations/$n1" ] || return 1
+    [ -d "$T/prefix/generations/$n2" ] || return 1
+    [ ! -e "$T/prefix/store/normal_a/1.0" ] || return 1
+    [ ! -e "$T/prefix/store/arch_a/2.0" ] || return 1
+    [ ! -e "$T/prefix/store/dep_a/1_c2" ] || return 1
+    [ ! -e "$T/prefix/store/wrap_a/1.0" ] || return 1
+    [ ! -e "$T/prefix/store/link_a/1.0" ] || return 1
+    [ ! -e "$T/prefix/store/link_b/1.0" ] || return 1
+    [ -d "$T/prefix/store/keep_a/1.0" ] || return 1
+    [ "$(readlink "$T/prefix/current")" = "generations/$n2" ] || return 1
+}
+
 test_gc_symlink_outside_rejected() {
     T=$(t_sandbox)
     mkdir -p "$T/outside" "$T/prefix/store/zz/9.9" || return 1
@@ -2391,6 +2512,18 @@ test_gc_symlink_outside_rejected() {
     [ "$rc" -ne 0 ] || return 1
     [ -d "$T/outside-gen" ] || return 1
     grep -q 'ilegible' "$T/err2" || return 1
+
+    # Un symlink de cache hacia afuera se rechaza sin seguirlo ni borrarlo.
+    T=$(t_sandbox)
+    mkdir -p "$T/outside-cache" "$T/prefix/store/old/1.0" || return 1
+    printf 'no tocar\n' > "$T/outside-cache/precioso" || return 1
+    ln -s "$T/outside-cache" "$T/cache/index" || return 1
+    rc=0
+    t_belka gc --cache --yes > "$T/out3" 2> "$T/err3" || rc=$?
+    [ "$rc" -ne 0 ] || return 1
+    [ -f "$T/outside-cache/precioso" ] || return 1
+    [ -L "$T/cache/index" ] || return 1
+    grep -q 'enlace simbolico' "$T/err3" || return 1
 }
 
 test_gc_cache_opt_in_and_foreign() {
@@ -2442,6 +2575,30 @@ test_gc_cache_guard_rejects() {
     printf 'no tocar\n' > "$T/ancestro" || return 1
     rc=0
     t_belka_with_cache "$T" gc --cache --yes > /dev/null 2> "$T/err2" || rc=$?
+    [ "$rc" -ne 0 ] || return 1
+    [ -f "$T/ancestro" ] || return 1
+    [ -d "$T/prefix/store/old/1.0" ] || return 1
+    grep -q 'ancestro\|raiz de datos' "$T/err2" || return 1
+}
+
+test_gc_cache_guard_resolves_symlinks() {
+    T=$(t_sandbox)
+    printf 'no tocar\n' > "$T/home/precioso" || return 1
+    mkdir -p "$T/prefix/store/old/1.0" || return 1
+    ln -s "$T/home" "$T/cache-link-home" || return 1
+    rc=0
+    t_belka_with_cache "$T/cache-link-home" gc --cache --yes \
+        > /dev/null 2> "$T/err" || rc=$?
+    [ "$rc" -ne 0 ] || return 1
+    [ -f "$T/home/precioso" ] || return 1
+    [ -d "$T/prefix/store/old/1.0" ] || return 1
+    grep -q 'HOME' "$T/err" || return 1
+
+    printf 'no tocar\n' > "$T/ancestro" || return 1
+    ln -s "$T" "$T/cache-link-ancestro" || return 1
+    rc=0
+    t_belka_with_cache "$T/cache-link-ancestro" gc --cache --yes \
+        > /dev/null 2> "$T/err2" || rc=$?
     [ "$rc" -ne 0 ] || return 1
     [ -f "$T/ancestro" ] || return 1
     [ -d "$T/prefix/store/old/1.0" ] || return 1
@@ -2587,6 +2744,34 @@ EOF
         _i=$((_i + 1))
     done
     [ ! -e "$T/state/.belka.lock" ] || return 1
+}
+
+test_lock_cleanup_on_int() {
+    T=$(t_sandbox)
+    mkdir -p "$T/repo" "$T/dist" "$T/build" || return 1
+    t_tar_pkg "$T/build" foo-1.0 foo "$T/dist/foo.tar.gz" || return 1
+    _sha=$(t_sha "$T/dist/foo.tar.gz")
+    t_index "$T/repo/packages.tsv" \
+        "$(printf 'foo\t1.0\thttps://dl.test/foo.tar.gz\t%s\tFoo\tfoo\tUtility\tN\ttar' "$_sha")" || return 1
+    {
+        printf 'repos = [\n  "file://%s/repo/packages.tsv",\n]\n' "$T"
+        printf 'packages = [\n  "foo",\n]\n'
+        printf '[switch]\non_conflict = "replace"\n'
+    } | t_toml || return 1
+    cat > "$T/fakebin/wget" <<EOF
+#!/bin/sh
+: > "$T/wget.started"
+kill -INT "\$PPID" 2>/dev/null || :
+exit 1
+EOF
+    chmod +x "$T/fakebin/wget" || return 1
+
+    rc=0
+    t_belka switch > "$T/out" 2> "$T/err" || rc=$?
+    [ "$rc" -ne 0 ] || return 1
+    [ -f "$T/wget.started" ] || return 1
+    [ ! -e "$T/state/.belka.lock" ] || return 1
+    [ ! -e "$T/prefix/generations/1" ] || return 1
 }
 
 # --------------------------------------------------------------------------
@@ -3729,21 +3914,26 @@ t_run test_rollback_generation
 t_run test_switch_rollback_preserve_exit_code
 t_run test_generation_extra_arch_dep_meta
 t_run test_gc_dry_run_and_apply
+t_run test_gc_partial_failure_continues
+t_run test_gc_verbose_kept_details
 t_run test_gc_generations_keep_and_current
 t_run test_gc_rollback_notice
 t_run test_gc_keep_default_from_toml
 t_run test_gc_generation_refs
 t_run test_gc_malformed_and_unreadable_abort
 t_run test_gc_extra_arch_dep_meta
+t_run test_gc_legacy_240_generation_refs
 t_run test_gc_symlink_outside_rejected
 t_run test_gc_cache_opt_in_and_foreign
 t_run test_gc_cache_guard_rejects
+t_run test_gc_cache_guard_resolves_symlinks
 t_run test_gc_weird_names_skipped
 t_run test_gc_usage_errors
 t_run test_lock_busy_rejects
 t_run test_lock_stale_recovers
 t_run test_lock_reentrant_switch
 t_run test_lock_cleanup_on_signal
+t_run test_lock_cleanup_on_int
 t_run test_add_declarative
 t_run test_add_rm_single_line_rejected
 t_run test_rm_external_local

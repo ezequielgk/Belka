@@ -166,6 +166,6 @@ README.md                     # Este archivo
 ## Limitaciones Conocidas
 
 - **BusyBox (sh/awk/tar)**: Probado localmente contra los applets genéricos de BusyBox (`busybox sh -n`, `busybox awk`, `busybox tar`) corriendo sobre la libc del sistema de desarrollo (glibc). Se confirma compatibilidad con configuraciones mínimas, pero no se garantiza a nivel absoluto sobre todas las variantes de libc.
-- **dash y busybox sh**: `tests/run.sh` (117 tests) y `tests/run_tests.sh` (20) se ejecutan sin fallos con `dash 0.5.13.5` y `busybox 1.36.1` (`BELKA_SH=/ruta/dash dash tests/run.sh`).
+- **dash y busybox sh**: `tests/run.sh` (123 tests) y `tests/run_tests.sh` (20) se ejecutan sin fallos con `dash 0.5.13.5` y `busybox 1.36.1` (`BELKA_SH=/ruta/dash dash tests/run.sh`).
 - **musl libc (Alpine u otra distro musl pura)**: **Todavía no validado** en un entorno aislado. Las pruebas exitosas de BusyBox no confirman compatibilidad total con `musl` de forma absoluta, ya que cada envoltorio de libc puede cambiar el comportamiento de `tar`, `awk` y `sh`.
 
