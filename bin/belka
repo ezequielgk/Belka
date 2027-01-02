@@ -30,6 +30,9 @@ BELKA_EX_CONFLICT=5
 BELKA_EX_DEP=6
 
 BELKA_TAB=$(printf '\t')
+BELKA_LOCK_OWNED=0
+BELKA_LOCK_DEPTH=0
+BELKA_LOCK_DIR=''
 
 case $0 in */*) _belka_self=$0 ;; *) _belka_self=$(command -v "$0") ;; esac
 _belka_self=${_belka_self:-$0}
@@ -208,9 +211,99 @@ belka_progress() {
 # Retorna:
 #   0 siempre
 belka_cleanup() {
+    if [ "${BELKA_LOCK_OWNED:-0}" -eq 1 ]; then
+        belka_lock_release_force 2>/dev/null || :
+    fi
     if [ -n "${BELKA_TMPDIR:-}" ] && [ -d "$BELKA_TMPDIR" ]; then
         rm -rf "$BELKA_TMPDIR"
     fi
+}
+
+# Toma el lock de concurrencia en $BELKA_STATE_DIR/.belka.lock con mkdir.
+# Es reentrante dentro del mismo proceso (contador de profundidad).
+belka_lock_acquire() {
+    if [ "${BELKA_LOCK_OWNED:-0}" -eq 1 ]; then
+        BELKA_LOCK_DEPTH=$((BELKA_LOCK_DEPTH + 1))
+        return 0
+    fi
+    belka_state_init || return 1
+    BELKA_LOCK_DIR=${BELKA_STATE_DIR%/}/.belka.lock
+    _belka_lock_try=0
+    while [ "$_belka_lock_try" -lt 2 ]; do
+        _belka_lock_try=$((_belka_lock_try + 1))
+        if mkdir "$BELKA_LOCK_DIR" 2>/dev/null; then
+            if ! printf '%s\n' "$$" > "$BELKA_LOCK_DIR/pid" 2>/dev/null; then
+                rmdir "$BELKA_LOCK_DIR" 2>/dev/null || :
+                belka_log ERROR "no se pudo escribir el lock: $BELKA_LOCK_DIR"
+                return 1
+            fi
+            BELKA_LOCK_OWNED=1
+            BELKA_LOCK_DEPTH=1
+            return 0
+        fi
+        if [ ! -d "$BELKA_LOCK_DIR" ]; then
+            belka_log ERROR "no se pudo crear el lock: $BELKA_LOCK_DIR"
+            return 1
+        fi
+        _belka_lock_pid=''
+        if [ -f "$BELKA_LOCK_DIR/pid" ]; then
+            IFS= read -r _belka_lock_pid < "$BELKA_LOCK_DIR/pid" || \
+                _belka_lock_pid=''
+        fi
+        case $_belka_lock_pid in
+            ''|*[!0-9]*) ;;
+            *)
+                if [ "$_belka_lock_pid" = "$$" ]; then
+                    BELKA_LOCK_OWNED=1
+                    BELKA_LOCK_DEPTH=$((BELKA_LOCK_DEPTH + 1))
+                    return 0
+                fi
+                if kill -0 "$_belka_lock_pid" 2>/dev/null; then
+                    belka_log ERROR "belka ya esta en uso por otra instancia (pid $_belka_lock_pid, lock $BELKA_LOCK_DIR)"
+                    return 1
+                fi
+                ;;
+        esac
+        belka_log DEBUG "retirando lock viejo: $BELKA_LOCK_DIR"
+        rm -f "$BELKA_LOCK_DIR/pid" 2>/dev/null
+        if ! rmdir "$BELKA_LOCK_DIR" 2>/dev/null; then
+            belka_log ERROR "no se pudo retirar el lock viejo: $BELKA_LOCK_DIR"
+            return 1
+        fi
+    done
+    belka_log ERROR "no se pudo tomar el lock: $BELKA_LOCK_DIR"
+    return 1
+}
+
+# Libera el lock si este proceso es el dueno; respeta la profundidad.
+belka_lock_release() {
+    [ "${BELKA_LOCK_OWNED:-0}" -eq 1 ] || return 0
+    if [ "${BELKA_LOCK_DEPTH:-0}" -gt 1 ]; then
+        BELKA_LOCK_DEPTH=$((BELKA_LOCK_DEPTH - 1))
+        return 0
+    fi
+    belka_lock_release_force
+}
+
+# Libera el lock al salir, sin importar la profundidad de reentrancia.
+belka_lock_release_force() {
+    if [ "${BELKA_LOCK_OWNED:-0}" -ne 1 ]; then
+        return 0
+    fi
+    if [ -n "${BELKA_LOCK_DIR:-}" ]; then
+        _belka_lock_rpid=''
+        if [ -f "$BELKA_LOCK_DIR/pid" ]; then
+            IFS= read -r _belka_lock_rpid < "$BELKA_LOCK_DIR/pid" || \
+                _belka_lock_rpid=''
+        fi
+        if [ -z "$_belka_lock_rpid" ] || [ "$_belka_lock_rpid" = "$$" ]; then
+            rm -f "$BELKA_LOCK_DIR/pid" 2>/dev/null
+            rmdir "$BELKA_LOCK_DIR" 2>/dev/null || :
+        fi
+    fi
+    BELKA_LOCK_OWNED=0
+    BELKA_LOCK_DEPTH=0
+    return 0
 }
 
 # Crea un directorio temporal de manera segura y compatible.
@@ -433,6 +526,7 @@ belka_dc_ensure_template() {
 #   belka switch         rebuild y activar
 #   belka update         actualizar paquetes sin versión fija
 #   belka rollback       volver a la generación anterior
+#   belka gc             limpiar generaciones viejas, store y caché
 #   belka import         regenerar este archivo desde lo ya instalado
 #
 # Formato (TOML simplificado):
@@ -548,7 +642,8 @@ offline = false
 [switch]
 # true: desinstala lo que ya no esté declarado en este archivo (--prune)
 prune = false
-# Cuántas generaciones se guardan para hacer rollback (--keep N)
+# Cuántas generaciones se guardan para hacer rollback (--keep N).
+# También es el valor por defecto de `belka gc --keep N`
 keep_generations = 5
 # Si ya existe en tu PATH un comando con ese nombre que no es de Belka:
 #   "ask" pregunta, "skip" deja el que existe, "replace" lo reemplaza
@@ -676,7 +771,8 @@ ui_pkg() {
   printf '\n'
 }
 
-# ui_total <N> <U> <R> <K>: resumen con el mismo código de letras (omite ceros)
+# ui_total <N> <U> <R> <K> [detalle]: resumen con el mismo código de letras
+# (omite ceros). El detalle opcional se agrega al final (p. ej. espacio).
 ui_total() {
   [ "${BELKA_QUIET:-0}" = 1 ] && return 0
   _s=''
@@ -686,7 +782,9 @@ ui_total() {
     _s="${_s}${_s:+  }$(_ui_o '1;34')[$(_ui_o 0)$(_ui_o "$_c")${_l}$(_ui_o 0)$(_ui_o '1;34')]$(_ui_o 0) ${_k}"
   done
   [ -n "$_s" ] || _s='sin cambios'
-  printf ' %s*%s Total: %s\n' "$(_ui_o '1;32')" "$(_ui_o 0)" "$_s"
+  printf ' %s*%s Total: %s' "$(_ui_o '1;32')" "$(_ui_o 0)" "$_s"
+  [ -z "${5:-}" ] || printf '  %s' "$5"
+  printf '\n'
 }
 
 # ui_legend: explica las letras (para la ayuda y para -v)
@@ -3755,7 +3853,7 @@ belka_dc_gen_prune() {
         if [ "$_belka_dc_gp_seen" -lt "$_belka_dc_gp_keep" ]; then
             _belka_dc_gp_seen=$((_belka_dc_gp_seen + 1))
         else
-            rm -rf "${BELKA_DC_GENS:?}/$_belka_dc_gp_n" || return 1
+            belka_gc_safe_rm "${BELKA_DC_GENS:?}/$_belka_dc_gp_n" || return 1
         fi
     done
     return 0
@@ -3785,7 +3883,7 @@ belka_dc_store_gc() {
         [ -d "$_belka_sg_d" ] || continue
         _belka_sg_name=${_belka_sg_d#"$_belka_sg_store"/}
         grep -qxF -- "$_belka_sg_name" "$_belka_sg_refs" && continue
-        rm -rf -- "$_belka_sg_d" &&
+        belka_gc_safe_rm "$_belka_sg_d" &&
             belka_log DEBUG "store sin uso eliminado: $_belka_sg_name"
     done
     for _belka_sg_p in "$_belka_sg_store"/*; do
@@ -3794,6 +3892,286 @@ belka_dc_store_gc() {
     done
     rm -f "$_belka_sg_refs"
     return 0
+}
+
+# ---------------------------------------------------------------------------
+# gc: borrado seguro, referencias y recoleccion de basura
+# ---------------------------------------------------------------------------
+
+# Rechaza componentes de ruta vacios, ocultos, con barra o espacios.
+belka_gc_bad_component() {
+    case ${1:-} in
+        ''|.|..|*/*|*[[:space:]]*) return 0 ;;
+    esac
+    return 1
+}
+
+# Valida una version tal como se guarda en store/ (sin ':').
+belka_gc_valid_store_version() {
+    case ${1:-} in
+        ''|*[!A-Za-z0-9._+@-]*) return 1 ;;
+    esac
+    return 0
+}
+
+# Unica funcion autorizada para borrar datos de store, generaciones y cache.
+# Exige ruta absoluta, existente, no symlink y resuelta estrictamente dentro
+# de una de las raices permitidas; nunca borra $HOME ni '/'.
+belka_gc_safe_rm() {
+    if [ "$#" -ne 1 ]; then
+        belka_log ERROR "gc: uso interno invalido de borrado seguro"
+        return 1
+    fi
+    _belka_gc_sr_p=$1
+    case $_belka_gc_sr_p in
+        ''|/|.) belka_log ERROR "gc: ruta de borrado rechazada: $_belka_gc_sr_p"
+            return 1 ;;
+        /*) ;;
+        *) belka_log ERROR "gc: ruta de borrado no absoluta: $_belka_gc_sr_p"
+            return 1 ;;
+    esac
+    if [ -L "$_belka_gc_sr_p" ]; then
+        belka_log WARN "gc: se rechaza borrar un enlace simbolico: $_belka_gc_sr_p"
+        return 1
+    fi
+    if [ ! -e "$_belka_gc_sr_p" ]; then
+        belka_log WARN "gc: no existe la ruta a borrar: $_belka_gc_sr_p"
+        return 1
+    fi
+    _belka_gc_sr_res=$(readlink -f -- "$_belka_gc_sr_p" 2>/dev/null) || \
+        _belka_gc_sr_res=''
+    if [ -z "$_belka_gc_sr_res" ]; then
+        belka_log WARN "gc: no se pudo resolver la ruta: $_belka_gc_sr_p"
+        return 1
+    fi
+    case $_belka_gc_sr_res in
+        /) belka_log ERROR "gc: se rechaza borrar /"; return 1 ;;
+    esac
+    if [ -n "${HOME:-}" ]; then
+        _belka_gc_sr_home=$(readlink -f -- "$HOME" 2>/dev/null) ||
+            _belka_gc_sr_home=$HOME
+        if [ "$_belka_gc_sr_res" = "$_belka_gc_sr_home" ]; then
+            belka_log ERROR "gc: se rechaza borrar \$HOME"
+            return 1
+        fi
+    fi
+    _belka_gc_sr_ok=0
+    for _belka_gc_sr_root in "$BELKA_PREFIX/store" \
+        "$BELKA_PREFIX/generations" "$BELKA_CACHE_DIR"; do
+        [ -n "$_belka_gc_sr_root" ] || continue
+        _belka_gc_sr_r=$(readlink -f -- "$_belka_gc_sr_root" 2>/dev/null) ||
+            continue
+        [ -n "$_belka_gc_sr_r" ] || continue
+        case $_belka_gc_sr_res in
+            "$_belka_gc_sr_r"/*) _belka_gc_sr_ok=1 ;;
+        esac
+    done
+    if [ "$_belka_gc_sr_ok" -ne 1 ]; then
+        belka_log WARN "gc: ruta fuera de store, generations o cache: $_belka_gc_sr_p"
+        return 1
+    fi
+    rm -rf -- "$_belka_gc_sr_res"
+}
+
+# Imprime las filas validas (nombre<TAB>version) de un packages.tsv.
+# Ignora columnas extra y filas arch/dep; falla si el formato es invalido.
+belka_gc_parse_meta_file() {
+    _belka_gc_pm_in=$1
+    _belka_gc_pm_out=$2
+    [ -f "$_belka_gc_pm_in" ] && [ -r "$_belka_gc_pm_in" ] || return 1
+    awk -F "$BELKA_TAB" '
+        {
+            sub(/\r$/, "", $0)
+            if ($0 == "") next
+            if (NF < 2 || $1 == "" || $2 == "") exit 1
+            if ($1 !~ /^[A-Za-z0-9._+-]+$/ || $1 ~ /^-/ ||
+                $1 ~ /^\./ || index($1, "..") > 0) exit 1
+            if ($2 ~ /[\/[:space:]]/) exit 1
+            print $1 "\t" $2
+        }
+    ' "$_belka_gc_pm_in" > "$_belka_gc_pm_out" || {
+        : > "$_belka_gc_pm_out"
+        return 1
+    }
+    return 0
+}
+
+# Agrega una referencia de store a partir de una ruta ya resuelta.
+belka_gc_add_path_ref() {
+    _belka_gc_apr_path=$1
+    _belka_gc_apr_sl=${2%/}
+    _belka_gc_apr_sr=${3%/}
+    _belka_gc_apr_out=$4
+    for _belka_gc_apr_p in "$_belka_gc_apr_sl" "$_belka_gc_apr_sr"; do
+        [ -n "$_belka_gc_apr_p" ] || continue
+        case $_belka_gc_apr_path in
+            "$_belka_gc_apr_p"/*) ;;
+            *) continue ;;
+        esac
+        _belka_gc_apr_rel=${_belka_gc_apr_path#"$_belka_gc_apr_p"/}
+        _belka_gc_apr_name=${_belka_gc_apr_rel%%/*}
+        _belka_gc_apr_rest=${_belka_gc_apr_rel#*/}
+        [ "$_belka_gc_apr_rest" != "$_belka_gc_apr_rel" ] || continue
+        _belka_gc_apr_ver=${_belka_gc_apr_rest%%/*}
+        [ -n "$_belka_gc_apr_name" ] && [ -n "$_belka_gc_apr_ver" ] || continue
+        if belka_gc_bad_component "$_belka_gc_apr_name" ||
+           belka_gc_bad_component "$_belka_gc_apr_ver"; then
+            continue
+        fi
+        printf '%s/%s\n' "$_belka_gc_apr_name" "$_belka_gc_apr_ver" \
+            >> "$_belka_gc_apr_out"
+        break
+    done
+    return 0
+}
+
+# Agrega referencias de una generacion: metadatos, todos sus symlinks y
+# archivos regulares de bin/ inspeccionados con grep -F.
+belka_gc_add_gen_refs() {
+    _belka_gc_agr_gen=$1
+    _belka_gc_agr_meta=$2
+    _belka_gc_agr_sl=$3
+    _belka_gc_agr_sr=$4
+    _belka_gc_agr_refs=$5
+    while IFS=$BELKA_TAB read -r _belka_gc_agr_name _belka_gc_agr_ver; do
+        [ -n "$_belka_gc_agr_name" ] || continue
+        _belka_gc_agr_sv=$(belka_dc_store_version "$_belka_gc_agr_ver")
+        printf '%s/%s\n' "$_belka_gc_agr_name" "$_belka_gc_agr_sv" \
+            >> "$_belka_gc_agr_refs"
+    done < "$_belka_gc_agr_meta"
+
+    _belka_gc_agr_links=$BELKA_TMPDIR/gc.links.$$
+    if ! find "$_belka_gc_agr_gen" -type l -print > "$_belka_gc_agr_links" 2>/dev/null; then
+        belka_log ERROR "gc: no se pudo leer la generacion $_belka_gc_agr_gen"
+        rm -f "$_belka_gc_agr_links"
+        return 1
+    fi
+    while IFS= read -r _belka_gc_agr_link; do
+        [ -n "$_belka_gc_agr_link" ] || continue
+        _belka_gc_agr_res=$(readlink -f -- "$_belka_gc_agr_link" 2>/dev/null) ||
+            _belka_gc_agr_res=''
+        [ -n "$_belka_gc_agr_res" ] || continue
+        belka_gc_add_path_ref "$_belka_gc_agr_res" "$_belka_gc_agr_sl" \
+            "$_belka_gc_agr_sr" "$_belka_gc_agr_refs"
+    done < "$_belka_gc_agr_links"
+    rm -f "$_belka_gc_agr_links"
+
+    if [ -d "$_belka_gc_agr_gen/bin" ]; then
+        _belka_gc_agr_files=$BELKA_TMPDIR/gc.files.$$
+        if ! find "$_belka_gc_agr_gen/bin" -type f -print > "$_belka_gc_agr_files" 2>/dev/null; then
+            belka_log ERROR "gc: no se pudo leer bin/ de $_belka_gc_agr_gen"
+            rm -f "$_belka_gc_agr_files"
+            return 1
+        fi
+        while IFS= read -r _belka_gc_agr_file; do
+            [ -n "$_belka_gc_agr_file" ] || continue
+            for _belka_gc_agr_p in "$_belka_gc_agr_sl" "$_belka_gc_agr_sr"; do
+                _belka_gc_agr_p=${_belka_gc_agr_p%/}
+                [ -n "$_belka_gc_agr_p" ] || continue
+                grep -qF -- "$_belka_gc_agr_p/" "$_belka_gc_agr_file" \
+                    2>/dev/null || continue
+                awk -v p="$_belka_gc_agr_p/" '
+                    {
+                        s = $0
+                        while ((i = index(s, p)) > 0) {
+                            s = substr(s, i + length(p))
+                            if (match(s, /^[A-Za-z0-9._+@-]+\/[A-Za-z0-9._+@-]+/)) {
+                                print substr(s, 1, RLENGTH)
+                                s = substr(s, RLENGTH + 1)
+                            }
+                        }
+                    }
+                ' "$_belka_gc_agr_file" >> "$_belka_gc_agr_refs"
+            done
+        done < "$_belka_gc_agr_files"
+        rm -f "$_belka_gc_agr_files"
+    fi
+    return 0
+}
+
+# Comprueba que la cache no sea $HOME ni un ancestro de la raiz de datos.
+belka_gc_cache_guard() {
+    _belka_gc_cg_cache=$(readlink -f -- "$BELKA_CACHE_DIR" 2>/dev/null) || \
+        _belka_gc_cg_cache=''
+    if [ -z "$_belka_gc_cg_cache" ]; then
+        belka_log ERROR "gc: no se pudo resolver BELKA_CACHE_DIR"
+        return 1
+    fi
+    if [ "$_belka_gc_cg_cache" = / ]; then
+        belka_log ERROR "gc: BELKA_CACHE_DIR no puede ser /"
+        return 1
+    fi
+    if [ -n "${HOME:-}" ]; then
+        _belka_gc_cg_home=$(readlink -f -- "$HOME" 2>/dev/null) ||
+            _belka_gc_cg_home=$HOME
+        if [ "$_belka_gc_cg_cache" = "$_belka_gc_cg_home" ]; then
+            belka_log ERROR "gc: BELKA_CACHE_DIR no puede ser \$HOME"
+            return 1
+        fi
+    fi
+    _belka_gc_cg_prefix=$(readlink -f -- "$BELKA_PREFIX" 2>/dev/null) ||
+        _belka_gc_cg_prefix=$BELKA_PREFIX
+    case "$_belka_gc_cg_prefix/" in
+        "$_belka_gc_cg_cache"/*)
+            belka_log ERROR "gc: BELKA_CACHE_DIR no puede ser la raiz de datos ni un ancestro"
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+# Devuelve el keep_generations configurado en belka.toml (default 5).
+belka_gc_toml_keep() {
+    _belka_gc_tk_keep=5
+    _belka_gc_tk_toml=$(belka_dc_toml_path)
+    if [ -f "$_belka_gc_tk_toml" ]; then
+        belka_dc_ensure_parser || {
+            belka_log ERROR "gc: no se pudo preparar el parser de belka.toml"
+            return 1
+        }
+        _belka_gc_tk_out=$BELKA_TMPDIR/gc.toml.$$
+        if ! awk -f "$BELKA_DC_PARSER" "$_belka_gc_tk_toml" \
+            > "$_belka_gc_tk_out" 2>/dev/null; then
+            belka_log ERROR "gc: belka.toml no se pudo interpretar"
+            rm -f "$_belka_gc_tk_out"
+            return 1
+        fi
+        _belka_gc_tk_val=$(awk -F "$BELKA_TAB" \
+            '$1 == "switch.keep_generations" { print $2; exit }' \
+            "$_belka_gc_tk_out")
+        rm -f "$_belka_gc_tk_out"
+        if [ -n "$_belka_gc_tk_val" ]; then
+            if ! belka_dc_valid_uint "$_belka_gc_tk_val"; then
+                belka_log ERROR "gc: keep_generations debe ser un entero positivo"
+                return 1
+            fi
+            _belka_gc_tk_keep=$_belka_gc_tk_val
+        fi
+    fi
+    printf '%s\n' "$_belka_gc_tk_keep"
+}
+
+# Indica si un nombre de archivo de cache tiene forma <sha256>-<resto>.
+belka_gc_is_sha_file() {
+    _belka_gc_sh_name=$1
+    _belka_gc_sh_sha=${_belka_gc_sh_name%%-*}
+    _belka_gc_sh_rest=${_belka_gc_sh_name#*-}
+    [ "$_belka_gc_sh_rest" != "$_belka_gc_sh_name" ] &&
+        [ -n "$_belka_gc_sh_rest" ] || return 1
+    [ "${#_belka_gc_sh_sha}" -eq 64 ] || return 1
+    case $_belka_gc_sh_sha in
+        *[!0-9a-f]*) return 1 ;;
+    esac
+    return 0
+}
+
+# Tamano legible a partir de KiB.
+belka_gc_human_size() {
+    awk -v k="${1:-0}" 'BEGIN {
+        if (k >= 1048576) printf "%.1f GiB", k / 1048576
+        else if (k >= 1024) printf "%.1f MiB", k / 1024
+        else printf "%d KiB", k
+    }'
 }
 
 belka_dc_origin_write() {
@@ -4143,6 +4521,8 @@ EOF
 
 # Rebuild declarativo: resuelve, fija el lock y prepara store y generacion.
 belka_dc_rebuild() {
+    belka_state_init || return 1
+    belka_lock_acquire || return 1
     belka_dc_resolve || return $?
     belka_dc_lock_check "$BELKA_DC_DIR/lock.tsv" || return $?
 
@@ -4253,6 +4633,8 @@ belka_dc_diff() {
 belka_dc_switch() {
     BELKA_DC_REBUILD_GEN=''
     BELKA_DC_SWITCH_GEN=''
+    belka_state_init || return $BELKA_EX_DEP
+    belka_lock_acquire || return 1
     belka_dc_rebuild || return $?
     _belka_dc_sw_gen=$BELKA_DC_REBUILD_GEN
     [ -n "$_belka_dc_sw_gen" ] || {
@@ -4283,6 +4665,7 @@ belka_dc_switch() {
 # Vuelve a la generacion anterior (solo contenido declarativo).
 belka_dc_rollback() {
     belka_state_init || return $BELKA_EX_DEP
+    belka_lock_acquire || return 1
     belka_dc_gen_paths
     _belka_dc_rbk_cur=$(belka_dc_gen_current 2>/dev/null) || _belka_dc_rbk_cur=''
     _belka_dc_rbk_prev=$(belka_dc_gen_previous) || {
@@ -7690,6 +8073,400 @@ EOF
     return 0
 }
 
+# Comando 'gc': limpia generaciones viejas, store sin uso y cache conocido.
+# Sin --yes es simulacion (dry-run). Los objetivos se enumeran del sistema
+# de archivos y se borran unicamente via belka_gc_safe_rm.
+belka_cmd_gc() {
+    _belka_gc_yes=0
+    _belka_gc_generations=0
+    _belka_gc_cache=0
+    _belka_gc_keep_opt=''
+    _belka_gc_force_dry=0
+
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -h|--help)    belka_usage; return 0 ;;
+            -y|--yes)     _belka_gc_yes=1; shift ;;
+            --generations) _belka_gc_generations=1; shift ;;
+            --cache)      _belka_gc_cache=1; shift ;;
+            --keep)
+                [ $# -ge 2 ] || belka_die "$BELKA_EX_USAGE" "--keep requiere un valor"
+                _belka_gc_keep_opt=$2
+                _belka_gc_generations=1
+                shift 2
+                ;;
+            --keep=*)
+                _belka_gc_keep_opt=${1#--keep=}
+                _belka_gc_generations=1
+                shift
+                ;;
+            -n|--dry-run) _belka_gc_force_dry=1; shift ;;
+            -q|--quiet)   belka_set_quiet; shift ;;
+            -v|--verbose) BELKA_LOG_LEVEL=3; shift ;;
+            --color)
+                [ $# -ge 2 ] || belka_die "$BELKA_EX_USAGE" "--color requiere un valor"
+                belka_set_color "$2"
+                shift 2
+                ;;
+            --color=*)    belka_set_color "${1#--color=}"; shift ;;
+            --)           shift; break ;;
+            -*)           belka_die "$BELKA_EX_USAGE" "opcion desconocida: $1" ;;
+            *)            belka_die "$BELKA_EX_USAGE" "argumento inesperado: $1" ;;
+        esac
+    done
+    if [ $# -gt 0 ]; then
+        belka_die "$BELKA_EX_USAGE" "argumento inesperado: $1"
+    fi
+    if [ -n "$_belka_gc_keep_opt" ] &&
+       ! belka_dc_valid_uint "$_belka_gc_keep_opt"; then
+        belka_die "$BELKA_EX_USAGE" "--keep debe ser un entero positivo"
+    fi
+
+    _belka_gc_apply=0
+    if [ "$_belka_gc_yes" -eq 1 ] && [ "$_belka_gc_force_dry" -eq 0 ] &&
+       [ "${BELKA_DRY_RUN:-0}" -eq 0 ]; then
+        _belka_gc_apply=1
+    fi
+
+    belka_state_init || return $BELKA_EX_DEP
+    belka_lock_acquire || return 1
+    belka_dc_gen_paths
+
+    if [ "$_belka_gc_cache" -eq 1 ]; then
+        belka_gc_cache_guard || return 1
+    fi
+
+    _belka_gc_tmp=$BELKA_TMPDIR/gc.$$
+    mkdir -p "$_belka_gc_tmp" || return 1
+    : > "$_belka_gc_tmp/gens"
+    : > "$_belka_gc_tmp/keep.gens"
+    : > "$_belka_gc_tmp/refs"
+    : > "$_belka_gc_tmp/keep.store"
+    : > "$_belka_gc_tmp/plan.gens"
+    : > "$_belka_gc_tmp/plan.store"
+    : > "$_belka_gc_tmp/plan.cache"
+
+    # --- Preflight de generaciones -------------------------------------------------
+    _belka_gc_current=''
+    if [ -L "$BELKA_DC_CURRENT" ]; then
+        if ! _belka_gc_current=$(belka_dc_gen_current 2>/dev/null); then
+            belka_log ERROR "gc: current no apunta a una generacion valida"
+            return 1
+        fi
+    elif [ -e "$BELKA_DC_CURRENT" ]; then
+        belka_log ERROR "gc: current existe pero no es un enlace simbolico"
+        return 1
+    fi
+
+    if [ -d "$BELKA_DC_GENS" ] && [ ! -L "$BELKA_DC_GENS" ]; then
+        for _belka_gc_p in "$BELKA_DC_GENS"/*; do
+            [ -e "$_belka_gc_p" ] || [ -L "$_belka_gc_p" ] || continue
+            _belka_gc_b=${_belka_gc_p##*/}
+            case $_belka_gc_b in
+                .stage.*) continue ;;
+            esac
+            if belka_gc_bad_component "$_belka_gc_b" ||
+               ! belka_dc_valid_uint "$_belka_gc_b"; then
+                belka_log WARN "gc: se omite entrada no valida en generations: $_belka_gc_b"
+                continue
+            fi
+            if [ -L "$_belka_gc_p" ] || [ ! -d "$_belka_gc_p" ] ||
+               [ ! -r "$_belka_gc_p" ] || [ ! -x "$_belka_gc_p" ]; then
+                belka_log ERROR "gc: generacion ilegible: $_belka_gc_b"
+                return 1
+            fi
+            if ! belka_gc_parse_meta_file \
+                "$_belka_gc_p/meta/packages.tsv" \
+                "$_belka_gc_tmp/meta.$_belka_gc_b"; then
+                belka_log ERROR "gc: generacion $_belka_gc_b con meta/packages.tsv ilegible o malformado"
+                return 1
+            fi
+            printf '%s\n' "$_belka_gc_b" >> "$_belka_gc_tmp/gens"
+        done
+    elif [ -e "$BELKA_DC_GENS" ] || [ -L "$BELKA_DC_GENS" ]; then
+        belka_log ERROR "gc: generations no es un directorio"
+        return 1
+    fi
+
+    if [ -n "$_belka_gc_current" ]; then
+        if [ ! -d "$BELKA_DC_GENS/$_belka_gc_current" ] ||
+           [ -L "$BELKA_DC_GENS/$_belka_gc_current" ] ||
+           ! grep -qxF -- "$_belka_gc_current" "$_belka_gc_tmp/gens"; then
+            belka_log ERROR "gc: current apunta a una generacion inexistente: $_belka_gc_current"
+            return 1
+        fi
+    fi
+
+    if [ "$_belka_gc_generations" -eq 1 ]; then
+        if [ -n "$_belka_gc_keep_opt" ]; then
+            _belka_gc_keep=$_belka_gc_keep_opt
+        else
+            _belka_gc_keep=$(belka_gc_toml_keep) || return 1
+        fi
+        _belka_gc_seen=0
+        while IFS= read -r _belka_gc_n; do
+            [ -n "$_belka_gc_n" ] || continue
+            if [ "$_belka_gc_seen" -lt "$_belka_gc_keep" ]; then
+                printf '%s\n' "$_belka_gc_n" >> "$_belka_gc_tmp/keep.gens"
+                _belka_gc_seen=$((_belka_gc_seen + 1))
+            fi
+        done <<EOF
+$(sort -rn "$_belka_gc_tmp/gens")
+EOF
+        if [ -n "$_belka_gc_current" ] &&
+           ! grep -qxF -- "$_belka_gc_current" "$_belka_gc_tmp/keep.gens"; then
+            printf '%s\n' "$_belka_gc_current" >> "$_belka_gc_tmp/keep.gens"
+        fi
+        while IFS= read -r _belka_gc_n; do
+            [ -n "$_belka_gc_n" ] || continue
+            grep -qxF -- "$_belka_gc_n" "$_belka_gc_tmp/keep.gens" && continue
+            printf 'gen\t%s\tgeneracion %s\t-\tno conservada\n' \
+                "$BELKA_DC_GENS/$_belka_gc_n" "$_belka_gc_n" \
+                >> "$_belka_gc_tmp/plan.gens"
+        done <<EOF
+$(sort -n "$_belka_gc_tmp/gens")
+EOF
+    else
+        sort -n "$_belka_gc_tmp/gens" > "$_belka_gc_tmp/keep.gens"
+    fi
+
+    # --- Referencias de las generaciones conservadas -------------------------------
+    _belka_gc_store=${BELKA_PREFIX%/}/store
+    _belka_gc_store_lit=$_belka_gc_store
+    _belka_gc_store_real=''
+    if [ -d "$_belka_gc_store" ]; then
+        _belka_gc_store_real=$(readlink -f -- "$_belka_gc_store" 2>/dev/null) ||
+            _belka_gc_store_real=$_belka_gc_store_lit
+    else
+        _belka_gc_store_real=$_belka_gc_store_lit
+    fi
+    _belka_gc_k=0
+    while IFS= read -r _belka_gc_n; do
+        [ -n "$_belka_gc_n" ] || continue
+        _belka_gc_k=$((_belka_gc_k + 1))
+        belka_gc_add_gen_refs "$BELKA_DC_GENS/$_belka_gc_n" \
+            "$_belka_gc_tmp/meta.$_belka_gc_n" \
+            "$_belka_gc_store_lit" "$_belka_gc_store_real" \
+            "$_belka_gc_tmp/refs" || return 1
+    done < "$_belka_gc_tmp/keep.gens"
+    sort -u "$_belka_gc_tmp/refs" > "$_belka_gc_tmp/refs.u"
+
+    _belka_gc_prefail=0
+
+    # --- Store sin referencias ------------------------------------------------------
+    if [ -d "$_belka_gc_store" ]; then
+        for _belka_gc_pdir in "$_belka_gc_store"/*; do
+            [ -e "$_belka_gc_pdir" ] || [ -L "$_belka_gc_pdir" ] || continue
+            _belka_gc_name=${_belka_gc_pdir##*/}
+            if [ -L "$_belka_gc_pdir" ]; then
+                belka_log WARN "gc: se rechaza enlace simbolico en store: $_belka_gc_pdir"
+                _belka_gc_prefail=$((_belka_gc_prefail + 1))
+                continue
+            fi
+            if [ ! -d "$_belka_gc_pdir" ] ||
+               belka_gc_bad_component "$_belka_gc_name" ||
+               ! belka_dc_valid_name "$_belka_gc_name"; then
+                belka_log WARN "gc: se omite entrada no valida en store: $_belka_gc_name"
+                continue
+            fi
+            for _belka_gc_vdir in "$_belka_gc_pdir"/*; do
+                [ -e "$_belka_gc_vdir" ] || [ -L "$_belka_gc_vdir" ] || continue
+                _belka_gc_ver=${_belka_gc_vdir##*/}
+                if [ -L "$_belka_gc_vdir" ]; then
+                    belka_log WARN "gc: se rechaza enlace simbolico en store: $_belka_gc_vdir"
+                    _belka_gc_prefail=$((_belka_gc_prefail + 1))
+                    continue
+                fi
+                if [ ! -d "$_belka_gc_vdir" ] ||
+                   belka_gc_bad_component "$_belka_gc_ver" ||
+                   ! belka_gc_valid_store_version "$_belka_gc_ver"; then
+                    belka_log WARN "gc: se omite version no valida en store: $_belka_gc_name/$_belka_gc_ver"
+                    continue
+                fi
+                if grep -qxF -- "$_belka_gc_name/$_belka_gc_ver" \
+                    "$_belka_gc_tmp/refs.u"; then
+                    _belka_gc_k=$((_belka_gc_k + 1))
+                    printf '%s\t%s\n' "$_belka_gc_name" "$_belka_gc_ver" \
+                        >> "$_belka_gc_tmp/keep.store"
+                else
+                    printf 'store\t%s\t%s\t%s\tstore sin referencias\n' \
+                        "$_belka_gc_vdir" "$_belka_gc_name" "$_belka_gc_ver" \
+                        >> "$_belka_gc_tmp/plan.store"
+                fi
+            done
+        done
+    fi
+
+    # --- Cache conocido (opt-in) ---------------------------------------------------
+    if [ "$_belka_gc_cache" -eq 1 ]; then
+        for _belka_gc_cd in "$BELKA_CACHE_DIR/index" \
+            "$BELKA_CACHE_DIR/dc"; do
+            [ -e "$_belka_gc_cd" ] || [ -L "$_belka_gc_cd" ] || continue
+            _belka_gc_cb=${_belka_gc_cd##*/}
+            if [ -L "$_belka_gc_cd" ]; then
+                belka_log WARN "gc: se rechaza enlace simbolico en cache: $_belka_gc_cd"
+                _belka_gc_prefail=$((_belka_gc_prefail + 1))
+                continue
+            fi
+            if [ ! -d "$_belka_gc_cd" ]; then
+                belka_log WARN "gc: se omite entrada no valida en cache: $_belka_gc_cb"
+                continue
+            fi
+            printf 'cache\t%s\t%s\t-\tcache\n' "$_belka_gc_cd" "$_belka_gc_cb" \
+                >> "$_belka_gc_tmp/plan.cache"
+        done
+        for _belka_gc_cf in "$BELKA_CACHE_DIR"/*; do
+            [ -e "$_belka_gc_cf" ] || [ -L "$_belka_gc_cf" ] || continue
+            _belka_gc_cb=${_belka_gc_cf##*/}
+            if [ -L "$_belka_gc_cf" ]; then
+                if belka_gc_is_sha_file "$_belka_gc_cb"; then
+                    belka_log WARN "gc: se rechaza enlace simbolico en cache: $_belka_gc_cf"
+                    _belka_gc_prefail=$((_belka_gc_prefail + 1))
+                fi
+                continue
+            fi
+            [ -f "$_belka_gc_cf" ] || continue
+            belka_gc_is_sha_file "$_belka_gc_cb" || continue
+            printf 'cache\t%s\t%s\t-\tcache\n' "$_belka_gc_cf" "$_belka_gc_cb" \
+                >> "$_belka_gc_tmp/plan.cache"
+        done
+    fi
+
+    _belka_gc_r_gens=$(awk 'END { print NR }' "$_belka_gc_tmp/plan.gens")
+    _belka_gc_r_store=$(awk 'END { print NR }' "$_belka_gc_tmp/plan.store")
+    _belka_gc_r_cache=$(awk 'END { print NR }' "$_belka_gc_tmp/plan.cache")
+    _belka_gc_r_total=$((_belka_gc_r_gens + _belka_gc_r_store + _belka_gc_r_cache))
+
+    _belka_gc_kb=0
+    for _belka_gc_pf in "$_belka_gc_tmp/plan.gens" \
+        "$_belka_gc_tmp/plan.store" "$_belka_gc_tmp/plan.cache"; do
+        while IFS=$BELKA_TAB read -r _belka_gc_kd _belka_gc_kp \
+            _belka_gc_kn _belka_gc_kv _belka_gc_kx; do
+            [ -n "$_belka_gc_kp" ] || continue
+            _belka_gc_sz=$(du -sk -- "$_belka_gc_kp" 2>/dev/null |
+                awk '{ print $1; exit }')
+            case $_belka_gc_sz in
+                ''|*[!0-9]*) _belka_gc_sz=0 ;;
+            esac
+            _belka_gc_kb=$((_belka_gc_kb + _belka_gc_sz))
+        done < "$_belka_gc_pf"
+    done
+    _belka_gc_space=$(belka_gc_human_size "$_belka_gc_kb")
+
+    _belka_gc_rb_min=''
+    _belka_gc_rb_notice=''
+    if [ "$_belka_gc_generations" -eq 1 ]; then
+        if [ -n "$_belka_gc_current" ]; then
+            while IFS= read -r _belka_gc_n; do
+                [ -n "$_belka_gc_n" ] || continue
+                [ "$_belka_gc_n" -lt "$_belka_gc_current" ] || continue
+                if [ -z "$_belka_gc_rb_min" ] ||
+                   [ "$_belka_gc_n" -lt "$_belka_gc_rb_min" ]; then
+                    _belka_gc_rb_min=$_belka_gc_n
+                fi
+            done < "$_belka_gc_tmp/keep.gens"
+        fi
+        if [ -n "$_belka_gc_rb_min" ]; then
+            _belka_gc_rb_notice="belka rollback quedará disponible hasta la generación $_belka_gc_rb_min"
+        else
+            _belka_gc_rb_notice="belka rollback no quedará disponible: no hay generación anterior conservada"
+        fi
+    fi
+
+    if [ "$_belka_gc_apply" -eq 1 ]; then
+        ui_info "aplicando gc"
+    else
+        ui_info "[dry-run] gc"
+    fi
+    if [ -n "$_belka_gc_rb_notice" ]; then
+        if [ -n "$_belka_gc_rb_min" ]; then
+            ui_info "$_belka_gc_rb_notice"
+        else
+            ui_warn "$_belka_gc_rb_notice"
+        fi
+    fi
+    if [ "$_belka_gc_cache" -eq 1 ] &&
+       [ -d "$BELKA_CACHE_DIR/dc" ] && [ ! -L "$BELKA_CACHE_DIR/dc" ] &&
+       [ -d "$BELKA_CACHE_DIR/dc/blobs" ]; then
+        ui_warn "se elimina dc/blobs: rebuild --offline no podra reutilizar descargas hasta repoblar"
+    fi
+
+    _belka_gc_fail=$_belka_gc_prefail
+    _belka_gc_gen_failed=0
+
+    while IFS=$BELKA_TAB read -r _belka_gc_kind _belka_gc_path \
+        _belka_gc_name _belka_gc_ver _belka_gc_detail; do
+        [ -n "$_belka_gc_path" ] || continue
+        ui_pkg R "$_belka_gc_name" "" "$_belka_gc_detail"
+        if [ "$_belka_gc_apply" -eq 1 ]; then
+            if belka_gc_safe_rm "$_belka_gc_path"; then :; else
+                _belka_gc_fail=$((_belka_gc_fail + 1))
+                _belka_gc_gen_failed=1
+            fi
+        fi
+    done < "$_belka_gc_tmp/plan.gens"
+
+    while IFS=$BELKA_TAB read -r _belka_gc_kind _belka_gc_path \
+        _belka_gc_name _belka_gc_ver _belka_gc_detail; do
+        [ -n "$_belka_gc_path" ] || continue
+        ui_pkg R "$_belka_gc_name" "$_belka_gc_ver" "$_belka_gc_detail"
+        if [ "$_belka_gc_apply" -eq 1 ] && [ "$_belka_gc_gen_failed" -eq 0 ]; then
+            if belka_gc_safe_rm "$_belka_gc_path"; then :; else
+                _belka_gc_fail=$((_belka_gc_fail + 1))
+            fi
+        fi
+    done < "$_belka_gc_tmp/plan.store"
+
+    if [ "$_belka_gc_apply" -eq 1 ] && [ "$_belka_gc_gen_failed" -ne 0 ] &&
+       [ "$_belka_gc_r_store" -gt 0 ]; then
+        ui_warn "gc: se omite la limpieza de store por fallos al podar generaciones"
+    fi
+    if [ "$_belka_gc_apply" -eq 1 ] && [ "$_belka_gc_gen_failed" -eq 0 ]; then
+        for _belka_gc_pdir in "$_belka_gc_store"/*; do
+            [ -d "$_belka_gc_pdir" ] && [ ! -L "$_belka_gc_pdir" ] || continue
+            rmdir -- "$_belka_gc_pdir" 2>/dev/null || :
+        done
+    fi
+
+    while IFS=$BELKA_TAB read -r _belka_gc_kind _belka_gc_path \
+        _belka_gc_name _belka_gc_ver _belka_gc_detail; do
+        [ -n "$_belka_gc_path" ] || continue
+        ui_pkg R "$_belka_gc_name" "" "$_belka_gc_detail"
+        if [ "$_belka_gc_apply" -eq 1 ]; then
+            if belka_gc_safe_rm "$_belka_gc_path"; then :; else
+                _belka_gc_fail=$((_belka_gc_fail + 1))
+            fi
+        fi
+    done < "$_belka_gc_tmp/plan.cache"
+
+    if [ "${BELKA_LOG_LEVEL:-2}" -ge 3 ]; then
+        while IFS= read -r _belka_gc_n; do
+            [ -n "$_belka_gc_n" ] || continue
+            ui_pkg K "generacion $_belka_gc_n" "" "se conserva"
+        done < "$_belka_gc_tmp/keep.gens"
+        while IFS=$BELKA_TAB read -r _belka_gc_name _belka_gc_ver; do
+            [ -n "$_belka_gc_name" ] || continue
+            ui_pkg K "$_belka_gc_name" "$_belka_gc_ver" "en uso"
+        done < "$_belka_gc_tmp/keep.store"
+    fi
+    ui_pkg K "conservados" "$_belka_gc_k" "elementos"
+
+    if [ "$_belka_gc_apply" -eq 1 ]; then
+        _belka_gc_space_txt="liberados: $_belka_gc_space"
+    else
+        _belka_gc_space_txt="liberables: $_belka_gc_space"
+    fi
+    ui_total 0 0 "$_belka_gc_r_total" "$_belka_gc_k" "$_belka_gc_space_txt"
+    if [ "${BELKA_QUIET:-0}" != 1 ]; then
+        ui_legend
+    fi
+    if [ "$_belka_gc_fail" -gt 0 ]; then
+        belka_log ERROR "gc: $_belka_gc_fail elemento(s) no se pudieron eliminar"
+        return 1
+    fi
+    return 0
+}
+
 # Comando principal 'rollback': restaura la configuracion previa tras fallo o pedido.
 #
 # Argumentos:
@@ -8342,7 +9119,8 @@ belka_usage() {
         'import'                      'Genera belka.toml desde lo ya instalado' \
         'diff'                        'Muestra qué cambiaría, sin tocar nada' \
         'rebuild'                     'Descarga y prepara una generación, sin activar' \
-        'switch'                      'Hace rebuild y activa la configuración'
+        'switch'                      'Hace rebuild y activa la configuración' \
+        'gc'                          'Limpia generaciones viejas, store sin uso y caché (--yes aplica)'
     printf '\n'
 
     ui_head 'OPCIONES'
@@ -8384,7 +9162,7 @@ belka_unknown_cmd() {
     _belka_uc_match=''
     _belka_uc_n=0
     for _belka_uc_cmd in install add remove rm import update upgrade \
-        rebuild diff switch list search info verify rollback help; do
+        rebuild diff switch gc list search info verify rollback help; do
         case $_belka_uc_cmd in
             "$_belka_uc_arg"*)
                 _belka_uc_match=$_belka_uc_cmd
@@ -8481,6 +9259,7 @@ belka_main() {
         rebuild)             belka_cmd_rebuild "$@" ;;
         diff)                belka_cmd_diff "$@" ;;
         switch)              belka_cmd_switch "$@" ;;
+        gc)                  belka_cmd_gc "$@" ;;
         list|ls)             belka_cmd_list "$@" ;;
         search|find)         belka_cmd_search "$@" ;;
         info|show)           belka_cmd_info "$@" ;;

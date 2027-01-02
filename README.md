@@ -84,7 +84,22 @@ belka rebuild            # Descarga y prepara una generación, sin activar
 belka switch             # Rebuild + activación (wrappers, .desktop y poda)
 belka rollback           # Vuelve a la generación anterior
 belka update             # Actualiza lo no fijado, sin activar
+belka gc                 # Muestra qué se puede limpiar (dry-run por defecto)
+belka gc --yes           # Limpia el store sin referencias
+belka gc --generations --keep 3 --yes  # Además poda generaciones viejas
+belka gc --cache --yes   # Limpia el índice y la caché de descargas
 ```
+
+`gc` enumera los objetivos desde el sistema de archivos y solo borra aquello
+que ninguna generación conservada referencia; `current` y las últimas N
+generaciones (`--keep N`, por defecto `[switch].keep_generations`) nunca se
+tocan. Sin `--generations`/`--keep` no poda generaciones, y `--cache` es
+opt-in: borra `index/`, `dc/` y los archivos raíz con nombre `<sha256>-*`, sin
+tocar otros archivos de la carpeta de caché.
+Con `--generations`, el plan (también en dry-run) avisa hasta qué generación
+quedará disponible `belka rollback` (o si no quedará disponible).
+Las operaciones que escriben (`gc`, `switch`, `rebuild`, `rollback`) usan un
+lock en `$BELKA_STATE_DIR/.belka.lock` para evitar ejecuciones concurrentes.
 
 Si existe `belka.toml`, `install` y `remove` trabajan junto con el archivo:
 `install` declara el paquete y aplica la configuración; `remove` lo quita del
@@ -151,6 +166,6 @@ README.md                     # Este archivo
 ## Limitaciones Conocidas
 
 - **BusyBox (sh/awk/tar)**: Probado localmente contra los applets genéricos de BusyBox (`busybox sh -n`, `busybox awk`, `busybox tar`) corriendo sobre la libc del sistema de desarrollo (glibc). Se confirma compatibilidad con configuraciones mínimas, pero no se garantiza a nivel absoluto sobre todas las variantes de libc.
-- **dash y busybox sh**: `tests/run.sh` (102 tests) y `tests/run_tests.sh` (20) se ejecutan sin fallos con `dash 0.5.13.5` y `busybox 1.36.1` (`BELKA_SH=/ruta/dash dash tests/run.sh`).
+- **dash y busybox sh**: `tests/run.sh` (123 tests) y `tests/run_tests.sh` (20) se ejecutan sin fallos con `dash 0.5.13.5` y `busybox 1.36.1` (`BELKA_SH=/ruta/dash dash tests/run.sh`).
 - **musl libc (Alpine u otra distro musl pura)**: **Todavía no validado** en un entorno aislado. Las pruebas exitosas de BusyBox no confirman compatibilidad total con `musl` de forma absoluta, ya que cada envoltorio de libc puede cambiar el comportamiento de `tar`, `awk` y `sh`.
 
